@@ -119,9 +119,9 @@ mod tests {
         let list = srv
             .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list replies");
-        assert_eq!(READONLY_TOOL_NAMES.len(), 12);
+        assert_eq!(READONLY_TOOL_NAMES.len(), 14);
         assert_eq!(LIVE_CAPTURE_TOOL_NAMES.len(), 4);
-        assert_eq!(TOOL_NAMES.len(), 16);
+        assert_eq!(TOOL_NAMES.len(), 18);
         for name in TOOL_NAMES {
             assert!(list.contains(name), "missing tool {name}");
         }
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(code, 200);
         let health: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(health["ok"], true);
-        assert_eq!(health["tools"], 16);
+        assert_eq!(health["tools"], TOOL_NAMES.len());
 
         // POST /mcp initialize
         let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
@@ -1102,5 +1102,96 @@ mod tests {
             .expect("get_expert_findings warn");
         assert!(findings.contains("IS-IS Routing Warning"));
         assert!(findings.contains("VRRP Master Step-Down"));
+    }
+
+    #[test]
+    fn mcp_tools_list_traces_and_build_cross_flow_waterfall() {
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let req1 = format!(
+            "POST /api/orders HTTP/1.1\r\nHost: gw.local\r\ntraceparent: 00-{trace_id}-00f067aa0ba902b7-01\r\nContent-Length: 0\r\n\r\n"
+        );
+        let resp1 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let req2 = format!(
+            "POST /internal/pay HTTP/1.1\r\nHost: pay.local\r\nX-B3-TraceId: {trace_id}\r\nX-B3-SpanId: 1122334455667788\r\nX-B3-ParentSpanId: 00f067aa0ba902b7\r\nContent-Length: 0\r\n\r\n"
+        );
+        let resp2 = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\n\r\nerr";
+
+        let p1 = make_eth_ipv4_tcp(
+            1,
+            10_000_000,
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            50001,
+            8080,
+            1,
+            1,
+            0x18,
+            req1.as_bytes(),
+        );
+        let p2 = make_eth_ipv4_tcp(
+            2,
+            35_000_000,
+            [10, 0, 0, 2],
+            [10, 0, 0, 1],
+            8080,
+            50001,
+            1,
+            1 + req1.len() as u32,
+            0x18,
+            resp1,
+        );
+        let p3 = make_eth_ipv4_tcp(
+            3,
+            15_000_000,
+            [10, 0, 0, 2],
+            [10, 0, 0, 3],
+            50002,
+            8081,
+            1,
+            1,
+            0x18,
+            req2.as_bytes(),
+        );
+        let p4 = make_eth_ipv4_tcp(
+            4,
+            30_000_000,
+            [10, 0, 0, 3],
+            [10, 0, 0, 2],
+            8081,
+            50002,
+            1,
+            1 + req2.len() as u32,
+            0x18,
+            resp2,
+        );
+
+        let flows = wirefin_analyzer::analyze_packets(&[p1, p2, p3, p4]);
+        let mut srv = McpServer::new();
+        srv.load_flows("trace-test", flows);
+
+        let listed = srv
+            .call_tool_direct("list_traces", "{}")
+            .expect("list_traces");
+        assert!(listed.contains(trace_id));
+        assert!(listed.contains("\"span_count\": 2"));
+        assert!(listed.contains("\"error_spans\": 1"));
+
+        let wf = srv
+            .call_tool_direct(
+                "get_trace_waterfall",
+                &format!(r#"{{"trace_id":"{trace_id}"}}"#),
+            )
+            .expect("get_trace_waterfall");
+        assert!(wf.contains("\"total_flows\": 2"));
+        assert!(wf.contains("\"depth\": 0"));
+        assert!(wf.contains("\"depth\": 1"));
+        assert!(wf.contains("/api/orders"));
+        assert!(wf.contains("/internal/pay"));
+
+        let by_trace = srv
+            .call_tool_direct("list_flows", &format!(r#"{{"trace_id":"{trace_id}"}}"#))
+            .expect("list_flows trace_id");
+        assert!(by_trace.contains("gw.local"));
+        assert!(by_trace.contains("pay.local"));
     }
 }

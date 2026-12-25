@@ -169,6 +169,10 @@ impl FlowFilter {
             return true;
         }
 
+        if flow.traces.iter().any(|t| t.matches_query(&query)) {
+            return true;
+        }
+
         // For SIP / RTP / TLS and routing/control-plane flows, plain-text search also matches
         // key decoded fields (Call-ID, SSRC, JA3, Cert Subject, Router ID, Area ID, AS_PATH,
         // IS-IS SysID/Hostname, VRRP VIP, LLDP System Name, SPI, etc.) & packet summaries.

@@ -33,6 +33,7 @@ actions!(
         ToggleAllStages,
         CycleTimeMode,
         OpenFollowStream,
+        OpenTraceWaterfall,
         OpenExpertInfo,
         OpenStats,
         OpenTcpTrend,
@@ -127,6 +128,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-f", OpenFollowStream, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-f", OpenFollowStream, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-y", OpenTraceWaterfall, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-y", OpenTraceWaterfall, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-x", OpenExpertInfo, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -250,6 +255,8 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
     let tools_menu = Menu::new(t("menu.tools")).items([
         MenuItem::action(t("menu.tools.follow_stream"), OpenFollowStream)
             .disabled(!state.has_selected_flow),
+        MenuItem::action(t("menu.tools.trace_waterfall"), OpenTraceWaterfall)
+            .disabled(!state.has_flows),
         MenuItem::action(t("menu.tools.expert_info"), OpenExpertInfo).disabled(!state.has_flows),
         MenuItem::action(t("menu.tools.stats"), OpenStats).disabled(!state.has_flows),
         MenuItem::action(t("menu.tools.tcp_trend"), OpenTcpTrend)

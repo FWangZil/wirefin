@@ -279,6 +279,8 @@ pub fn dissect_postgres_streams(
             _ => None,
         };
 
+        let sql_text = ctx.sql.as_deref().unwrap_or(&ctx.target);
+        let traces = crate::trace::extract_traces_from_sql(sql_text);
         txs.push(ProtocolTransaction {
             kind: ProtocolKind::Postgres,
             index: idx,
@@ -294,6 +296,7 @@ pub fn dissect_postgres_streams(
             curl: None,
             request: Some(req_side),
             response: resp_side,
+            traces,
         });
     }
 

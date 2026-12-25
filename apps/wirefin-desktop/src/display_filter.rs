@@ -39,6 +39,10 @@ pub enum FilterExpr {
     SipStatus(CmpOp, u16),
     SipMethod(EqOp, String),
     SipCallId(String),
+    TracePresent,
+    TraceId(String),
+    TraceSpan(String),
+    TraceFormat(String),
     RtpSsrc(String),
     TlsJa3(String),
     IpFragmented(bool),
@@ -362,6 +366,20 @@ impl FilterExpr {
                         })
                     })
             }
+            Self::TracePresent => flow.has_trace(),
+            Self::TraceId(needle) => flow.has_trace_id(needle),
+            Self::TraceSpan(needle) => flow.traces.iter().any(|t| {
+                t.span_id
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+                    || t.parent_span_id
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+            }),
+            Self::TraceFormat(expected) => flow.traces.iter().any(|t| {
+                t.format.code().eq_ignore_ascii_case(expected)
+                    || t.format.label().eq_ignore_ascii_case(expected)
+            }),
             Self::RtpSsrc(needle) => flow
                 .stages
                 .iter()
@@ -667,6 +685,7 @@ fn looks_like_filter(input: &str) -> bool {
             | "kafka"
             | "oracle"
             | "tns"
+            | "trace"
     ) {
         return true;
     }
@@ -707,6 +726,8 @@ fn looks_like_filter(input: &str) -> bool {
         "sdp.",
         "rtp.",
         "rtcp.",
+        "trace.",
+        "trace_id",
         "port ",
         "port>",
         "port<",
@@ -1024,6 +1045,7 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         "lldp" => return Ok(FilterExpr::Proto(ProtoFilter::Lldp)),
         "stp" | "rstp" => return Ok(FilterExpr::Proto(ProtoFilter::Stp)),
         "ip.frag" | "ip.flags.mf" => return Ok(FilterExpr::IpFragmented(true)),
+        "trace" => return Ok(FilterExpr::TracePresent),
         "ws" | "websocket" => return Ok(FilterExpr::Proto(ProtoFilter::WebSocket)),
         "grpc" => return Ok(FilterExpr::Proto(ProtoFilter::Grpc)),
         "redis" => return Ok(FilterExpr::Proto(ProtoFilter::Redis)),
@@ -1081,6 +1103,9 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
             "proc" | "process" => Ok(FilterExpr::TextContains(TextField::Process, val)),
             "payload" => Ok(FilterExpr::PayloadContains(val)),
             "sip.call_id" | "sip.call-id" => Ok(FilterExpr::SipCallId(val)),
+            "trace.id" | "trace_id" => Ok(FilterExpr::TraceId(val)),
+            "trace.span" | "trace.span_id" => Ok(FilterExpr::TraceSpan(val)),
+            "trace.format" => Ok(FilterExpr::TraceFormat(val)),
             "rtp.ssrc" => Ok(FilterExpr::RtpSsrc(val)),
             "tls.ja3" => Ok(FilterExpr::TlsJa3(val)),
             _ => Err(format!("不支持的字段：{field}")),
@@ -1196,6 +1221,18 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
             CmpOp::Eq => Ok(FilterExpr::SipCallId(val.to_ascii_lowercase())),
             _ => Err(format!("{field} 仅支持 == 或 contains")),
         },
+        "trace.id" | "trace_id" => match op {
+            CmpOp::Eq => Ok(FilterExpr::TraceId(val.to_ascii_lowercase())),
+            _ => Err(format!("{field} 仅支持 == 或 contains")),
+        },
+        "trace.span" | "trace.span_id" => match op {
+            CmpOp::Eq => Ok(FilterExpr::TraceSpan(val.to_ascii_lowercase())),
+            _ => Err(format!("{field} 仅支持 == 或 contains")),
+        },
+        "trace.format" => match op {
+            CmpOp::Eq => Ok(FilterExpr::TraceFormat(val.to_ascii_lowercase())),
+            _ => Err(format!("{field} 仅支持 == 或 contains")),
+        },
         "rtp.ssrc" => match op {
             CmpOp::Eq => Ok(FilterExpr::RtpSsrc(val.to_ascii_lowercase())),
             _ => Err(format!("{field} 仅支持 == 或 contains")),
@@ -1283,6 +1320,9 @@ enum FieldKind {
     SipStatus,
     SipMethod,
     SipCallId,
+    TraceId,
+    TraceSpan,
+    TraceFormat,
     RtpSsrc,
     TlsJa3,
     FrameLen,
@@ -1391,6 +1431,30 @@ const FIELD_SPECS: &[FieldSpec] = &[
         name: "sip.call_id",
         desc: "SIP 会话 Call-ID",
         kind: FieldKind::SipCallId,
+        starter: false,
+    },
+    FieldSpec {
+        name: "trace",
+        desc: "包含分布式 Trace ID 的流",
+        kind: FieldKind::BareFlag,
+        starter: false,
+    },
+    FieldSpec {
+        name: "trace.id",
+        desc: "分布式 Trace ID (W3C/B3/SW8/ReqID)",
+        kind: FieldKind::TraceId,
+        starter: true,
+    },
+    FieldSpec {
+        name: "trace.span",
+        desc: "分布式 Span ID / Parent Span ID",
+        kind: FieldKind::TraceSpan,
+        starter: false,
+    },
+    FieldSpec {
+        name: "trace.format",
+        desc: "Trace 协议格式 (w3c/b3/sw8/jaeger)",
+        kind: FieldKind::TraceFormat,
         starter: false,
     },
     FieldSpec {
@@ -1694,9 +1758,12 @@ fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
             (">", "大于"),
             ("<", "小于"),
         ],
-        FieldKind::SipCallId | FieldKind::RtpSsrc | FieldKind::TlsJa3 => {
-            &[("contains", "包含子串"), ("==", "等于")]
-        }
+        FieldKind::SipCallId
+        | FieldKind::TraceId
+        | FieldKind::TraceSpan
+        | FieldKind::RtpSsrc
+        | FieldKind::TlsJa3 => &[("contains", "包含子串"), ("==", "等于")],
+        FieldKind::TraceFormat => &[("==", "等于")],
         FieldKind::TextHost | FieldKind::TextProc | FieldKind::Payload => {
             &[("contains", "包含子串")]
         }
@@ -1749,6 +1816,18 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
             ("ACK", "确认应答"),
         ],
         FieldKind::SipCallId => &[("\"call-\"", "按 Call-ID 串联会话")],
+        FieldKind::TraceId => &[("\"4bf92f35\"", "按 W3C / B3 / SW8 / Request-Id 过滤")],
+        FieldKind::TraceSpan => &[("\"00f067aa\"", "按 Span ID / Parent Span ID 过滤")],
+        FieldKind::TraceFormat => &[
+            ("w3c", "W3C traceparent (OTel)"),
+            ("b3", "Zipkin B3"),
+            ("sw8", "SkyWalking sw8"),
+            ("jaeger", "Jaeger uber-trace-id"),
+            ("xray", "AWS X-Ray"),
+            ("sqlcommenter", "SQL 注释 Trace"),
+            ("request-id", "X-Request-Id / Correlation-Id"),
+            ("sip", "SIP Call-ID"),
+        ],
         FieldKind::RtpSsrc => &[("\"0x\"", "十六进制或国标十进制 SSRC")],
         FieldKind::TlsJa3 => &[("\"771\"", "32 位 MD5 JA3 指纹")],
         FieldKind::FrameLen => &[("1000", ">1KB 大包"), ("1400", "接近 MTU"), ("64", "小包")],
@@ -2075,6 +2154,7 @@ pub struct FilterSuggestContext {
     pub hosts: Vec<String>,
     pub processes: Vec<String>,
     pub sip_call_ids: Vec<String>,
+    pub trace_ids: Vec<String>,
     pub rtp_ssrcs: Vec<String>,
     pub tls_ja3s: Vec<String>,
 }
@@ -2100,6 +2180,7 @@ impl FilterSuggestContext {
         let mut host_counts: HashMap<String, usize> = HashMap::new();
         let mut proc_counts: HashMap<String, usize> = HashMap::new();
         let mut call_id_counts: HashMap<String, usize> = HashMap::new();
+        let mut trace_id_counts: HashMap<String, usize> = HashMap::new();
         let mut ssrc_counts: HashMap<String, usize> = HashMap::new();
         let mut ja3_counts: HashMap<String, usize> = HashMap::new();
 
@@ -2141,6 +2222,12 @@ impl FilterSuggestContext {
                 }
             }
 
+            for tr in &flow.traces {
+                if !tr.trace_id.is_empty() {
+                    *trace_id_counts.entry(tr.trace_id.clone()).or_insert(0) += 1;
+                }
+            }
+
             // Cap deep packet scans per flow so context extraction stays fast.
             for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()).take(16) {
                 for layer in &pkt.layers {
@@ -2173,6 +2260,7 @@ impl FilterSuggestContext {
             hosts: top_freq_strings(host_counts, TOP_LIMIT),
             processes: top_freq_strings(proc_counts, TOP_LIMIT),
             sip_call_ids: top_freq_strings(call_id_counts, TOP_LIMIT),
+            trace_ids: top_freq_strings(trace_id_counts, TOP_LIMIT),
             rtp_ssrcs: top_freq_strings(ssrc_counts, TOP_LIMIT),
             tls_ja3s: top_freq_strings(ja3_counts, TOP_LIMIT),
         }
@@ -2209,6 +2297,11 @@ pub const FILTER_TEMPLATES: &[FilterTemplate] = &[
         desc: "同时展示 SIP 信令与关联 RTP 媒体流",
     },
     FilterTemplate {
+        expr: "trace",
+        label: "带 Trace 调用链",
+        desc: "筛选含 W3C / B3 / SW8 / Request-Id 的追踪会话",
+    },
+    FilterTemplate {
         expr: "frame.len > 1400",
         label: "大包 (>1400B)",
         desc: "定位接近 MTU 的大帧传输",
@@ -2227,6 +2320,7 @@ fn context_values_for(kind: FieldKind, ctx: &FilterSuggestContext) -> Vec<String
             .iter()
             .map(|v| format!("\"{v}\""))
             .collect(),
+        FieldKind::TraceId => ctx.trace_ids.iter().map(|v| format!("\"{v}\"")).collect(),
         FieldKind::RtpSsrc => ctx.rtp_ssrcs.iter().map(|v| format!("\"{v}\"")).collect(),
         FieldKind::TlsJa3 => ctx.tls_ja3s.iter().map(|v| format!("\"{v}\"")).collect(),
         _ => Vec::new(),
@@ -2745,6 +2839,7 @@ mod tests {
                 break_event: None,
             }],
             ai_summary: String::new(),
+            traces: Vec::new(),
         }
     }
 
@@ -3007,6 +3102,76 @@ mod tests {
         assert_eq!(complete_sugs[0].kind, "chip");
         assert_eq!(complete_sugs[0].label, "duration > 500");
 
-        assert_eq!(FILTER_TEMPLATES.len(), 5);
+        assert_eq!(FILTER_TEMPLATES.len(), 6);
+    }
+
+    #[test]
+    fn parses_and_evaluates_trace_filters_and_suggestions() {
+        let mut traced_flow = make_test_flow(
+            1,
+            TransportProto::Tcp,
+            "10.0.0.1",
+            51000,
+            "10.0.0.2",
+            8080,
+            120,
+            1,
+            "api.local",
+            "POST /orders",
+            None,
+        );
+        traced_flow.app_proto = AppProto::Http1;
+        traced_flow.traces.push(wirefin_core::TraceContext {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: Some("00f067aa0ba902b7".to_string()),
+            parent_span_id: None,
+            sampled: Some(true),
+            format: wirefin_core::TraceFormat::W3c,
+            trace_state: None,
+            parent_service: None,
+            parent_endpoint: None,
+            source_header: "traceparent".to_string(),
+            raw_value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+        });
+        let mut plain_flow = make_test_flow(
+            2,
+            TransportProto::Udp,
+            "10.0.0.1",
+            52000,
+            "8.8.8.8",
+            53,
+            25,
+            2,
+            "dns.google",
+            "DNS A",
+            None,
+        );
+        plain_flow.app_proto = AppProto::Dns;
+
+        let DisplayFilterStatus::Expr(e_trace) = parse_display_filter("trace") else {
+            panic!("trace should parse");
+        };
+        assert!(e_trace.matches(&traced_flow));
+        assert!(!e_trace.matches(&plain_flow));
+
+        let DisplayFilterStatus::Expr(e_id) =
+            parse_display_filter("trace.id contains 4bf92f35 && trace.format == w3c")
+        else {
+            panic!("trace.id + format should parse");
+        };
+        assert!(e_id.matches(&traced_flow));
+        assert!(!e_id.matches(&plain_flow));
+
+        let DisplayFilterStatus::Expr(e_span) =
+            parse_display_filter("trace.span == \"00f067aa0ba902b7\"")
+        else {
+            panic!("trace.span should parse");
+        };
+        assert!(e_span.matches(&traced_flow));
+
+        let ctx = FilterSuggestContext::from_flows(&[traced_flow]);
+        assert_eq!(ctx.trace_ids, vec!["4bf92f3577b34da6a3ce929d0e0e4736"]);
+        let sugs = suggest_completions_with_context("trace.id == ", &ctx);
+        assert_eq!(sugs[0].label, "\"4bf92f3577b34da6a3ce929d0e0e4736\"");
     }
 }

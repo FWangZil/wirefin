@@ -106,6 +106,7 @@ mod tests {
                 break_event: None,
             }],
             ai_summary: String::new(),
+            traces: Vec::new(),
         };
         let digest = build_flow_digest(&flow, &SecretRedactor::default());
         assert!(!digest.contains("eyJhbGci"));

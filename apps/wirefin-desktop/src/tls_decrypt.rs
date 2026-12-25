@@ -1519,6 +1519,7 @@ mod tests {
                 ],
             }],
             ai_summary: String::new(),
+            traces: Vec::new(),
         };
 
         let res = decrypt_flow_tlcp_with_sm2_keys(&flow, &[("*:443".to_string(), &sm2_key)])

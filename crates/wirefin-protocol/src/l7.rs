@@ -49,6 +49,7 @@ pub struct L7Meta {
     pub sip_has_sdp: bool,
     pub sip_sdp_media: Vec<crate::rtp::SdpMediaEndpoint>,
     pub routing_alert: Option<String>,
+    pub traces: Vec<wirefin_core::TraceContext>,
 }
 
 /// Output produced by an L7 dissector.
@@ -1440,6 +1441,7 @@ impl ProtocolDissector for Http1Dissector {
         };
 
         let mut headers = Vec::new();
+        let mut header_ranges: Vec<(String, ByteRange)> = Vec::new();
         let mut content_type: Option<String> = None;
         let mut content_encoding: Option<String> = None;
         if first_line_sep > 0 && first_line_end + first_line_sep < header_bytes.len() {
@@ -1457,6 +1459,7 @@ impl ProtocolDissector for Http1Dissector {
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim();
                     let val = v.trim();
+                    let range = ByteRange::new(base + line_start, base + line_start + rel_end);
                     if key.eq_ignore_ascii_case("host") {
                         meta.http_host = Some(val.to_string());
                     } else if key.eq_ignore_ascii_case("content-type") {
@@ -1467,9 +1470,10 @@ impl ProtocolDissector for Http1Dissector {
                     fields.push(FieldSpan {
                         name: key.to_string(),
                         value: val.to_string(),
-                        byte_range: ByteRange::new(base + line_start, base + line_start + rel_end),
+                        byte_range: range,
                         source: ByteSource::Frame,
                     });
+                    header_ranges.push((key.to_ascii_lowercase(), range));
                     headers.push((key.to_string(), val.to_string()));
                 }
                 if sep_len == 0 {
@@ -1477,6 +1481,54 @@ impl ProtocolDissector for Http1Dissector {
                 }
                 line_start += rel_end + sep_len;
             }
+        }
+
+        let extracted_traces = crate::trace::extract_traces_from_headers(&headers, None);
+        if !extracted_traces.is_empty() {
+            for t in &extracted_traces {
+                let anchor = header_ranges
+                    .iter()
+                    .find(|(k, _)| *k == t.source_header)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(ctx.payload_range);
+                fields.push(FieldSpan {
+                    name: "Trace ID".to_string(),
+                    value: t.trace_id.clone(),
+                    byte_range: anchor,
+                    source: ByteSource::Frame,
+                });
+                fields.push(FieldSpan {
+                    name: "Trace Format".to_string(),
+                    value: t.format.label().to_string(),
+                    byte_range: anchor,
+                    source: ByteSource::Frame,
+                });
+                if let Some(ref sid) = t.span_id {
+                    fields.push(FieldSpan {
+                        name: "Span ID".to_string(),
+                        value: sid.clone(),
+                        byte_range: anchor,
+                        source: ByteSource::Frame,
+                    });
+                }
+                if let Some(ref psid) = t.parent_span_id {
+                    fields.push(FieldSpan {
+                        name: "Parent Span ID".to_string(),
+                        value: psid.clone(),
+                        byte_range: anchor,
+                        source: ByteSource::Frame,
+                    });
+                }
+                if let Some(ref psvc) = t.parent_service {
+                    fields.push(FieldSpan {
+                        name: "Trace Parent Service".to_string(),
+                        value: psvc.clone(),
+                        byte_range: anchor,
+                        source: ByteSource::Frame,
+                    });
+                }
+            }
+            meta.traces = extracted_traces;
         }
 
         let (body_slice, body_start_offset) = match body_offset {

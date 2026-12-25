@@ -2,9 +2,10 @@
 //! Redis, MySQL, PostgreSQL, Kafka, and Oracle dissectors (consumed by Desktop UI, MCP, CLI & AI).
 
 use serde_json::{Map, Value};
-use wirefin_core::{AppProto, PacketId};
+use wirefin_core::{AppProto, PacketId, TraceContext};
 
 use crate::payload::{DecodedPayload, HttpTransaction, HttpVersion};
+use crate::trace::{dedup_traces, extract_traces_from_headers};
 
 /// High-level L7 application protocol family for a decoded transaction or message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,9 +143,14 @@ pub struct ProtocolTransaction {
     pub curl: Option<String>,
     pub request: Option<ProtocolMessageSide>,
     pub response: Option<ProtocolMessageSide>,
+    pub traces: Vec<TraceContext>,
 }
 
 impl ProtocolTransaction {
+    pub fn primary_trace(&self) -> Option<&TraceContext> {
+        self.traces.first()
+    }
+
     pub fn title(&self) -> String {
         if self.status_text.is_empty() {
             format!("{} {}", self.operation, self.target)
@@ -206,6 +212,44 @@ impl ProtocolTransaction {
         }
         if let Some(ref resp) = self.response {
             obj.insert("response".to_string(), resp.to_json_value());
+        }
+        if !self.traces.is_empty() {
+            let arr: Vec<Value> = self
+                .traces
+                .iter()
+                .map(|t| {
+                    let mut tm = Map::new();
+                    tm.insert("trace_id".to_string(), Value::String(t.trace_id.clone()));
+                    if let Some(ref sid) = t.span_id {
+                        tm.insert("span_id".to_string(), Value::String(sid.clone()));
+                    }
+                    if let Some(ref psid) = t.parent_span_id {
+                        tm.insert("parent_span_id".to_string(), Value::String(psid.clone()));
+                    }
+                    tm.insert(
+                        "format".to_string(),
+                        Value::String(t.format.code().to_string()),
+                    );
+                    if let Some(sampled) = t.sampled {
+                        tm.insert("sampled".to_string(), Value::Bool(sampled));
+                    }
+                    if let Some(ref ts) = t.trace_state {
+                        tm.insert("trace_state".to_string(), Value::String(ts.clone()));
+                    }
+                    if let Some(ref ps) = t.parent_service {
+                        tm.insert("parent_service".to_string(), Value::String(ps.clone()));
+                    }
+                    if let Some(ref pe) = t.parent_endpoint {
+                        tm.insert("parent_endpoint".to_string(), Value::String(pe.clone()));
+                    }
+                    tm.insert(
+                        "source_header".to_string(),
+                        Value::String(t.source_header.clone()),
+                    );
+                    Value::Object(tm)
+                })
+                .collect();
+            obj.insert("traces".to_string(), Value::Array(arr));
         }
         Value::Object(obj)
     }
@@ -304,6 +348,15 @@ impl ProtocolTransaction {
             stream_range: m.stream_range,
         });
 
+        let mut traces = Vec::new();
+        if let Some(ref req) = request {
+            traces.extend(extract_traces_from_headers(&req.metadata, None));
+        }
+        if let Some(ref resp) = response {
+            traces.extend(extract_traces_from_headers(&resp.metadata, None));
+        }
+        dedup_traces(&mut traces);
+
         Self {
             kind,
             index: tx.index,
@@ -319,6 +372,7 @@ impl ProtocolTransaction {
             curl,
             request,
             response,
+            traces,
         }
     }
 }
@@ -368,6 +422,7 @@ mod tests {
                 stream_range: (0, 21),
             }),
             response: None,
+            traces: Vec::new(),
         };
         let json = tx.to_pretty_json();
         assert!(json.contains("\"protocol\": \"Redis\""));

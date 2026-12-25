@@ -3,12 +3,16 @@
 pub mod engine;
 pub mod pcap;
 pub mod report;
+pub mod trace_graph;
 
 pub use engine::analyze_packets;
 pub use pcap::{
     CaptureData, read_capture, read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
 };
 pub use report::{build_demo_packets, format_flow_report};
+pub use trace_graph::{
+    TraceSpanNode, TraceSummary, TraceWaterfall, build_trace_waterfall, list_all_traces,
+};
 
 #[cfg(test)]
 mod tests {

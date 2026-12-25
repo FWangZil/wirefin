@@ -295,6 +295,19 @@ pub fn upgrade_http_to_grpc_tx(tx: &HttpTransaction, default_scheme: &str) -> Pr
         }
     }
     ptx.badges = extra_badges;
+    if let Some(ref req) = ptx.request {
+        ptx.traces.extend(crate::trace::extract_traces_from_headers(
+            &req.metadata,
+            None,
+        ));
+    }
+    if let Some(ref resp) = ptx.response {
+        ptx.traces.extend(crate::trace::extract_traces_from_headers(
+            &resp.metadata,
+            None,
+        ));
+    }
+    crate::trace::dedup_traces(&mut ptx.traces);
     ptx
 }
 

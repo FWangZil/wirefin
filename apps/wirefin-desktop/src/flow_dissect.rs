@@ -1315,6 +1315,7 @@ mod tests {
                 break_event: None,
             }],
             ai_summary: String::new(),
+            traces: Vec::new(),
         }
     }
 

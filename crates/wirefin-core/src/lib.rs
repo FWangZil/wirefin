@@ -4,6 +4,7 @@ pub mod error;
 pub mod flow;
 pub mod model;
 pub mod store;
+pub mod trace;
 
 pub use error::CoreError;
 pub use flow::{
@@ -18,6 +19,7 @@ pub use store::{
     DEFAULT_PACKET_CAPACITY, FlowFilter, FocusRange, PacketStore, SelectionState, SortOrder,
     TimeDisplayMode,
 };
+pub use trace::{TraceContext, TraceFormat};
 
 #[cfg(test)]
 mod tests {
@@ -72,6 +74,7 @@ mod tests {
             end_ns: 2_500_000,
             stages: Vec::new(),
             ai_summary: String::new(),
+            traces: Vec::new(),
         }
     }
 

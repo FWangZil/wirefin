@@ -1,4 +1,4 @@
-//! Headless MCP stdio/HTTP server exposing 12 forensic tools + 4 optional live capture tools.
+//! Headless MCP stdio/HTTP server exposing 14 forensic tools + 4 optional live capture tools.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
-use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
+use wirefin_analyzer::{
+    analyze_packets, build_trace_waterfall, list_all_traces, read_capture_with_secrets,
+    write_pcapng,
+};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{
     CaptureConfig, CaptureStatus, LibpcapSource, PacketSource, list_live_interfaces,
@@ -32,7 +35,7 @@ use wirefin_protocol::{
 use crate::json::{JsonValue, json_quote, parse_json};
 
 /// Read-only forensic MCP tool names (always exposed, including GUI-embedded servers).
-pub const READONLY_TOOL_NAMES: [&str; 12] = [
+pub const READONLY_TOOL_NAMES: [&str; 14] = [
     "open_capture",
     "get_capture_summary",
     "list_flows",
@@ -45,6 +48,8 @@ pub const READONLY_TOOL_NAMES: [&str; 12] = [
     "follow_stream",
     "get_dns_correlations",
     "compare_flows",
+    "list_traces",
+    "get_trace_waterfall",
 ];
 
 /// Headless live capture MCP tool names (disabled when server is read-only / GUI-managed).
@@ -55,8 +60,8 @@ pub const LIVE_CAPTURE_TOOL_NAMES: [&str; 4] = [
     "stop_capture",
 ];
 
-/// All 16 canonical MCP tool names exposed when live capture is enabled.
-pub const TOOL_NAMES: [&str; 16] = [
+/// All 18 canonical MCP tool names exposed when live capture is enabled.
+pub const TOOL_NAMES: [&str; 18] = [
     "open_capture",
     "get_capture_summary",
     "list_flows",
@@ -69,6 +74,8 @@ pub const TOOL_NAMES: [&str; 16] = [
     "follow_stream",
     "get_dns_correlations",
     "compare_flows",
+    "list_traces",
+    "get_trace_waterfall",
     "list_interfaces",
     "capture_live",
     "start_capture",
@@ -380,6 +387,8 @@ impl McpServer {
             "follow_stream" => self.tool_follow_stream(args),
             "get_dns_correlations" => self.tool_get_dns_correlations(args),
             "compare_flows" => self.tool_compare_flows(args),
+            "list_traces" => self.tool_list_traces(args),
+            "get_trace_waterfall" => self.tool_get_trace_waterfall(args),
             "list_interfaces" => self.tool_list_interfaces(),
             "capture_live" => self.tool_capture_live(args),
             "start_capture" => self.tool_start_capture(args),
@@ -542,6 +551,11 @@ impl McpServer {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        let trace_id_filter = args
+            .and_then(|a| a.get("trace_id"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let sort_by = args
             .and_then(|a| a.get("sort_by"))
             .and_then(JsonValue::as_str)
@@ -567,6 +581,11 @@ impl McpServer {
                 }
                 if let Some(ref proto) = protocol_filter
                     && !flow_matches_protocol(flow, proto)
+                {
+                    return false;
+                }
+                if let Some(ref tid) = trace_id_filter
+                    && !flow.has_trace_id(tid)
                 {
                     return false;
                 }
@@ -603,9 +622,13 @@ impl McpServer {
                 .as_ref()
                 .map(|p| format!(" | proc={}", p.name))
                 .unwrap_or_default();
+            let trace_str = flow
+                .primary_trace()
+                .map(|t| format!(" | trace={}:{}", t.format.code(), t.short_id()))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}",
+                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}{}",
                 flow.id.0,
                 flow.app_proto.label(),
                 self.redactor.redact_text(&flow.service_name),
@@ -614,7 +637,8 @@ impl McpServer {
                 flow.duration_ms(),
                 flow.packet_count(),
                 flag,
-                proc_str
+                proc_str,
+                trace_str
             );
         }
         if total_matched > limit {
@@ -1671,8 +1695,145 @@ impl McpServer {
         Ok(out)
     }
 
+    fn collect_decrypted_txs(&self) -> HashMap<FlowId, Vec<ProtocolTransaction>> {
+        let mut extra_txs = HashMap::new();
+        for flow in &self.flows {
+            if let Some((out, inp, _cipher)) = self.decrypted_streams.get(&flow.id) {
+                let alpn_h2 = flow_hints_h2(flow);
+                let dissected = dissect_protocol_streams(out, inp, "https", alpn_h2);
+                if !dissected.transactions.is_empty() {
+                    extra_txs.insert(flow.id, dissected.transactions);
+                }
+            }
+        }
+        extra_txs
+    }
+
     // -------------------------------------------------------------------------
-    // Tool 13: list_interfaces
+    // Tool 13: list_traces
+    // -------------------------------------------------------------------------
+    fn tool_list_traces(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let limit = parse_bounded_limit(args, "limit", DEFAULT_FLOW_LIMIT, MAX_FLOW_LIMIT);
+        let format_filter = args
+            .and_then(|a| a.get("format"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let only_errors = args
+            .and_then(|a| a.get("only_errors"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let extra_txs = self.collect_decrypted_txs();
+        let all = list_all_traces(&self.flows, &extra_txs);
+        let filtered: Vec<_> = all
+            .into_iter()
+            .filter(|t| {
+                if only_errors && t.error_spans == 0 {
+                    return false;
+                }
+                if let Some(ref fmt) = format_filter
+                    && !t
+                        .formats
+                        .iter()
+                        .any(|f| f.code() == fmt || f.label().eq_ignore_ascii_case(fmt))
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        let total = filtered.len();
+        let items: Vec<Value> = filtered
+            .into_iter()
+            .take(limit)
+            .map(|t| {
+                json!({
+                    "trace_id": t.trace_id,
+                    "formats": t.formats.iter().map(|f| f.code()).collect::<Vec<_>>(),
+                    "flow_ids": t.flow_ids.iter().map(|f| f.0).collect::<Vec<_>>(),
+                    "span_count": t.span_count,
+                    "error_spans": t.error_spans,
+                    "protocols": t.protocols,
+                    "root_operation": t.root_operation,
+                    "root_target": self.redactor.redact_text(&t.root_target),
+                    "total_duration_ms": round_ms(t.total_duration_ms),
+                    "total_retransmissions": t.total_retransmissions,
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "total_traces": total,
+            "returned": items.len(),
+            "traces": items,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 14: get_trace_waterfall
+    // -------------------------------------------------------------------------
+    fn tool_get_trace_waterfall(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let trace_id = args
+            .and_then(|a| a.get("trace_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required argument: trace_id".to_string())?;
+
+        let extra_txs = self.collect_decrypted_txs();
+        let Some(wf) = build_trace_waterfall(&self.flows, trace_id, &extra_txs) else {
+            return Err(format!("trace not found: {trace_id}"));
+        };
+
+        let spans: Vec<Value> = wf
+            .spans
+            .iter()
+            .map(|s| {
+                json!({
+                    "depth": s.depth,
+                    "flow_id": s.flow_id.0,
+                    "tx_index": s.tx_index,
+                    "protocol": s.protocol,
+                    "service": self.redactor.redact_text(&s.service_name),
+                    "endpoint": s.endpoint,
+                    "process": s.process_name,
+                    "operation": s.operation,
+                    "target": self.redactor.redact_text(&s.target),
+                    "status": s.status,
+                    "severity": severity_label(s.severity),
+                    "format": s.trace.format.code(),
+                    "span_id": s.trace.span_id,
+                    "parent_span_id": s.trace.parent_span_id,
+                    "parent_service": s.trace.parent_service.as_deref().map(|v| self.redactor.redact_text(v)),
+                    "parent_endpoint": s.trace.parent_endpoint.as_deref().map(|v| self.redactor.redact_text(v)),
+                    "source_header": s.trace.source_header,
+                    "offset_ms": round_ms(s.offset_ms),
+                    "duration_ms": round_ms(s.duration_ms),
+                    "tcp_retransmissions": s.tcp_retransmissions,
+                    "tcp_resets": s.tcp_resets,
+                    "tls_handshake_ms": s.tls_handshake_ms.map(round_ms),
+                    "network_hint": s.network_hint,
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "trace_id": wf.trace_id,
+            "formats": wf.formats.iter().map(|f| f.code()).collect::<Vec<_>>(),
+            "total_flows": wf.total_flows,
+            "total_spans": wf.total_spans,
+            "error_spans": wf.error_spans,
+            "total_duration_ms": round_ms(wf.total_duration_ms),
+            "spans": spans,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 15: list_interfaces
     // -------------------------------------------------------------------------
     fn tool_list_interfaces(&self) -> Result<String, String> {
         let perm = check_capture_permission();
@@ -2593,6 +2754,28 @@ fn redacted_tx_json(
             Value::Array(tx.badges.iter().map(|b| Value::String(b.clone())).collect()),
         );
     }
+    if !tx.traces.is_empty() {
+        obj.insert(
+            "traces".to_string(),
+            Value::Array(
+                tx.traces
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "trace_id": t.trace_id,
+                            "span_id": t.span_id,
+                            "parent_span_id": t.parent_span_id,
+                            "format": t.format.code(),
+                            "sampled": t.sampled,
+                            "parent_service": t.parent_service.as_deref().map(|v| redactor.redact_text(v)),
+                            "parent_endpoint": t.parent_endpoint.as_deref().map(|v| redactor.redact_text(v)),
+                            "source_header": t.source_header,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+    }
     if let Some(ref req) = tx.request {
         obj.insert(
             "request".to_string(),
@@ -2631,6 +2814,16 @@ fn tx_matches_query(tx: &ProtocolTransaction, query_lower: &str) -> bool {
 }
 
 fn find_tx_snippet(tx: &ProtocolTransaction, query_lower: &str) -> Option<String> {
+    for tr in &tx.traces {
+        if tr.matches_query(query_lower) {
+            return Some(format!(
+                "trace({}) {}: {}",
+                tr.format.label(),
+                tr.source_header,
+                tr.raw_value
+            ));
+        }
+    }
     let header_candidates = [
         tx.operation.as_str(),
         tx.target.as_str(),
@@ -2729,12 +2922,13 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "list_flows",
-            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), error, query filters, sort order, and limit",
+            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, error, query filters, sort order, and limit",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "only_errors": { "type": "boolean" },
                     "protocol": { "type": "string" },
+                    "trace_id": { "type": "string" },
                     "query": { "type": "string" },
                     "sort_by": { "type": "string", "enum": ["time", "duration", "packets", "errors"] },
                     "limit": { "type": "integer" }
@@ -2854,6 +3048,29 @@ fn tools_list_json(include_live_capture: bool) -> String {
                     "flow_b": { "type": "integer" }
                 },
                 "required": ["flow_a", "flow_b"]
+            }
+        },
+        {
+            "name": "list_traces",
+            "description": "List all distributed Trace IDs (W3C traceparent, Zipkin B3, SkyWalking sw8, Jaeger, AWS X-Ray, X-Request-Id, Kafka RecordBatch v2 headers, SQL sqlcommenter, SIP Call-ID) discovered across all captured flows",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["w3c", "b3", "sw8", "jaeger", "xray", "sqlcommenter", "request-id", "sip"] },
+                    "only_errors": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "get_trace_waterfall",
+            "description": "Build a cross-flow distributed trace waterfall for one trace_id, ordering HTTP/gRPC/Kafka/SQL/SIP spans by parent_span_id hierarchy and time offset with per-span TCP retransmission, RST, and TLS handshake network overlays",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "trace_id": { "type": "string" }
+                },
+                "required": ["trace_id"]
             }
         }
     ]) {

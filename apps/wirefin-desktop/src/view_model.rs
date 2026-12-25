@@ -280,6 +280,7 @@ mod tests {
             end_ns: 1_000_000,
             stages: Vec::new(),
             ai_summary: String::new(),
+            traces: Vec::new(),
         };
         let pkt = DecodedPacket {
             id: PacketId(1),

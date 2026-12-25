@@ -259,6 +259,7 @@ pub fn dissect_mysql_streams(
             curl: None,
             request: req_side,
             response: Some(resp_side),
+            traces: Vec::new(),
         });
     }
 
@@ -410,6 +411,8 @@ pub fn dissect_mysql_streams(
             _ => None,
         };
 
+        let sql_text = req_side.raw_text.as_deref().unwrap_or(&target);
+        let traces = crate::trace::extract_traces_from_sql(sql_text);
         txs.push(ProtocolTransaction {
             kind: ProtocolKind::MySql,
             index: txs.len(),
@@ -425,6 +428,7 @@ pub fn dissect_mysql_streams(
             curl: None,
             request: Some(req_side),
             response: resp_side,
+            traces,
         });
     }
 

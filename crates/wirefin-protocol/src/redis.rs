@@ -498,6 +498,7 @@ pub fn dissect_redis_streams(
             curl: None,
             request: req_side,
             response: resp_side,
+            traces: Vec::new(),
         });
     }
 

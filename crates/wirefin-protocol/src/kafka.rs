@@ -1,15 +1,21 @@
 //! Apache Kafka binary wire protocol dissector (request/response correlation & payload extraction).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 
+use flate2::read::GzDecoder;
 use serde_json::{Map, Value, json};
 
 use crate::payload::{DecodedPayload, ReassembledStream};
+use crate::trace::{dedup_traces, extract_traces_from_headers};
 use crate::transaction::{
     ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,
 };
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
+const MAX_RECORD_BATCH_DECOMPRESSED: usize = 4 * 1024 * 1024;
+const MAX_DECODED_RECORDS_PER_BATCH: usize = 64;
+const MAX_RECORD_HEADERS_META: usize = 32;
 const KAFKA_PORTS: &[u16] = &[9092, 9093, 9094, 19092, 29092];
 
 /// Maps a Kafka protocol API key to its canonical specification name.
@@ -357,7 +363,7 @@ pub fn dissect_kafka_streams(
 
         let resp_opt = resp_by_corr.get_mut(&corr_id).and_then(VecDeque::pop_front);
 
-        let (resp_side, status_text, severity, error_detail, resp_size, duration_ns) =
+        let (resp_side, resp_traces, status_text, severity, error_detail, resp_size, duration_ns) =
             if let Some(resp) = resp_opt {
                 let mut r_offset = resp.body_start;
                 if req.header.flexible
@@ -393,6 +399,9 @@ pub fn dissect_kafka_streams(
                         format!("{code} ({})", kafka_error_name(code)),
                     ));
                 }
+                append_bounded_kafka_headers(&mut meta, &resp_parsed.record_headers);
+                let resp_traces =
+                    extract_traces_from_headers(&resp_parsed.record_headers, Some("kafka.header."));
 
                 let raw_text = serde_json::to_string_pretty(&resp_parsed.json).ok();
                 let payload = make_json_payload(resp_parsed.json);
@@ -424,6 +433,7 @@ pub fn dissect_kafka_streams(
 
                 (
                     Some(side),
+                    resp_traces,
                     status_text,
                     severity,
                     error_detail,
@@ -431,7 +441,15 @@ pub fn dissect_kafka_streams(
                     duration_ns,
                 )
             } else {
-                (None, "…".to_string(), TxSeverity::Ok, None, 0, None)
+                (
+                    None,
+                    Vec::new(),
+                    "…".to_string(),
+                    TxSeverity::Ok,
+                    None,
+                    0,
+                    None,
+                )
             };
 
         let target = req_parsed
@@ -451,6 +469,11 @@ pub fn dissect_kafka_streams(
         if req.header.flexible {
             req_meta.push(("Header".to_string(), "Flexible (v2)".to_string()));
         }
+        append_bounded_kafka_headers(&mut req_meta, &req_parsed.record_headers);
+        let mut traces =
+            extract_traces_from_headers(&req_parsed.record_headers, Some("kafka.header."));
+        traces.extend(resp_traces);
+        dedup_traces(&mut traces);
 
         let req_raw_text = serde_json::to_string_pretty(&req_parsed.json).ok();
         let req_payload = make_json_payload(req_parsed.json);
@@ -489,6 +512,7 @@ pub fn dissect_kafka_streams(
             curl: None,
             request: Some(req_side),
             response: resp_side,
+            traces,
         });
     }
 
@@ -498,12 +522,24 @@ pub fn dissect_kafka_streams(
 struct ParsedRequestBody {
     target: Option<String>,
     json: Value,
+    record_headers: Vec<(String, String)>,
 }
 
 struct ParsedResponseBody {
     error_code: Option<i16>,
     summary: Option<String>,
     json: Value,
+    record_headers: Vec<(String, String)>,
+}
+
+/// Decoded record extracted from a Kafka RecordBatch v2 (`magic == 2`).
+#[derive(Debug, Clone)]
+pub struct DecodedKafkaRecord {
+    pub offset: i64,
+    pub timestamp_ms: i64,
+    pub key: Option<String>,
+    pub value_preview: Option<String>,
+    pub headers: Vec<(String, String)>,
 }
 
 fn make_json_payload(value: Value) -> DecodedPayload {
@@ -533,6 +569,7 @@ fn decode_request_body(
 
     let mut cur = 0usize;
     let mut target: Option<String> = None;
+    let mut record_headers: Vec<(String, String)> = Vec::new();
 
     match api_key {
         0 => {
@@ -580,6 +617,25 @@ fn decode_request_body(
                                         "record_batch_bytes".to_string(),
                                         json!(rec_bytes.len()),
                                     );
+                                    let records = parse_kafka_record_batches(rec_bytes);
+                                    if !records.is_empty() {
+                                        let mut rec_json = Vec::new();
+                                        for rec in records.iter().take(16) {
+                                            let mut hmap = Map::new();
+                                            for (hk, hv) in &rec.headers {
+                                                hmap.insert(hk.clone(), Value::String(hv.clone()));
+                                                record_headers.push((hk.clone(), hv.clone()));
+                                            }
+                                            rec_json.push(json!({
+                                                "offset": rec.offset,
+                                                "timestamp_ms": rec.timestamp_ms,
+                                                "key": rec.key,
+                                                "value_preview": rec.value_preview,
+                                                "headers": Value::Object(hmap),
+                                            }));
+                                        }
+                                        m.insert("records".to_string(), Value::Array(rec_json));
+                                    }
                                     let previews = extract_text_previews(rec_bytes, 3);
                                     if !previews.is_empty() {
                                         m.insert("message_preview".to_string(), json!(previews));
@@ -782,6 +838,7 @@ fn decode_request_body(
     ParsedRequestBody {
         target,
         json: Value::Object(obj),
+        record_headers,
     }
 }
 
@@ -795,6 +852,7 @@ fn decode_response_body(
     let mut cur = 0usize;
     let mut error_code: Option<i16> = None;
     let mut summary: Option<String> = None;
+    let mut record_headers: Vec<(String, String)> = Vec::new();
 
     match api_key {
         0 => {
@@ -965,9 +1023,21 @@ fn decode_response_body(
                             }
                             let mut rec_len = 0usize;
                             let mut previews = Vec::new();
+                            let mut decoded_records: Vec<DecodedKafkaRecord> = Vec::new();
                             if let Some((rec_bytes, next_r)) = read_bytes(body, cur, flexible) {
                                 cur = next_r;
                                 rec_len = rec_bytes.len();
+                                decoded_records = parse_kafka_record_batches(rec_bytes);
+                                for rec in &decoded_records {
+                                    for (hk, hv) in &rec.headers {
+                                        record_headers.push((hk.clone(), hv.clone()));
+                                    }
+                                    if total_previews.len() < 3
+                                        && let Some(ref vp) = rec.value_preview
+                                    {
+                                        total_previews.push(vp.clone());
+                                    }
+                                }
                                 previews = extract_text_previews(rec_bytes, 3);
                                 if total_previews.len() < 3 {
                                     total_previews.extend(previews.iter().cloned());
@@ -982,6 +1052,28 @@ fn decode_response_body(
                                 "high_watermark": hwm,
                                 "records_bytes": rec_len,
                             });
+                            if !decoded_records.is_empty()
+                                && let Some(m) = p_obj.as_object_mut()
+                            {
+                                let rec_json: Vec<Value> = decoded_records
+                                    .iter()
+                                    .take(16)
+                                    .map(|rec| {
+                                        let mut hmap = Map::new();
+                                        for (hk, hv) in &rec.headers {
+                                            hmap.insert(hk.clone(), Value::String(hv.clone()));
+                                        }
+                                        json!({
+                                            "offset": rec.offset,
+                                            "timestamp_ms": rec.timestamp_ms,
+                                            "key": rec.key,
+                                            "value_preview": rec.value_preview,
+                                            "headers": Value::Object(hmap),
+                                        })
+                                    })
+                                    .collect();
+                                m.insert("records".to_string(), Value::Array(rec_json));
+                            }
                             if !previews.is_empty()
                                 && let Some(m) = p_obj.as_object_mut()
                             {
@@ -1214,6 +1306,7 @@ fn decode_response_body(
         error_code,
         summary,
         json: Value::Object(obj),
+        record_headers,
     }
 }
 
@@ -1355,6 +1448,222 @@ fn format_uuid(b: &[u8]) -> String {
         b[14],
         b[15]
     )
+}
+
+fn read_varint_zigzag(buf: &[u8], off: usize) -> Option<(i64, usize)> {
+    let (raw, next) = read_uvarint(buf, off)?;
+    let decoded = ((raw >> 1) as i64) ^ -((raw & 1) as i64);
+    Some((decoded, next))
+}
+
+fn append_bounded_kafka_headers(meta: &mut Vec<(String, String)>, headers: &[(String, String)]) {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut added = 0usize;
+    for (k, v) in headers {
+        if added >= MAX_RECORD_HEADERS_META {
+            break;
+        }
+        let meta_key = format!("kafka.header.{k}");
+        if seen.insert((meta_key.clone(), v.clone())) {
+            meta.push((meta_key, v.clone()));
+            added += 1;
+        }
+    }
+}
+
+/// Parses one or more Kafka RecordBatch v2 (`magic == 2`) frames from a raw partition record set.
+///
+/// Supports uncompressed (`codec == 0`) and gzip (`codec == 1`, bounded to 4 MiB).
+/// Unsupported compression codecs (Snappy/LZ4/Zstd) are skipped gracefully without failing.
+pub fn parse_kafka_record_batches(raw: &[u8]) -> Vec<DecodedKafkaRecord> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+
+    while offset + 61 <= raw.len() {
+        let Some(base_offset) = read_i64_be(raw, offset) else {
+            break;
+        };
+        let Some(batch_length) = read_i32_be(raw, offset + 8) else {
+            break;
+        };
+        if batch_length < 49 {
+            break;
+        }
+        let Some(batch_end) = offset
+            .checked_add(12)
+            .and_then(|v| v.checked_add(batch_length as usize))
+        else {
+            break;
+        };
+        if batch_end > raw.len() {
+            break;
+        }
+        let magic = raw[offset + 16];
+        if magic != 2 {
+            offset = batch_end;
+            continue;
+        }
+        let Some(attributes) = read_i16_be(raw, offset + 21) else {
+            break;
+        };
+        let Some(base_timestamp) = read_i64_be(raw, offset + 27) else {
+            break;
+        };
+        let Some(records_count) = read_i32_be(raw, offset + 57) else {
+            break;
+        };
+        if records_count <= 0 {
+            offset = batch_end;
+            continue;
+        }
+
+        let codec = attributes & 0x07;
+        let records_raw = &raw[offset + 61..batch_end];
+        let decompressed: Vec<u8>;
+        let rec_buf: &[u8] = match codec {
+            0 => records_raw,
+            1 => {
+                let decoder = GzDecoder::new(records_raw);
+                let mut limited = decoder.take((MAX_RECORD_BATCH_DECOMPRESSED + 1) as u64);
+                let mut buf = Vec::new();
+                if limited.read_to_end(&mut buf).is_err()
+                    || buf.len() > MAX_RECORD_BATCH_DECOMPRESSED
+                {
+                    offset = batch_end;
+                    continue;
+                }
+                decompressed = buf;
+                &decompressed
+            }
+            // Snappy (2), LZ4 (3), Zstd (4) skipped gracefully.
+            _ => {
+                offset = batch_end;
+                continue;
+            }
+        };
+
+        let mut cur = 0usize;
+        for _ in 0..(records_count as usize).min(MAX_DECODED_RECORDS_PER_BATCH) {
+            let Some((rec_len, after_len)) = read_varint_zigzag(rec_buf, cur) else {
+                break;
+            };
+            if rec_len <= 0 {
+                break;
+            }
+            let Some(rec_end) = after_len.checked_add(rec_len as usize) else {
+                break;
+            };
+            if rec_end > rec_buf.len() {
+                break;
+            }
+            let r = &rec_buf[after_len..rec_end];
+            cur = rec_end;
+
+            let mut rc = 1usize; // skip attributes(i8)
+            if rc > r.len() {
+                break;
+            }
+            let Some((ts_delta, next_ts)) = read_varint_zigzag(r, rc) else {
+                break;
+            };
+            rc = next_ts;
+            let Some((off_delta, next_off)) = read_varint_zigzag(r, rc) else {
+                break;
+            };
+            rc = next_off;
+
+            let Some((key_len, next_kl)) = read_varint_zigzag(r, rc) else {
+                break;
+            };
+            rc = next_kl;
+            let key = if key_len >= 0 {
+                let Some(k_end) = rc.checked_add(key_len as usize) else {
+                    break;
+                };
+                if k_end > r.len() {
+                    break;
+                }
+                let k_str = String::from_utf8_lossy(&r[rc..k_end]).into_owned();
+                rc = k_end;
+                Some(k_str)
+            } else {
+                None
+            };
+
+            let Some((val_len, next_vl)) = read_varint_zigzag(r, rc) else {
+                break;
+            };
+            rc = next_vl;
+            let value_preview = if val_len >= 0 {
+                let Some(v_end) = rc.checked_add(val_len as usize) else {
+                    break;
+                };
+                if v_end > r.len() {
+                    break;
+                }
+                let v_str = String::from_utf8_lossy(&r[rc..v_end]).into_owned();
+                rc = v_end;
+                Some(truncate_preview(&v_str, 160))
+            } else {
+                None
+            };
+
+            let mut headers = Vec::new();
+            if let Some((hdr_count, next_hc)) = read_varint_zigzag(r, rc)
+                && hdr_count > 0
+            {
+                rc = next_hc;
+                for _ in 0..(hdr_count as usize).min(64) {
+                    let Some((hk_len, next_hkl)) = read_varint_zigzag(r, rc) else {
+                        break;
+                    };
+                    rc = next_hkl;
+                    if hk_len < 0 {
+                        break;
+                    }
+                    let Some(hk_end) = rc.checked_add(hk_len as usize) else {
+                        break;
+                    };
+                    if hk_end > r.len() {
+                        break;
+                    }
+                    let hk = String::from_utf8_lossy(&r[rc..hk_end]).into_owned();
+                    rc = hk_end;
+
+                    let Some((hv_len, next_hvl)) = read_varint_zigzag(r, rc) else {
+                        break;
+                    };
+                    rc = next_hvl;
+                    let hv = if hv_len >= 0 {
+                        let Some(hv_end) = rc.checked_add(hv_len as usize) else {
+                            break;
+                        };
+                        if hv_end > r.len() {
+                            break;
+                        }
+                        let s = String::from_utf8_lossy(&r[rc..hv_end]).into_owned();
+                        rc = hv_end;
+                        s
+                    } else {
+                        String::new()
+                    };
+                    headers.push((hk, hv));
+                }
+            }
+
+            out.push(DecodedKafkaRecord {
+                offset: base_offset.saturating_add(off_delta),
+                timestamp_ms: base_timestamp.saturating_add(ts_delta),
+                key,
+                value_preview,
+                headers,
+            });
+        }
+
+        offset = batch_end;
+    }
+
+    out
 }
 
 /// Scans a raw Kafka record batch slice for readable UTF-8 / JSON message previews.
@@ -1657,5 +1966,202 @@ mod tests {
         assert!(!is_flexible_version(18, 2));
         assert!(is_flexible_version(18, 3));
         assert!(is_flexible_version(18, 4));
+    }
+
+    fn write_zigzag_varint(out: &mut Vec<u8>, val: i64) {
+        let mut z = ((val << 1) ^ (val >> 63)) as u64;
+        while z >= 0x80 {
+            out.push(((z as u8) & 0x7f) | 0x80);
+            z >>= 7;
+        }
+        out.push(z as u8);
+    }
+
+    fn build_record_batch_v2(
+        base_offset: i64,
+        base_ts: i64,
+        codec: i16,
+        key: Option<&[u8]>,
+        value: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut rec_body = Vec::new();
+        rec_body.push(0); // attributes
+        write_zigzag_varint(&mut rec_body, 5); // timestampDelta
+        write_zigzag_varint(&mut rec_body, 0); // offsetDelta
+        match key {
+            Some(k) => {
+                write_zigzag_varint(&mut rec_body, k.len() as i64);
+                rec_body.extend_from_slice(k);
+            }
+            None => write_zigzag_varint(&mut rec_body, -1),
+        }
+        write_zigzag_varint(&mut rec_body, value.len() as i64);
+        rec_body.extend_from_slice(value);
+        write_zigzag_varint(&mut rec_body, headers.len() as i64);
+        for (hk, hv) in headers {
+            write_zigzag_varint(&mut rec_body, hk.len() as i64);
+            rec_body.extend_from_slice(hk.as_bytes());
+            write_zigzag_varint(&mut rec_body, hv.len() as i64);
+            rec_body.extend_from_slice(hv.as_bytes());
+        }
+
+        let mut records_bytes = Vec::new();
+        write_zigzag_varint(&mut records_bytes, rec_body.len() as i64);
+        records_bytes.extend_from_slice(&rec_body);
+
+        let payload = if codec == 1 {
+            use std::io::Write;
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&records_bytes).unwrap();
+            enc.finish().unwrap()
+        } else {
+            records_bytes
+        };
+
+        let batch_length = (49 + payload.len()) as i32;
+        let mut batch = Vec::with_capacity(12 + batch_length as usize);
+        batch.extend_from_slice(&base_offset.to_be_bytes());
+        batch.extend_from_slice(&batch_length.to_be_bytes());
+        batch.extend_from_slice(&0i32.to_be_bytes()); // partitionLeaderEpoch
+        batch.push(2u8); // magic = 2
+        batch.extend_from_slice(&0u32.to_be_bytes()); // crc placeholder
+        batch.extend_from_slice(&codec.to_be_bytes()); // attributes
+        batch.extend_from_slice(&0i32.to_be_bytes()); // lastOffsetDelta
+        batch.extend_from_slice(&base_ts.to_be_bytes()); // baseTimestamp
+        batch.extend_from_slice(&(base_ts + 5).to_be_bytes()); // maxTimestamp
+        batch.extend_from_slice(&(-1i64).to_be_bytes()); // producerId
+        batch.extend_from_slice(&(-1i16).to_be_bytes()); // producerEpoch
+        batch.extend_from_slice(&(-1i32).to_be_bytes()); // baseSequence
+        batch.extend_from_slice(&1i32.to_be_bytes()); // recordsCount
+        batch.extend_from_slice(&payload);
+        batch
+    }
+
+    #[test]
+    fn decodes_record_batch_v2_uncompressed_and_gzip_in_produce_and_fetch() {
+        let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-aabbccddeeff0011-01";
+        let sw8 = "1-dHJhY2UtOTk=-c2VnLTE=-3-b3JkZXItYXBp-aW5zdC0x-L3BheQ==-a2Fma2E=";
+        let batch_plain = build_record_batch_v2(
+            10,
+            1_700_000_000_000,
+            0,
+            Some(b"order-1"),
+            br#"{"id":1}"#,
+            &[("traceparent", traceparent)],
+        );
+        let batch_gz = build_record_batch_v2(
+            20,
+            1_700_000_001_000,
+            1,
+            Some(b"order-2"),
+            br#"{"id":2}"#,
+            &[("sw8", sw8)],
+        );
+
+        let parsed_plain = parse_kafka_record_batches(&batch_plain);
+        assert_eq!(parsed_plain.len(), 1);
+        assert_eq!(parsed_plain[0].offset, 10);
+        assert_eq!(parsed_plain[0].key.as_deref(), Some("order-1"));
+        assert_eq!(parsed_plain[0].headers[0].0, "traceparent");
+
+        let parsed_gz = parse_kafka_record_batches(&batch_gz);
+        assert_eq!(parsed_gz.len(), 1);
+        assert_eq!(parsed_gz[0].offset, 20);
+        assert_eq!(parsed_gz[0].headers[0].0, "sw8");
+
+        // Produce v7 request with uncompressed batch containing traceparent header
+        let mut prod = write_req_header(0, 7, 100, "order-svc", false);
+        prod.extend_from_slice(&(-1i16).to_be_bytes()); // transactional_id
+        prod.extend_from_slice(&1i16.to_be_bytes()); // acks
+        prod.extend_from_slice(&5000i32.to_be_bytes()); // timeout_ms
+        prod.extend_from_slice(&1i32.to_be_bytes()); // topics
+        prod.extend_from_slice(&6i16.to_be_bytes());
+        prod.extend_from_slice(b"orders");
+        prod.extend_from_slice(&1i32.to_be_bytes()); // partitions
+        prod.extend_from_slice(&0i32.to_be_bytes()); // partition 0
+        prod.extend_from_slice(&(batch_plain.len() as i32).to_be_bytes());
+        prod.extend_from_slice(&batch_plain);
+
+        // Fetch v7 request + response with gzip batch containing sw8 header
+        let mut fetch = write_req_header(1, 7, 101, "consumer-svc", false);
+        fetch.extend_from_slice(&(-1i32).to_be_bytes()); // replica_id
+        fetch.extend_from_slice(&500i32.to_be_bytes()); // max_wait_ms
+        fetch.extend_from_slice(&1i32.to_be_bytes()); // min_bytes
+        fetch.extend_from_slice(&1024i32.to_be_bytes()); // max_bytes
+        fetch.push(0); // isolation_level
+        fetch.extend_from_slice(&0i32.to_be_bytes()); // session_id
+        fetch.extend_from_slice(&0i32.to_be_bytes()); // session_epoch
+        fetch.extend_from_slice(&1i32.to_be_bytes()); // topics
+        fetch.extend_from_slice(&6i16.to_be_bytes());
+        fetch.extend_from_slice(b"orders");
+        fetch.extend_from_slice(&1i32.to_be_bytes()); // partitions
+        fetch.extend_from_slice(&0i32.to_be_bytes()); // partition 0
+        fetch.extend_from_slice(&20i64.to_be_bytes()); // fetch_offset
+        fetch.extend_from_slice(&0i64.to_be_bytes()); // log_start_offset
+        fetch.extend_from_slice(&1024i32.to_be_bytes()); // max_bytes
+
+        let mut fetch_resp = Vec::new();
+        fetch_resp.extend_from_slice(&101i32.to_be_bytes()); // corr
+        fetch_resp.extend_from_slice(&0i32.to_be_bytes()); // throttle_ms
+        fetch_resp.extend_from_slice(&0i16.to_be_bytes()); // error_code
+        fetch_resp.extend_from_slice(&0i32.to_be_bytes()); // session_id
+        fetch_resp.extend_from_slice(&1i32.to_be_bytes()); // topics
+        fetch_resp.extend_from_slice(&6i16.to_be_bytes());
+        fetch_resp.extend_from_slice(b"orders");
+        fetch_resp.extend_from_slice(&1i32.to_be_bytes()); // partitions
+        fetch_resp.extend_from_slice(&0i32.to_be_bytes()); // partition 0
+        fetch_resp.extend_from_slice(&0i16.to_be_bytes()); // error_code
+        fetch_resp.extend_from_slice(&21i64.to_be_bytes()); // high_watermark
+        fetch_resp.extend_from_slice(&21i64.to_be_bytes()); // last_stable_offset
+        fetch_resp.extend_from_slice(&0i64.to_be_bytes()); // log_start_offset
+        fetch_resp.extend_from_slice(&0i32.to_be_bytes()); // aborted_txns
+        fetch_resp.extend_from_slice(&(batch_gz.len() as i32).to_be_bytes());
+        fetch_resp.extend_from_slice(&batch_gz);
+
+        let mut outbound = frame(&prod);
+        outbound.extend_from_slice(&frame(&fetch));
+        let inbound = frame(&fetch_resp);
+
+        let txs = dissect_kafka_streams(
+            &make_stream(outbound, 1_000, 1),
+            &make_stream(inbound, 2_000, 2),
+        );
+        assert_eq!(txs.len(), 2);
+
+        // Produce transaction carries W3C trace from RecordBatch v2 header
+        assert_eq!(txs[0].traces.len(), 1);
+        assert_eq!(
+            txs[0].traces[0].trace_id,
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(txs[0].traces[0].source_header, "kafka.header.traceparent");
+        assert!(
+            txs[0]
+                .request
+                .as_ref()
+                .unwrap()
+                .metadata
+                .iter()
+                .any(|(k, _)| k == "kafka.header.traceparent")
+        );
+
+        // Fetch transaction carries SkyWalking SW8 trace from gzip RecordBatch v2 header
+        assert_eq!(txs[1].traces.len(), 1);
+        assert_eq!(txs[1].traces[0].trace_id, "trace-99");
+        assert_eq!(
+            txs[1].traces[0].parent_service.as_deref(),
+            Some("order-api")
+        );
+        assert_eq!(txs[1].traces[0].source_header, "kafka.header.sw8");
+        assert!(
+            txs[1]
+                .response
+                .as_ref()
+                .unwrap()
+                .metadata
+                .iter()
+                .any(|(k, _)| k == "kafka.header.sw8")
+        );
     }
 }

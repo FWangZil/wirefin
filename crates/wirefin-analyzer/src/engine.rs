@@ -171,8 +171,12 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut detected_service: Option<String> = None;
     let mut detected_app: Option<AppProto> = None;
     let mut title_hint: Option<String> = None;
+    let mut packet_traces: Vec<wirefin_core::TraceContext> = Vec::new();
 
     for mut pkt in builder.packets {
+        if !pkt.l7_meta.traces.is_empty() {
+            packet_traces.extend(pkt.l7_meta.traces.iter().cloned());
+        }
         let ts = pkt.decoded.timestamp_ns;
         pkt.decoded.rel_ns = ts.saturating_sub(start_ns);
         pkt.decoded.delta_prev_ns = ts.saturating_sub(prev_ns);
@@ -1000,7 +1004,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
         )
     };
 
-    FlowChain {
+    let mut flow = FlowChain {
         id: builder.id,
         key: builder.key,
         app_proto,
@@ -1013,7 +1017,39 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
         end_ns,
         stages,
         ai_summary,
+        traces: packet_traces,
+    };
+
+    if total_packets > 0
+        && matches!(
+            app_proto,
+            AppProto::Http1
+                | AppProto::Grpc
+                | AppProto::Kafka
+                | AppProto::MySql
+                | AppProto::Postgres
+                | AppProto::Sip
+        )
+    {
+        let streams = wirefin_protocol::reassemble_flow_streams(&flow);
+        let scheme = if app_proto == AppProto::Sip {
+            "sip"
+        } else {
+            "http"
+        };
+        let hint_h2 = app_proto == AppProto::Grpc;
+        let out = wirefin_protocol::dissect_protocol_streams(
+            &streams.outbound,
+            &streams.inbound,
+            scheme,
+            hint_h2,
+        );
+        for tx in out.transactions {
+            flow.traces.extend(tx.traces);
+        }
     }
+    wirefin_protocol::dedup_traces(&mut flow.traces);
+    flow
 }
 
 fn stage_title(kind: &StageKind) -> String {

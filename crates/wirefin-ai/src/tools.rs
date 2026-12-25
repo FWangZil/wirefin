@@ -266,10 +266,12 @@ pub fn build_forensic_tool_system_prompt(
              <wirefin_tool name=\"TOOL_NAME\">{\"param\":\"value\"}</wirefin_tool>\n\n\
              可用工具（参数均为 JSON 对象，无参可传 {}）：\n\
              - get_capture_summary {}: 获取当前抓包总览（总帧数、流数、错误/警告数、协议分布、最慢流 Top 列表）。\n\
-             - list_flows {\"limit\":20,\"protocol\":\"\",\"query\":\"\",\"only_errors\":false,\"sort_by\":\"time|duration|packets|errors\"}: 按条件筛选并排序流列表。\n\
-             - get_flow_transactions {\"flow_id\":1,\"limit\":20}: 获取指定流的解码事务摘要（HTTP/gRPC/WebSocket/SIP·SDP/RTP·RTCP/Redis/MySQL/PostgreSQL/Kafka/Oracle 请求、响应、状态码、SQL/key/topic/Call-ID/SSRC、耗时）。\n\
+             - list_flows {\"limit\":20,\"protocol\":\"\",\"trace_id\":\"\",\"query\":\"\",\"only_errors\":false,\"sort_by\":\"time|duration|packets|errors\"}: 按协议/Trace ID/关键词筛选并排序流列表。\n\
+             - list_traces {\"format\":\"\",\"only_errors\":false,\"limit\":30}: 列出抓包中自动识别出的全部分布式 Trace ID（W3C traceparent / Zipkin B3 / SkyWalking sw8 / Jaeger / AWS X-Ray / X-Request-Id / Kafka RecordBatch v2 Header / SQL sqlcommenter / SIP Call-ID）。\n\
+             - get_trace_waterfall {\"trace_id\":\"...\"}: 按 parent_span_id 层级与时间偏移还原指定 Trace ID 的跨流调用瀑布树，并叠加每跳的 TCP 重传/RST/TLS 握手耗时网络诊断。\n\
+             - get_flow_transactions {\"flow_id\":1,\"limit\":20}: 获取指定流的解码事务摘要（HTTP/gRPC/WebSocket/SIP·SDP/RTP·RTCP/Redis/MySQL/PostgreSQL/Kafka/Oracle 请求、响应、状态码、Trace Context、SQL/key/topic/Call-ID/SSRC、耗时）。\n\
              - get_flow_timeline {\"flow_id\":1,\"max_packets\":40}: 获取指定流的时间线阶段、报文间隔与异常断点。\n\
-             - search_payloads {\"query\":\"keyword\",\"flow_id\":null,\"limit\":20}: 在解码载荷、Header、URL、SQL、Call-ID/SSRC、路由控制面字段（OSPF/BGP/IS-IS/LLDP/VRRP 等）与文本内容中搜索关键词。\n\
+             - search_payloads {\"query\":\"keyword\",\"flow_id\":null,\"limit\":20}: 在解码载荷、Header、Trace ID/Span ID、URL、SQL、Call-ID/SSRC、路由控制面字段（OSPF/BGP/IS-IS/LLDP/VRRP 等）与文本内容中搜索关键词。\n\
              - get_expert_findings {\"severity\":\"all|error|warn\",\"limit\":25}: 获取专家诊断发现（高延迟、RST、重传、校验和异常、分片、证书过期、RTP 丢包、BGP NOTIFICATION、BFD Down、IS-IS Overload/Purge、VRRP 主备切换、L7 错误响应等）。\n\
              - get_packet_layers {\"packet_id\":1}: 查看指定帧号/包 ID 的协议分层解析详情（含 L1–L4 字段、OSPF/BGP/IS-IS/BFD/VRRP/EIGRP/GRE/IPsec/PIM/LLDP/STP 路由与控制面字段、TCP Options/iRTT/Bytes in Flight、DNS RR、TLS JA3/证书摘要、RTP/RTCP/GB28181 PS）。\n\
              - get_dns_correlations {\"flow_id\":1}: 查看指定流的 DNS 解析关联、SIP Call-ID 跨流关联及 SDP ↔ RTP/RTCP/GB28181 媒体流关联。\n\

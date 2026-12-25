@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use crate::model::{DecodedPacket, FlowId, PacketId, ProcessInfo, StageId};
+use crate::trace::TraceContext;
 
 /// Transport protocol used by a 5-tuple flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,9 +235,29 @@ pub struct FlowChain {
     pub end_ns: u64,
     pub stages: Vec<FlowStage>,
     pub ai_summary: String,
+    pub traces: Vec<TraceContext>,
 }
 
 impl FlowChain {
+    pub fn primary_trace(&self) -> Option<&TraceContext> {
+        self.traces.first()
+    }
+
+    pub fn has_trace(&self) -> bool {
+        !self.traces.is_empty()
+    }
+
+    pub fn has_trace_id(&self, needle: &str) -> bool {
+        let needle_lower = needle.trim().to_ascii_lowercase();
+        if needle_lower.is_empty() {
+            return false;
+        }
+        self.traces.iter().any(|t| {
+            let tid = t.trace_id.to_ascii_lowercase();
+            tid == needle_lower || tid.contains(&needle_lower)
+        })
+    }
+
     pub fn group_key(&self) -> &str {
         self.process
             .as_ref()

@@ -1529,6 +1529,13 @@ impl ProtocolDissector for SipDissector {
             })
             .unwrap_or_default();
 
+        let sip_traces = msg
+            .call_id
+            .as_deref()
+            .and_then(crate::trace::trace_from_sip_call_id)
+            .into_iter()
+            .collect();
+
         let meta = L7Meta {
             sip_method: msg.method,
             sip_uri: msg.request_uri,
@@ -1541,6 +1548,7 @@ impl ProtocolDissector for SipDissector {
             sip_via_branch: msg.via_branch,
             sip_has_sdp: sdp.is_some(),
             sip_sdp_media,
+            traces: sip_traces,
             ..L7Meta::default()
         };
 
@@ -2020,6 +2028,15 @@ pub fn dissect_sip_streams(
         };
         let response_size = tx.response.as_ref().map(|r| r.byte_len).unwrap_or(0);
 
+        let tx_traces = tx
+            .request
+            .call_id
+            .as_deref()
+            .or_else(|| tx.response.as_ref().and_then(|r| r.call_id.as_deref()))
+            .and_then(crate::trace::trace_from_sip_call_id)
+            .into_iter()
+            .collect();
+
         out.push(ProtocolTransaction {
             kind: ProtocolKind::Sip,
             index: i,
@@ -2035,6 +2052,7 @@ pub fn dissect_sip_streams(
             curl: None,
             request: Some(req_side),
             response: resp_side,
+            traces: tx_traces,
         });
     }
 
@@ -2065,6 +2083,12 @@ pub fn dissect_sip_streams(
             .unwrap_or("—")
             .to_string();
         let byte_len = orphan.byte_len;
+        let orphan_traces = orphan
+            .call_id
+            .as_deref()
+            .and_then(crate::trace::trace_from_sip_call_id)
+            .into_iter()
+            .collect();
         let resp_side = orphan.to_side("Response", Some("Unmatched SIP response".to_string()));
         out.push(ProtocolTransaction {
             kind: ProtocolKind::Sip,
@@ -2081,6 +2105,7 @@ pub fn dissect_sip_streams(
             curl: None,
             request: None,
             response: Some(resp_side),
+            traces: orphan_traces,
         });
     }
 

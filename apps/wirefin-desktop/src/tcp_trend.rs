@@ -162,6 +162,7 @@ mod tests {
             end_ns: 0,
             stages: Vec::new(),
             ai_summary: String::new(),
+            traces: Vec::new(),
         };
         let t = compute_tcp_trend(&flow);
         assert_eq!(t.total_packets, 0);

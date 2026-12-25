@@ -421,6 +421,7 @@ pub fn dissect_oracle_streams(
                 packet_ids: in_pids,
                 stream_range: (in_pkt.stream_start, in_pkt.stream_end),
             }),
+            traces: Vec::new(),
         });
     }
 
@@ -652,6 +653,7 @@ fn build_oracle_tx(
         curl: None,
         request: Some(req_side),
         response: resp_side,
+        traces: Vec::new(),
     }
 }
 

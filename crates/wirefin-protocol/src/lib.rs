@@ -17,6 +17,7 @@ pub mod redis;
 pub mod routing;
 pub mod rtp;
 pub mod sip;
+pub mod trace;
 pub mod transaction;
 pub mod websocket;
 
@@ -69,6 +70,9 @@ pub use rtp::{
 pub use sip::{
     SdpMedia, SdpSession, SipDissector, dissect_sip_streams, looks_like_sip, looks_like_sip_packet,
     parse_sdp,
+};
+pub use trace::{
+    dedup_traces, extract_traces_from_headers, extract_traces_from_sql, trace_from_sip_call_id,
 };
 pub use transaction::{
     ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,

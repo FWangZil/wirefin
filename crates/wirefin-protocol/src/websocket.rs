@@ -494,6 +494,7 @@ fn build_ws_transaction(index: usize, ev: WsEvent) -> ProtocolTransaction {
         curl: None,
         request,
         response,
+        traces: Vec::new(),
     }
 }
 

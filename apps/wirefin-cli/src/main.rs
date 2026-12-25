@@ -58,7 +58,7 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
-    /// 提取并展示拆包后的协议事务（HTTP/1.1、HTTP/2、gRPC、WebSocket、SIP/SDP、Redis、MySQL、PostgreSQL、Kafka、Oracle）。
+    /// 提取并展示拆包后的协议事务（HTTP/1.1、HTTP/2、gRPC、WebSocket、SIP/SDP、Redis、MySQL、PostgreSQL、Kafka RecordBatch v2、Oracle，含 Trace Context）。
     Txs {
         /// 输入的 .pcap 或 .pcapng 文件路径
         path: PathBuf,
@@ -87,7 +87,7 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
-    /// 全抓包深度检索 URL、SQL、Redis Key、Kafka Topic、Oracle 报错、路由控制面字段（OSPF/BGP/IS-IS/LLDP/VRRP）及 JSON/Protobuf 载荷。
+    /// 全抓包深度检索 URL、SQL、Trace ID/Span ID、Redis Key、Kafka Topic/Header、Oracle 报错、路由控制面字段（OSPF/BGP/IS-IS/LLDP/VRRP）及 JSON/Protobuf 载荷。
     Search {
         /// 输入的 .pcap 或 .pcapng 文件路径
         path: PathBuf,
@@ -120,6 +120,28 @@ enum Commands {
         #[arg(long)]
         protocol: Option<String>,
         /// 最多返回告警条数
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// 输出结构化 JSON
+        #[arg(long)]
+        json: bool,
+        /// 禁用敏感字段自动脱敏
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// 列出全抓包中的分布式 Trace ID（W3C/B3/SkyWalking sw8/Jaeger/X-Ray/Request-Id/Kafka/SQL/SIP），或按指定 Trace ID 渲染跨流调用瀑布树与底层网络诊断。
+    Trace {
+        /// 输入的 .pcap 或 .pcapng 文件路径
+        path: PathBuf,
+        /// 可选：指定要展开跨流调用瀑布的 Trace ID（省略则列出全部 Trace ID）
+        trace_id: Option<String>,
+        /// 按 Trace 格式筛选（w3c | b3 | sw8 | jaeger | xray | sqlcommenter | request-id | sip）
+        #[arg(long)]
+        format: Option<String>,
+        /// 仅显示包含异常 Span 的 Trace
+        #[arg(long)]
+        errors: bool,
+        /// 最多列出的 Trace 条数
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// 输出结构化 JSON
@@ -168,7 +190,7 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// 启动 headless MCP Server（支持免启动 stdio 与仅回环 HTTP 双模式，暴露 16 个深度取证与无头抓包工具），或安装/管理本机客户端配置。
+    /// 启动 headless MCP Server（支持免启动 stdio 与仅回环 HTTP 双模式，暴露 18 个深度取证与无头抓包工具），或安装/管理本机客户端配置。
     Mcp {
         /// 可选管理子命令：install | uninstall | status | config
         #[command(subcommand)]
@@ -308,6 +330,23 @@ fn main() {
             &path,
             &severity,
             protocol.as_deref(),
+            limit,
+            json,
+            no_redact,
+        ),
+        Commands::Trace {
+            path,
+            trace_id,
+            format,
+            errors,
+            limit,
+            json,
+            no_redact,
+        } => run_trace(
+            &path,
+            trace_id.as_deref(),
+            format.as_deref(),
+            errors,
             limit,
             json,
             no_redact,
@@ -633,6 +672,121 @@ fn run_expert(
         }
     } else {
         println!("{out}");
+    }
+    Ok(())
+}
+
+fn run_trace(
+    path: &PathBuf,
+    trace_id: Option<&str>,
+    format: Option<&str>,
+    only_errors: bool,
+    limit: usize,
+    as_json: bool,
+    no_redact: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut server = load_server(path, no_redact)?;
+    if let Some(tid) = trace_id {
+        let args = json!({ "trace_id": tid });
+        let out = server.call_tool_direct("get_trace_waterfall", &args.to_string())?;
+        if as_json {
+            println!("{out}");
+            return Ok(());
+        }
+        let val: Value = serde_json::from_str(&out)?;
+        let total_flows = val.get("total_flows").and_then(Value::as_u64).unwrap_or(0);
+        let total_spans = val.get("total_spans").and_then(Value::as_u64).unwrap_or(0);
+        let error_spans = val.get("error_spans").and_then(Value::as_u64).unwrap_or(0);
+        let total_ms = val
+            .get("total_duration_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        println!(
+            "Trace {} ({total_flows} flows, {total_spans} spans, {error_spans} errors, {total_ms:.1}ms):",
+            val.get("trace_id").and_then(Value::as_str).unwrap_or(tid)
+        );
+        if let Some(spans) = val.get("spans").and_then(Value::as_array) {
+            for sp in spans {
+                let depth = sp.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let indent = "  ".repeat(depth);
+                let branch = if depth == 0 { "●" } else { "└─" };
+                let fid = sp.get("flow_id").and_then(Value::as_u64).unwrap_or(0);
+                let proto = sp.get("protocol").and_then(Value::as_str).unwrap_or("-");
+                let op = sp.get("operation").and_then(Value::as_str).unwrap_or("-");
+                let target = sp.get("target").and_then(Value::as_str).unwrap_or("-");
+                let status = sp.get("status").and_then(Value::as_str).unwrap_or("-");
+                let off_ms = sp.get("offset_ms").and_then(Value::as_f64).unwrap_or(0.0);
+                let dur_ms = sp.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0);
+                let hint = sp
+                    .get("network_hint")
+                    .and_then(Value::as_str)
+                    .map(|h| format!("  [NET: {h}]"))
+                    .unwrap_or_default();
+                println!(
+                    "  {indent}{branch} +{off_ms:>6.1}ms ({dur_ms:>6.1}ms) Flow #{fid:<3} [{proto}] {op} {target} ({status}){hint}"
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let mut args = json!({
+        "only_errors": only_errors,
+        "limit": limit,
+    });
+    if let Some(fmt) = format {
+        args["format"] = Value::String(fmt.to_string());
+    }
+    let out = server.call_tool_direct("list_traces", &args.to_string())?;
+    if as_json {
+        println!("{out}");
+        return Ok(());
+    }
+    let val: Value = serde_json::from_str(&out)?;
+    let Some(traces) = val.get("traces").and_then(Value::as_array) else {
+        println!("{out}");
+        return Ok(());
+    };
+    if traces.is_empty() {
+        println!("No distributed traces found.");
+        return Ok(());
+    }
+    println!("Discovered {} distributed trace(s):", traces.len());
+    for t in traces {
+        let tid = t.get("trace_id").and_then(Value::as_str).unwrap_or("-");
+        let spans = t.get("span_count").and_then(Value::as_u64).unwrap_or(0);
+        let errs = t.get("error_spans").and_then(Value::as_u64).unwrap_or(0);
+        let dur = t
+            .get("total_duration_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let retrans = t
+            .get("total_retransmissions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let root_op = t
+            .get("root_operation")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let root_target = t.get("root_target").and_then(Value::as_str).unwrap_or("-");
+        let fmts = t
+            .get("formats")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let net_note = if retrans > 0 {
+            format!("  ↻{retrans}")
+        } else {
+            String::new()
+        };
+        println!(
+            "  {tid:<34} [{fmts:<10}] {spans:>2} spans ({errs} err) {dur:>7.1}ms{net_note}  {root_op} {root_target}"
+        );
     }
     Ok(())
 }

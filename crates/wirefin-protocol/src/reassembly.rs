@@ -671,6 +671,7 @@ mod tests {
                 break_event: None,
             }],
             ai_summary: String::new(),
+            traces: Vec::new(),
         };
 
         let streams = reassemble_tcp_flow(&flow);
