@@ -149,6 +149,11 @@ impl<R: Read> StreamingPcapReader<R> {
         }
     }
 
+    /// Returns `true` once a valid PCAP or PCAPNG stream header has been parsed.
+    pub fn has_header(&self) -> bool {
+        !matches!(self.format, StreamFormat::Uninitialized)
+    }
+
     /// Reads the next decoded `RawPacket` from the stream.
     ///
     /// Returns `Ok(None)` on a clean EOF at a packet or block boundary.

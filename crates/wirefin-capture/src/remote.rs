@@ -699,6 +699,27 @@ impl PacketSource for RemotePacketSource {
                 let mut pcap = StreamingPcapReader::new(reader, 1, iface_label);
                 let mut count: u64 = 0;
 
+                let read_stderr_settled = |tail: &Arc<Mutex<String>>, wait_if_empty: bool| {
+                    let read_now = || {
+                        tail.lock()
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    let mut msg = read_now();
+                    if wait_if_empty && msg.is_empty() {
+                        // Allow the concurrent stderr drain thread to collect final SSH diagnostics
+                        // before classifying an early stdout EOF as an error vs clean stop.
+                        for _ in 0..15 {
+                            thread::sleep(Duration::from_millis(10));
+                            msg = read_now();
+                            if !msg.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    msg
+                };
+
                 loop {
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
@@ -717,13 +738,17 @@ impl PacketSource for RemotePacketSource {
                             if stop_flag.load(Ordering::SeqCst) {
                                 break;
                             }
-                            let stderr_msg = stderr_tail
-                                .lock()
-                                .map(|s| s.trim().to_string())
-                                .unwrap_or_default();
-                            if count == 0 && !stderr_msg.is_empty() {
+                            let stderr_msg = read_stderr_settled(&stderr_tail, count == 0);
+                            if !stderr_msg.is_empty() && count == 0 {
                                 if let Ok(mut s) = shared_status.lock() {
                                     *s = CaptureStatus::Error(stderr_msg);
+                                }
+                            } else if !pcap.has_header() {
+                                if let Ok(mut s) = shared_status.lock() {
+                                    *s = CaptureStatus::Error(
+                                        "remote capture stream closed before PCAP header (check SSH login, tcpdump/dumpcap, or sudo privileges)"
+                                            .to_string(),
+                                    );
                                 }
                             } else if let Ok(mut s) = shared_status.lock() {
                                 *s = CaptureStatus::Stopped;
@@ -734,10 +759,7 @@ impl PacketSource for RemotePacketSource {
                             if stop_flag.load(Ordering::SeqCst) {
                                 break;
                             }
-                            let stderr_msg = stderr_tail
-                                .lock()
-                                .map(|s| s.trim().to_string())
-                                .unwrap_or_default();
+                            let stderr_msg = read_stderr_settled(&stderr_tail, count == 0);
                             let msg = if stderr_msg.is_empty() {
                                 err.to_string()
                             } else {
@@ -996,5 +1018,36 @@ WF_TCPDUMP_D_END
         assert_eq!(received[1].data.as_ref(), &[0xaa, 0xbb, 0xcc, 1]);
         src.stop();
         assert_eq!(src.status(), &CaptureStatus::Stopped);
+    }
+
+    #[test]
+    fn remote_packet_source_reports_error_on_empty_eof_before_header() {
+        let transport = Arc::new(MockRemoteTransport {
+            stdout: Vec::new(),
+            stderr: String::new(),
+        });
+        let cfg = RemoteCaptureConfig {
+            target: SshTargetConfig::parse_target_spec("root@192.0.2.1"),
+            iface: "eth0".into(),
+            ..RemoteCaptureConfig::default()
+        };
+        let mut src = RemotePacketSource::new(transport, cfg, SshRuntimeAuth::default());
+        src.start().unwrap();
+
+        let mut saw_error = false;
+        for _ in 0..40 {
+            let _ = src.poll_batch(16);
+            if matches!(src.status(), CaptureStatus::Error(_)) {
+                saw_error = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_error,
+            "expected early empty EOF before PCAP header to report Error, got {:?}",
+            src.status()
+        );
+        src.stop();
     }
 }

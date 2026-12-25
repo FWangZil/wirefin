@@ -99,7 +99,10 @@ use crate::tls_decrypt::{
     TlsDecryptResult, decrypt_flow_tlcp_with_sm2_keys, decrypt_flow_tls13, format_decrypted_text,
 };
 use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot};
-use crate::ui_kit::button::{segmented_item, segmented_track, toolbar_icon_btn, toolbar_pill_btn};
+use crate::ui_kit::button::{
+    action_btn_ghost, action_btn_primary, action_btn_secondary, segmented_item, segmented_track,
+    toolbar_icon_btn, toolbar_pill_btn,
+};
 use crate::ui_kit::icon::{wf_icon, wf_icon_colored};
 use crate::ui_kit::input::{wf_input, wf_textarea};
 use crate::ui_kit::menu::{
@@ -864,6 +867,16 @@ impl AnalysisScope {
     }
 }
 
+struct CaptureRollbackSnapshot {
+    flows: Vec<FlowChain>,
+    source_label: String,
+    active_capture_label: Option<String>,
+    selection: SelectionState,
+    embedded_keylog: Option<SslKeyLog>,
+    flow_sslkeylogs: HashMap<FlowId, SslKeyLog>,
+    pinned_flows: BTreeSet<FlowId>,
+}
+
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -932,6 +945,8 @@ pub(crate) struct WirefinApp {
     capture_ifaces: Vec<InterfaceInfo>,
     selected_iface: String,
     capture_running: bool,
+    capture_generation: u64,
+    capture_rollback: Option<CaptureRollbackSnapshot>,
     capture_stop: Arc<AtomicBool>,
     capture_packets: Arc<Mutex<Vec<RawPacket>>>,
     capture_error: Arc<Mutex<Option<String>>>,
@@ -1413,12 +1428,12 @@ impl WirefinApp {
         });
         let ssh_pw_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("••••••••")
+                .placeholder(i18n::t(ssh_lang, "ssh.field.pw_ph"))
                 .masked(true)
         });
         let ssh_sudo_pw_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("••••••••")
+                .placeholder(i18n::t(ssh_lang, "ssh.field.pw_ph"))
                 .masked(true)
         });
         let ssh_iface_input = cx.new(|cx| {
@@ -1495,6 +1510,8 @@ impl WirefinApp {
             capture_ifaces,
             selected_iface,
             capture_running: false,
+            capture_generation: 0,
+            capture_rollback: None,
             capture_stop: Arc::new(AtomicBool::new(false)),
             capture_packets: Arc::new(Mutex::new(Vec::new())),
             capture_error: Arc::new(Mutex::new(None)),
@@ -3792,9 +3809,49 @@ impl WirefinApp {
         }
     }
 
+    fn snapshot_capture_for_rollback(&mut self) {
+        if self.flows.is_empty() {
+            return;
+        }
+        self.capture_rollback = Some(CaptureRollbackSnapshot {
+            flows: self.flows.clone(),
+            source_label: self.source_label.clone(),
+            active_capture_label: self.active_capture_label.clone(),
+            selection: self.selection.clone(),
+            embedded_keylog: self.embedded_keylog.clone(),
+            flow_sslkeylogs: self.flow_sslkeylogs.clone(),
+            pinned_flows: self.pinned_flows.clone(),
+        });
+    }
+
+    fn restore_capture_rollback(&mut self) -> bool {
+        let Some(snap) = self.capture_rollback.take() else {
+            return false;
+        };
+        if !self.flows.is_empty() {
+            return false;
+        }
+        self.flows = snap.flows;
+        self.source_label = snap.source_label;
+        self.active_capture_label = snap.active_capture_label;
+        self.selection = snap.selection;
+        self.embedded_keylog = snap.embedded_keylog;
+        self.flow_sslkeylogs = snap.flow_sslkeylogs;
+        self.pinned_flows = snap.pinned_flows;
+        self.refresh_expert_counts();
+        self.invalidate_deep_flow_cache();
+        true
+    }
+
     fn close_capture(&mut self, cx: &mut Context<Self>) {
         if self.capture_running {
             self.stop_live_capture(cx);
+        }
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.capture_rollback = None;
+        self.active_capture_label = None;
+        if !self.ai_in_flight {
+            self.ai_open = false;
         }
         self.flows.clear();
         self.invalidate_deep_flow_cache();
@@ -3827,6 +3884,9 @@ impl WirefinApp {
         if self.capture_running {
             self.stop_live_capture(cx);
         }
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        self.capture_rollback = None;
+        self.active_capture_label = None;
         self.open_menu = None;
         self.ai_model_picker_open = false;
         self.ai_history_open = false;
@@ -4013,6 +4073,9 @@ impl WirefinApp {
                 }
                 src.stop();
             });
+            self.snapshot_capture_for_rollback();
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+            let cap_gen = self.capture_generation;
             self.flows.clear();
             self.embedded_keylog = None;
             self.flow_sslkeylogs.clear();
@@ -4048,7 +4111,7 @@ impl WirefinApp {
                         .await;
                     let keep_going = this
                         .update(cx, |app, cx| {
-                            if !app.capture_running {
+                            if app.capture_generation != cap_gen || !app.capture_running {
                                 return false;
                             }
                             let thread_finished =
@@ -4063,8 +4126,12 @@ impl WirefinApp {
                                     let _ = handle.join();
                                 }
                                 app.capture_running = false;
-                                app.source_label =
-                                    crate::tr_fmt!("抓包失败 · {msg}", "Capture failed · {msg}");
+                                if !app.restore_capture_rollback() {
+                                    app.source_label = crate::tr_fmt!(
+                                        "抓包失败 · {msg}",
+                                        "Capture failed · {msg}"
+                                    );
+                                }
                                 app.update_status =
                                     crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
                                 cx.notify();
@@ -4079,6 +4146,9 @@ impl WirefinApp {
                                     let _ = handle.join();
                                 }
                                 app.capture_running = false;
+                                if app.flows.is_empty() {
+                                    let _ = app.restore_capture_rollback();
+                                }
                                 app.update_status = crate::i18n::tr("实时抓包已停止").to_string();
                                 cx.notify();
                                 return false;
@@ -4280,9 +4350,8 @@ impl WirefinApp {
     }
 
     fn start_remote_ssh_capture(&mut self, override_iface: Option<String>, cx: &mut Context<Self>) {
-        if self.capture_running {
-            self.stop_live_capture(cx);
-        }
+        // Validate target & interface BEFORE stopping any existing capture so validation errors
+        // never disrupt an active workspace or capture session.
         let target = match self.build_ssh_target_from_inputs(cx) {
             Ok(t) => t,
             Err(err) => {
@@ -4298,6 +4367,9 @@ impl WirefinApp {
                 Some(crate::i18n::tr("请先填写远端网卡名（如 any / eth0）").to_string());
             cx.notify();
             return;
+        }
+        if self.capture_running {
+            self.stop_live_capture(cx);
         }
         let bpf_filter = self.ssh_bpf_input.read(cx).value().trim().to_string();
         let auth = self.build_ssh_runtime_auth_from_inputs(cx);
@@ -4361,6 +4433,9 @@ impl WirefinApp {
         });
 
         let cap_label = format!("SSH · {label} ({iface})");
+        self.snapshot_capture_for_rollback();
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        let cap_gen = self.capture_generation;
         self.iface_picker_open = false;
         self.ssh_probe_error = None;
         self.flows.clear();
@@ -4397,7 +4472,7 @@ impl WirefinApp {
                     .await;
                 let keep_going = this
                     .update(cx, |app, cx| {
-                        if !app.capture_running {
+                        if app.capture_generation != cap_gen || !app.capture_running {
                             return false;
                         }
                         let thread_finished =
@@ -4412,10 +4487,15 @@ impl WirefinApp {
                                 let _ = handle.join();
                             }
                             app.capture_running = false;
-                            app.source_label =
-                                crate::tr_fmt!("抓包失败 · {msg}", "Capture failed · {msg}");
+                            if !app.restore_capture_rollback() {
+                                app.source_label =
+                                    crate::tr_fmt!("抓包失败 · {msg}", "Capture failed · {msg}");
+                            }
                             app.update_status =
                                 crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
+                            app.ssh_probe_error = Some(msg);
+                            app.iface_picker_tab = "ssh";
+                            app.iface_picker_open = true;
                             cx.notify();
                             return false;
                         }
@@ -4428,6 +4508,9 @@ impl WirefinApp {
                                 let _ = handle.join();
                             }
                             app.capture_running = false;
+                            if app.flows.is_empty() {
+                                let _ = app.restore_capture_rollback();
+                            }
                             app.update_status = crate::i18n::tr("实时抓包已停止").to_string();
                             cx.notify();
                             return false;
@@ -4448,19 +4531,27 @@ impl WirefinApp {
         if !self.capture_running {
             return;
         }
+        self.capture_generation = self.capture_generation.wrapping_add(1);
         self.capture_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
         }
         self.capture_running = false;
-        if let Ok(mut err) = self.capture_error.lock()
-            && let Some(msg) = err.take()
-        {
+        let err_msg = self
+            .capture_error
+            .lock()
+            .ok()
+            .and_then(|mut err| err.take());
+        if let Some(msg) = err_msg {
+            let _ = self.restore_capture_rollback();
             self.update_status = crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
             cx.notify();
             return;
         }
         self.flush_captured_packets();
+        if self.flows.is_empty() {
+            let _ = self.restore_capture_rollback();
+        }
         cx.notify();
     }
 
@@ -4474,6 +4565,7 @@ impl WirefinApp {
             self.update_status = crate::i18n::tr("实时抓包已停止（0 个报文）").to_string();
             return;
         }
+        self.capture_rollback = None;
         let pkt_count = snapshot.len();
         let prev_flow = self.selection.selected_flow;
         let prev_pkt = self.selection.selected_packet;
@@ -4547,8 +4639,12 @@ impl WirefinApp {
         let iface_disp = self.selected_iface_display();
         if self.capture_running {
             let count = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
+            let active_disp = self
+                .active_capture_label
+                .as_deref()
+                .unwrap_or(iface_disp.as_str());
             format!(
-                "{prefix}{iface_disp} {} ({count} pkts)",
+                "{prefix}{active_disp} {} ({count} pkts)",
                 self.t("status.capture_running")
             )
         } else if self.capture_perm.is_ready() {
@@ -5148,6 +5244,27 @@ impl WirefinApp {
         });
         self.mcp_cli_path_input.update(cx, |inp, cx| {
             inp.set_placeholder(crate::i18n::tr("自动"), window, cx);
+        });
+        self.ssh_host_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.host_ph"), window, cx);
+        });
+        self.ssh_user_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.user_ph"), window, cx);
+        });
+        self.ssh_key_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.key_ph"), window, cx);
+        });
+        self.ssh_jump_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.jump_ph"), window, cx);
+        });
+        self.ssh_pw_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.pw_ph"), window, cx);
+        });
+        self.ssh_sudo_pw_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.pw_ph"), window, cx);
+        });
+        self.ssh_bpf_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.bpf_ph"), window, cx);
         });
     }
 
@@ -19490,7 +19607,10 @@ impl WirefinApp {
 
         let is_ssh_tab = self.iface_picker_tab == "ssh";
         let summary_text = if is_ssh_tab {
-            self.t("ssh.subtitle").to_string()
+            self.ssh_probe_result
+                .as_ref()
+                .map(|p| format!("{} · {} ifaces", p.hostname, p.interfaces.len()))
+                .unwrap_or_default()
         } else if down_count > 0 {
             format!("{up_count} UP · {down_count} DOWN")
         } else {
@@ -19499,11 +19619,12 @@ impl WirefinApp {
 
         let mut ssh_body = v_flex()
             .id("ssh-capture-scroll")
-            .flex_1()
+            .w_full()
+            .flex_shrink(1.0)
             .min_h_0()
             .overflow_y_scroll()
-            .p_4()
-            .gap_3();
+            .p(tokens::SPACE_4)
+            .gap(tokens::SPACE_3);
 
         if is_ssh_tab {
             let saved_hosts = self.app_settings.saved_ssh_hosts.clone();
@@ -19513,8 +19634,8 @@ impl WirefinApp {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(tokens::FONT_MICRO)
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(tokens::FONT_CAPTION)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted)
                                 .child(self.t("ssh.saved_hosts")),
                         )
@@ -19545,7 +19666,7 @@ impl WirefinApp {
                                     .child(
                                         div()
                                             .font_family(mono.clone())
-                                            .text_size(tokens::FONT_MICRO)
+                                            .text_size(tokens::FONT_CAPTION)
                                             .text_color(pal.fg)
                                             .child(SharedString::from(lbl)),
                                     )
@@ -19579,7 +19700,7 @@ impl WirefinApp {
 
             let field_lbl = |txt: &'static str| {
                 div()
-                    .text_size(tokens::FONT_MICRO)
+                    .text_size(tokens::FONT_CAPTION)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(txt)
@@ -19601,7 +19722,7 @@ impl WirefinApp {
                             )
                             .child(
                                 v_flex()
-                                    .w(px(76.))
+                                    .w(px(72.))
                                     .flex_shrink_0()
                                     .gap_1()
                                     .child(field_lbl(self.t("ssh.field.port")))
@@ -19658,7 +19779,7 @@ impl WirefinApp {
                                     .child(wf_input(&self.ssh_sudo_pw_input)),
                             ),
                     )
-                    // Row 4: Remote iface + Privilege + Snaplen
+                    // Row 4: Remote iface + Privilege + Snaplen (256B / 2KB / 64KB)
                     .child(
                         h_flex()
                             .gap_2()
@@ -19727,6 +19848,18 @@ impl WirefinApp {
                                         segmented_track(pal)
                                             .child(
                                                 segmented_item(
+                                                    "ssh-snap-256",
+                                                    "256B",
+                                                    self.ssh_snaplen == 256,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_snaplen = 256;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
                                                     "ssh-snap-2048",
                                                     "2KB",
                                                     self.ssh_snaplen == 2048,
@@ -19752,111 +19885,12 @@ impl WirefinApp {
                                     ),
                             ),
                     )
-                    // Row 5: Remote BPF + options
+                    // Row 5: Remote BPF filter
                     .child(
                         v_flex()
                             .gap_1()
                             .child(field_lbl(self.t("ssh.field.bpf")))
-                            .child(wf_input(&self.ssh_bpf_input))
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .pt(tokens::SPACE_1)
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                h_flex()
-                                                    .id("ssh-toggle-excl")
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.ssh_exclude_self =
-                                                            !this.ssh_exclude_self;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(status_dot(if self.ssh_exclude_self {
-                                                        ok
-                                                    } else {
-                                                        muted
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .text_size(tokens::FONT_MICRO)
-                                                            .text_color(if self.ssh_exclude_self {
-                                                                pal.fg
-                                                            } else {
-                                                                muted
-                                                            })
-                                                            .child(self.t("ssh.exclude_self")),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .id("ssh-toggle-cfg")
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.ssh_use_config = !this.ssh_use_config;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(status_dot(if self.ssh_use_config {
-                                                        ok
-                                                    } else {
-                                                        muted
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .text_size(tokens::FONT_MICRO)
-                                                            .text_color(if self.ssh_use_config {
-                                                                pal.fg
-                                                            } else {
-                                                                muted
-                                                            })
-                                                            .child(self.t("ssh.use_config")),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(
-                                                Button::new("ssh-save-host-btn")
-                                                    .ghost()
-                                                    .small()
-                                                    .label(self.t("ssh.save_host"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.save_current_ssh_host(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("ssh-probe-btn")
-                                                    .small()
-                                                    .label(if self.ssh_probing {
-                                                        self.t("ssh.btn.probing")
-                                                    } else {
-                                                        self.t("ssh.btn.probe")
-                                                    })
-                                                    .disabled(self.ssh_probing)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.trigger_remote_ssh_probe(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("ssh-start-btn")
-                                                    .primary()
-                                                    .small()
-                                                    .label(self.t("ssh.btn.start"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.start_remote_ssh_capture(None, cx);
-                                                    })),
-                                            ),
-                                    ),
-                            ),
+                            .child(wf_input(&self.ssh_bpf_input)),
                     );
 
             if let Some(ref err) = self.ssh_probe_error {
@@ -19893,7 +19927,7 @@ impl WirefinApp {
                         .justify_between()
                         .items_center()
                         .rounded(tokens::RADIUS_SM)
-                        .bg(pal.workspace)
+                        .bg(pal.shell)
                         .child(
                             div()
                                 .font_family(mono.clone())
@@ -19933,6 +19967,11 @@ impl WirefinApp {
                                 )),
                         ),
                 );
+                let mut rows = v_flex()
+                    .id("ssh-remote-iface-list")
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .gap_1();
                 for (ri, iface) in probe.interfaces.iter().enumerate() {
                     let rname = iface.name.clone();
                     let rlabel = iface.label.clone();
@@ -19943,7 +19982,7 @@ impl WirefinApp {
                     } else {
                         ("DOWN", muted, pal.shell, border)
                     };
-                    rlist = rlist.child(
+                    rows = rows.child(
                         h_flex()
                             .id(("ssh-remote-iface", ri))
                             .px_3()
@@ -20005,22 +20044,93 @@ impl WirefinApp {
                             ),
                     );
                 }
+                rlist = rlist.child(rows);
                 ssh_body = ssh_body.child(rlist);
-            } else {
-                ssh_body = ssh_body.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(tokens::RADIUS_MD)
-                        .border_1()
-                        .border_color(border)
-                        .bg(pal.workspace)
-                        .text_size(tokens::FONT_CAPTION)
-                        .text_color(muted)
-                        .child(self.t("ssh.probe.hint")),
-                );
             }
         }
+
+        let ssh_footer = modal_footer_bar(pal)
+            .child(
+                h_flex()
+                    .gap(tokens::SPACE_3)
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .id("ssh-toggle-excl")
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ssh_exclude_self = !this.ssh_exclude_self;
+                                cx.notify();
+                            }))
+                            .child(status_dot(if self.ssh_exclude_self { ok } else { muted }))
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(if self.ssh_exclude_self { pal.fg } else { muted })
+                                    .child(self.t("ssh.exclude_self")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("ssh-toggle-cfg")
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ssh_use_config = !this.ssh_use_config;
+                                cx.notify();
+                            }))
+                            .child(status_dot(if self.ssh_use_config { ok } else { muted }))
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(if self.ssh_use_config { pal.fg } else { muted })
+                                    .child(self.t("ssh.use_config")),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(tokens::SPACE_2)
+                    .items_center()
+                    .child(
+                        action_btn_ghost("ssh-save-host-btn", self.t("ssh.save_host"), pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_current_ssh_host(cx);
+                            })),
+                    )
+                    .child(
+                        action_btn_secondary(
+                            "ssh-probe-btn",
+                            if self.ssh_probing {
+                                self.t("ssh.btn.probing")
+                            } else {
+                                self.t("ssh.btn.probe")
+                            },
+                            self.ssh_probing,
+                            pal,
+                        )
+                        .when(!self.ssh_probing, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_remote_ssh_probe(cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        action_btn_primary("ssh-start-btn", self.t("ssh.btn.start"), false, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_remote_ssh_capture(None, cx);
+                            })),
+                    ),
+            );
+
+        let card_shell = if is_ssh_tab {
+            modal_card_auto("iface-picker-card", ModalTier::Standard, pal)
+        } else {
+            modal_card("iface-picker-card", ModalTier::Compact, pal)
+        };
 
         modal_overlay("iface-picker-overlay", cx.theme().mode.is_dark())
             .on_mouse_down(
@@ -20032,15 +20142,7 @@ impl WirefinApp {
                 }),
             )
             .child(
-                modal_card(
-                    "iface-picker-card",
-                    if is_ssh_tab {
-                        ModalTier::Standard
-                    } else {
-                        ModalTier::Compact
-                    },
-                    pal,
-                )
+                card_shell
                     .child(
                         modal_header_bar(pal)
                             .child(
@@ -20076,16 +20178,18 @@ impl WirefinApp {
                                                 })),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .text_color(pal.muted)
-                                            .child(SharedString::from(summary_text)),
-                                    ),
+                                    .when(!summary_text.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_CAPTION)
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(summary_text)),
+                                        )
+                                    }),
                             )
                             .child(modal_close_btn("iface-picker-close", pal).on_mouse_down(
                                 MouseButton::Left,
@@ -20096,7 +20200,7 @@ impl WirefinApp {
                                 }),
                             )),
                     )
-                    .when(is_ssh_tab, |card| card.child(ssh_body))
+                    .when(is_ssh_tab, |card| card.child(ssh_body).child(ssh_footer))
                     .when(!is_ssh_tab, |card| {
                         card.child(
                         h_flex()
@@ -23731,7 +23835,8 @@ impl Render for WirefinApp {
             .map(|tree| self.render_layout_node(&tree, 1, active_pane_drag, cx))
             .unwrap_or_else(|| div().size_full().into_any_element());
 
-        let is_empty_start = self.flows.is_empty() && !self.capture_running;
+        let is_empty_start =
+            self.flows.is_empty() && !self.capture_running && !self.ai_in_flight && !self.ai_open;
         let search_focused = self
             .search_input
             .read(cx)

@@ -113,3 +113,78 @@ pub fn segmented_item(
         })
         .child(label.into())
 }
+
+/// Compact macOS HIG primary CTA button (`CONTROL_H_SM` 26px, `FONT_COMPACT` 12px, Apple blue fill).
+pub fn action_btn_primary(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    pal: UiPalette,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(tokens::CONTROL_H_SM)
+        .px(tokens::SPACE_3)
+        .gap(tokens::SPACE_1)
+        .items_center()
+        .justify_center()
+        .rounded(tokens::RADIUS_MD)
+        .bg(if disabled { pal.disabled } else { pal.primary })
+        .text_size(tokens::FONT_COMPACT)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.primary_fg)
+        .when(!disabled, |el| {
+            el.cursor_pointer().hover(move |s| s.opacity(0.9))
+        })
+        .child(label.into())
+}
+
+/// Compact macOS HIG secondary outlined button (`CONTROL_H_SM` 26px, `FONT_COMPACT` 12px).
+pub fn action_btn_secondary(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    pal: UiPalette,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(tokens::CONTROL_H_SM)
+        .px(tokens::SPACE_3)
+        .gap(tokens::SPACE_1)
+        .items_center()
+        .justify_center()
+        .rounded(tokens::RADIUS_MD)
+        .border_1()
+        .border_color(pal.border)
+        .bg(pal.surface)
+        .text_size(tokens::FONT_COMPACT)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if disabled { pal.disabled } else { pal.fg })
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(pal.surface_hover).border_color(pal.border_strong))
+        })
+        .child(label.into())
+}
+
+/// Compact macOS HIG ghost action button (`CONTROL_H_SM` 26px, `FONT_COMPACT` 12px).
+pub fn action_btn_ghost(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    pal: UiPalette,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(tokens::CONTROL_H_SM)
+        .px(tokens::SPACE_2)
+        .gap(tokens::SPACE_1)
+        .items_center()
+        .justify_center()
+        .rounded(tokens::RADIUS_MD)
+        .cursor_pointer()
+        .text_size(tokens::FONT_COMPACT)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.muted)
+        .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
+        .child(label.into())
+}
