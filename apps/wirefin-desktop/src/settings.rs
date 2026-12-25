@@ -68,6 +68,35 @@ impl Default for DecryptionSettings {
     }
 }
 
+fn default_ssh_iface() -> String {
+    "any".to_string()
+}
+
+fn default_ssh_priv_mode() -> String {
+    "auto".to_string()
+}
+
+/// Saved remote SSH capture host profile (strictly metadata only; passwords are NEVER saved).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedSshHost {
+    pub label: String,
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub identity_file: String,
+    #[serde(default)]
+    pub proxy_jump: String,
+    #[serde(default = "default_true")]
+    pub use_ssh_config: bool,
+    #[serde(default = "default_ssh_iface")]
+    pub last_iface: String,
+    #[serde(default = "default_ssh_priv_mode")]
+    pub privilege_mode: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -91,6 +120,9 @@ pub struct AppSettings {
     /// Recent committed display filter expressions (MRU, up to 8 entries).
     #[serde(default)]
     pub filter_history: Vec<String>,
+    /// Saved remote SSH capture targets (host/user/key metadata only, zero passwords).
+    #[serde(default)]
+    pub saved_ssh_hosts: Vec<SavedSshHost>,
 }
 
 impl Default for AppSettings {
@@ -106,6 +138,7 @@ impl Default for AppSettings {
             ai_float_rect: FloatingRect::default(),
             expand_secondary_layer_fields: false,
             filter_history: Vec::new(),
+            saved_ssh_hosts: Vec::new(),
         }
     }
 }
@@ -211,8 +244,20 @@ mod tests {
             ai_float_rect: FloatingRect::default(),
             expand_secondary_layer_fields: true,
             filter_history: vec!["arp || icmp".to_string(), "duration > 500".to_string()],
+            saved_ssh_hosts: vec![SavedSshHost {
+                label: "root@10.0.0.10".to_string(),
+                host: "10.0.0.10".to_string(),
+                port: Some(22),
+                username: "root".to_string(),
+                identity_file: "~/.ssh/id_ed25519".to_string(),
+                proxy_jump: "bastion".to_string(),
+                use_ssh_config: true,
+                last_iface: "eth0".to_string(),
+                privilege_mode: "auto".to_string(),
+            }],
         };
         let raw = serde_json::to_string(&s).unwrap();
+        assert!(!raw.contains("password"));
         let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.theme, ThemePreference::Light);
         assert_eq!(parsed.language, LanguagePreference::EnUs);
@@ -225,6 +270,8 @@ mod tests {
         assert_eq!(parsed.decryption.tlcp_sm2_keys.len(), 1);
         assert!(parsed.expand_secondary_layer_fields);
         assert_eq!(parsed.filter_history.len(), 2);
+        assert_eq!(parsed.saved_ssh_hosts.len(), 1);
+        assert_eq!(parsed.saved_ssh_hosts[0].last_iface, "eth0");
     }
 
     #[test]

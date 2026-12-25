@@ -575,5 +575,9 @@
   "跨流 Trace 瀑布": "Cross-Flow Trace Waterfall",
   "已暴露工具（18）": "Exposed Tools (18)",
   "• list_traces           列出全抓包分布式 Trace ID（W3C/B3/SW8/ReqID/Kafka/SQL/SIP）": "• list_traces           List all distributed Trace IDs (W3C/B3/SW8/ReqID/Kafka/SQL/SIP)",
-  "• get_trace_waterfall   还原指定 Trace ID 跨流调用瀑布与 TCP/TLS 网络诊断": "• get_trace_waterfall   Build cross-flow Trace waterfall with TCP/TLS network overlays"
+  "• get_trace_waterfall   还原指定 Trace ID 跨流调用瀑布与 TCP/TLS 网络诊断": "• get_trace_waterfall   Build cross-flow Trace waterfall with TCP/TLS network overlays",
+  "远程 SSH 抓包": "Remote SSH Capture",
+  "请先填写远端主机地址或 SSH 别名": "Please enter a remote host or SSH alias first",
+  "请先填写远端网卡名（如 any / eth0）": "Please enter a remote interface name (e.g. any / eth0)",
+  "已保存 SSH 主机配置（不含密码）": "Saved SSH host profile (passwords excluded)"
 }

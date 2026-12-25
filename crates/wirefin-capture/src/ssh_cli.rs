@@ -1,0 +1,355 @@
+//! Cross-platform OpenSSH CLI transport implementing [`RemoteExecTransport`].
+//!
+//! Uses strictly non-interactive `ssh -T` execution with optional ephemeral
+//! `SSH_ASKPASS` helpers (deleted immediately on drop; passwords never hit disk).
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wirefin_core::CoreError;
+
+use crate::remote::{RemoteCaptureStream, RemoteExecTransport, SshRuntimeAuth, SshTargetConfig};
+
+const STDERR_TAIL_CAP: usize = 4096;
+static ASKPASS_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Default `RemoteExecTransport` backed by the system `ssh` / `ssh.exe` binary.
+#[derive(Debug, Default, Clone)]
+pub struct OpenSshCliTransport {
+    ssh_binary: Option<String>,
+}
+
+impl OpenSshCliTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_binary(binary: impl Into<String>) -> Self {
+        Self {
+            ssh_binary: Some(binary.into()),
+        }
+    }
+
+    fn resolve_binary(&self) -> &str {
+        if let Some(bin) = self.ssh_binary.as_deref() {
+            return bin;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "ssh.exe"
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "ssh"
+        }
+    }
+}
+
+/// Builds non-interactive `ssh` CLI arguments for a target host.
+///
+/// Always includes `-T` (no PTY/shell), connection timeout, and keepalive flags.
+pub fn build_ssh_args(target: &SshTargetConfig, has_ssh_password: bool) -> Vec<String> {
+    let mut args = vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+    ];
+
+    if !has_ssh_password {
+        args.push("-o".to_string());
+        args.push("BatchMode=yes".to_string());
+    }
+
+    if !target.use_ssh_config {
+        args.push("-F".to_string());
+        #[cfg(target_os = "windows")]
+        args.push("NUL".to_string());
+        #[cfg(not(target_os = "windows"))]
+        args.push("/dev/null".to_string());
+    }
+
+    if let Some(port) = target.port {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    if let Some(username) = target.username.as_deref().filter(|u| !u.is_empty()) {
+        args.push("-l".to_string());
+        args.push(username.to_string());
+    }
+    if let Some(identity) = target.identity_file.as_deref().filter(|i| !i.is_empty()) {
+        args.push("-i".to_string());
+        args.push(identity.to_string());
+    }
+    if let Some(jump) = target.proxy_jump.as_deref().filter(|j| !j.is_empty()) {
+        args.push("-J".to_string());
+        args.push(jump.to_string());
+    }
+
+    args.push(target.host.clone());
+    args
+}
+
+/// RAII guard for an ephemeral `SSH_ASKPASS` helper script.
+///
+/// The script never contains the password itself; it echoes `$WIREFIN_SSH_PW_VAL`
+/// passed strictly via the child process environment.
+struct EphemeralAskpass {
+    path: PathBuf,
+}
+
+impl EphemeralAskpass {
+    fn create() -> Result<Self, CoreError> {
+        let seq = ASKPASS_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        #[cfg(target_os = "windows")]
+        let file_name = format!("wirefin-askpass-{pid}-{seq}.cmd");
+        #[cfg(not(target_os = "windows"))]
+        let file_name = format!("wirefin-askpass-{pid}-{seq}.sh");
+
+        let path = std::env::temp_dir().join(file_name);
+        let mut file = File::create(&path).map_err(CoreError::Io)?;
+
+        #[cfg(target_os = "windows")]
+        file.write_all(b"@echo off\r\necho %WIREFIN_SSH_PW_VAL%\r\n")
+            .map_err(CoreError::Io)?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.write_all(b"#!/bin/sh\nprintf '%s\\n' \"$WIREFIN_SSH_PW_VAL\"\n")
+                .map_err(CoreError::Io)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(CoreError::Io)?;
+        }
+
+        drop(file);
+        Ok(Self { path })
+    }
+
+    fn apply(&self, cmd: &mut Command, password: &str) {
+        cmd.env("SSH_ASKPASS", &self.path)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "wirefin:0")
+            .env("WIREFIN_SSH_PW_VAL", password);
+    }
+}
+
+impl Drop for EphemeralAskpass {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn append_stderr_tail(tail: &Arc<Mutex<String>>, chunk: &[u8]) {
+    if let Ok(mut s) = tail.lock() {
+        let text = String::from_utf8_lossy(chunk);
+        s.push_str(&text);
+        if s.len() > STDERR_TAIL_CAP {
+            let mut cut = s.len() - STDERR_TAIL_CAP;
+            while !s.is_char_boundary(cut) {
+                cut += 1;
+            }
+            s.drain(..cut);
+        }
+    }
+}
+
+impl RemoteExecTransport for OpenSshCliTransport {
+    fn exec_once(
+        &self,
+        target: &SshTargetConfig,
+        auth: &SshRuntimeAuth,
+        remote_command: &str,
+        timeout: Duration,
+    ) -> Result<(i32, String, String), CoreError> {
+        let has_pw = auth.ssh_password.is_some();
+        let mut cmd = Command::new(self.resolve_binary());
+        cmd.args(build_ssh_args(target, has_pw))
+            .arg(remote_command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let _askpass = if let Some(pw) = auth.ssh_password.as_deref() {
+            let guard = EphemeralAskpass::create()?;
+            guard.apply(&mut cmd, pw);
+            Some(guard)
+        } else {
+            None
+        };
+
+        let mut child = cmd.spawn().map_err(CoreError::Io)?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let stdout_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait().map_err(CoreError::Io)? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(CoreError::InvalidPacket(format!(
+                        "SSH command timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                None => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        Ok((status.code().unwrap_or(-1), stdout, stderr))
+    }
+
+    fn spawn_capture_stream(
+        &self,
+        target: &SshTargetConfig,
+        auth: &SshRuntimeAuth,
+        remote_command: &str,
+        initial_stdin: Option<String>,
+    ) -> Result<RemoteCaptureStream, CoreError> {
+        let has_pw = auth.ssh_password.is_some();
+        let mut cmd = Command::new(self.resolve_binary());
+        cmd.args(build_ssh_args(target, has_pw))
+            .arg(remote_command)
+            .stdin(if initial_stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let askpass = if let Some(pw) = auth.ssh_password.as_deref() {
+            let guard = EphemeralAskpass::create()?;
+            guard.apply(&mut cmd, pw);
+            Some(guard)
+        } else {
+            None
+        };
+
+        let mut child: Child = cmd.spawn().map_err(CoreError::Io)?;
+
+        if let Some(payload) = initial_stdin
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let _ = stdin.write_all(payload.as_bytes());
+            let _ = stdin.flush();
+            // Explicitly drop stdin so EOF reaches the remote process after password delivery.
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CoreError::InvalidPacket("ssh stdout pipe unavailable".to_string()))?;
+        let stderr = child.stderr.take();
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+
+        if let Some(mut err_pipe) = stderr {
+            let tail_clone = Arc::clone(&stderr_tail);
+            thread::Builder::new()
+                .name("wirefin-ssh-stderr".to_string())
+                .spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match err_pipe.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => append_stderr_tail(&tail_clone, &buf[..n]),
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        let stop_fn = Box::new(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(askpass);
+        });
+
+        Ok(RemoteCaptureStream {
+            reader: Box::new(stdout),
+            stderr_tail,
+            stop_fn,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_ssh_args_sets_batch_mode_and_options() {
+        let target = SshTargetConfig {
+            host: "10.0.0.8".into(),
+            port: Some(2222),
+            username: Some("ops".into()),
+            identity_file: Some("/tmp/id_ed25519".into()),
+            proxy_jump: Some("bastion.example.com".into()),
+            use_ssh_config: false,
+            label: None,
+        };
+
+        let args = build_ssh_args(&target, false);
+        assert!(args.contains(&"-T".to_string()));
+        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.contains(&"-F".to_string()));
+        assert!(args.contains(&"-p".to_string()));
+        assert!(args.contains(&"2222".to_string()));
+        assert!(args.contains(&"-l".to_string()));
+        assert!(args.contains(&"ops".to_string()));
+        assert!(args.contains(&"-i".to_string()));
+        assert!(args.contains(&"/tmp/id_ed25519".to_string()));
+        assert!(args.contains(&"-J".to_string()));
+        assert!(args.contains(&"bastion.example.com".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("10.0.0.8"));
+
+        let pw_args = build_ssh_args(&target, true);
+        assert!(!pw_args.contains(&"BatchMode=yes".to_string()));
+    }
+
+    #[test]
+    fn ephemeral_askpass_cleans_up_on_drop() {
+        let path = {
+            let guard = EphemeralAskpass::create().unwrap();
+            assert!(guard.path.exists());
+            let content = fs::read_to_string(&guard.path).unwrap();
+            assert!(content.contains("WIREFIN_SSH_PW_VAL"));
+            guard.path.clone()
+        };
+        assert!(!path.exists());
+    }
+}

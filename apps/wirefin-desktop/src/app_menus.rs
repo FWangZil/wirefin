@@ -25,6 +25,7 @@ actions!(
         ExportFilteredFlows,
         ToggleLiveCapture,
         OpenInterfacePicker,
+        OpenRemoteSshCapture,
         ToggleTheme,
         ToggleAi,
         ToggleAiFloating,
@@ -96,6 +97,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-r", OpenRemoteSshCapture, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-r", OpenRemoteSshCapture, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-a", ToggleAi, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -229,6 +234,7 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
             ToggleLiveCapture,
         ),
         MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
+        MenuItem::action(t("menu.file.remote_ssh"), OpenRemoteSshCapture),
         MenuItem::separator(),
         MenuItem::action(t("menu.capture.clear"), CloseCapture).disabled(!state.workspace_active()),
     ]);

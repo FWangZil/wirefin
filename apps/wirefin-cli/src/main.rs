@@ -14,9 +14,12 @@ use wirefin_analyzer::{
     analyze_packets, build_demo_packets, format_flow_report, read_capture_with_secrets,
     write_pcapng,
 };
-use wirefin_capture::check_capture_permission;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
+use wirefin_capture::{
+    OpenSshCliTransport, RemoteCaptureConfig, RemotePacketSource, RemotePrivilegeMode,
+    SshRuntimeAuth, SshTargetConfig, check_capture_permission, probe_remote_host,
+};
 use wirefin_core::Severity;
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, McpClientKind, McpInstallOptions, McpServer,
@@ -173,22 +176,65 @@ enum Commands {
         #[arg(default_value = "fixtures/demo.pcapng")]
         output: PathBuf,
     },
-    /// 列出本机可用于实时抓包的网络接口（直连 libpcap）。
-    Interfaces,
-    /// 使用 Wirefin 核心（原生 libpcap）自主抓包并输出会话链分析报告。
+    /// 列出本机或远端 SSH 主机可用于实时抓包的网络接口。
+    Interfaces {
+        /// 可选：通过 SSH 探测远端主机网卡（如 root@10.0.0.10 或 ~/.ssh/config 别名）
+        #[arg(long)]
+        ssh: Option<String>,
+        /// 远端 SSH 端口（省略则遵循 ~/.ssh/config 或默认 22）
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// 远端 SSH 私钥路径（-i）
+        #[arg(long)]
+        ssh_key: Option<String>,
+        /// 远端 SSH 跳板机（-J，如 bastion 或 user@jump:22）
+        #[arg(long)]
+        ssh_jump: Option<String>,
+        /// 忽略本机 ~/.ssh/config 配置
+        #[arg(long)]
+        no_ssh_config: bool,
+    },
+    /// 使用 Wirefin 核心（原生 libpcap 或零部署远端 SSH tcpdump）自主抓包并输出会话链分析报告。
     Capture {
-        /// 抓包网卡名（如 en0、lo0）
-        #[arg(long, default_value = "en0")]
-        iface: String,
+        /// 抓包网卡名（本机如 en0/lo0；远端 SSH 默认 any，也可指定 eth0/ens192）
+        #[arg(long)]
+        iface: Option<String>,
         /// 抓包持续秒数
         #[arg(long, default_value_t = 5)]
         duration: u64,
-        /// 可选 BPF 过滤表达式
-        #[arg(long, default_value = "not port 5353")]
-        filter: String,
+        /// 可选 BPF 过滤表达式（本机默认 "not port 5353"，远端 SSH 默认空并自动排除当前 SSH 连接）
+        #[arg(long)]
+        filter: Option<String>,
         /// 可选：将抓到的原始帧保存为 .pcapng
         #[arg(long)]
         out: Option<PathBuf>,
+        /// 可选：零部署远程 SSH 抓包目标（如 root@10.0.0.10 或 ~/.ssh/config 别名；密码仅通过环境变量 WIREFIN_SSH_PASSWORD / WIREFIN_SUDO_PASSWORD 传入）
+        #[arg(long)]
+        ssh: Option<String>,
+        /// 远端 SSH 端口
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// 远端 SSH 私钥路径（-i）
+        #[arg(long)]
+        ssh_key: Option<String>,
+        /// 远端 SSH 跳板机（-J）
+        #[arg(long)]
+        ssh_jump: Option<String>,
+        /// 忽略本机 ~/.ssh/config 配置
+        #[arg(long)]
+        no_ssh_config: bool,
+        /// 远端抓包强制使用 sudo（默认 auto 自动探测 root / sudo -n / CAP_NET_RAW）
+        #[arg(long)]
+        sudo: bool,
+        /// 单包截断字节数 snaplen（远端 SSH 默认 2048 控带宽，本机默认 65535）
+        #[arg(long)]
+        snaplen: Option<u32>,
+        /// 可选：最多抓取包数后自动停止（-c）
+        #[arg(long)]
+        max_packets: Option<u64>,
+        /// 远端 SSH 抓包时不自动排除当前 SSH 连接（谨慎使用，易产生回声流量）
+        #[arg(long)]
+        no_exclude_ssh: bool,
     },
     /// 启动 headless MCP Server（支持免启动 stdio 与仅回环 HTTP 双模式，暴露 18 个深度取证与无头抓包工具），或安装/管理本机客户端配置。
     Mcp {
@@ -359,13 +405,64 @@ fn main() {
             no_redact,
         } => run_follow(&path, flow_id, &format, max_chars, no_redact),
         Commands::GenFixture { output } => run_gen_fixture(&output),
-        Commands::Interfaces => run_interfaces(),
+        Commands::Interfaces {
+            ssh,
+            ssh_port,
+            ssh_key,
+            ssh_jump,
+            no_ssh_config,
+        } => run_interfaces(
+            ssh.as_deref(),
+            ssh_port,
+            ssh_key.as_deref(),
+            ssh_jump.as_deref(),
+            !no_ssh_config,
+        ),
         Commands::Capture {
             iface,
             duration,
             filter,
             out,
-        } => run_capture(&iface, duration, &filter, out.as_ref()),
+            ssh,
+            ssh_port,
+            ssh_key,
+            ssh_jump,
+            no_ssh_config,
+            sudo,
+            snaplen,
+            max_packets,
+            no_exclude_ssh,
+        } => {
+            if let Some(ssh_spec) = ssh.as_deref() {
+                run_remote_ssh_capture(
+                    ssh_spec,
+                    ssh_port,
+                    ssh_key.as_deref(),
+                    ssh_jump.as_deref(),
+                    !no_ssh_config,
+                    iface.as_deref().unwrap_or("any"),
+                    duration,
+                    filter.as_deref().unwrap_or(""),
+                    snaplen.unwrap_or(2048),
+                    max_packets,
+                    if sudo {
+                        RemotePrivilegeMode::Sudo
+                    } else {
+                        RemotePrivilegeMode::Auto
+                    },
+                    !no_exclude_ssh,
+                    out.as_ref(),
+                )
+            } else {
+                run_capture(
+                    iface.as_deref().unwrap_or("en0"),
+                    duration,
+                    filter.as_deref().unwrap_or("not port 5353"),
+                    snaplen.unwrap_or(65_535),
+                    out.as_ref(),
+                )
+            }
+        }
         Commands::Mcp {
             action,
             stdio,
@@ -821,11 +918,75 @@ fn run_gen_fixture(output: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_interfaces() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    let ifaces = wirefin_capture::list_live_interfaces()?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let ifaces = wirefin_capture::default_interfaces();
+fn build_cli_ssh_target(
+    spec: &str,
+    port: Option<u16>,
+    key: Option<&str>,
+    jump: Option<&str>,
+    use_ssh_config: bool,
+) -> SshTargetConfig {
+    let mut target = SshTargetConfig::parse_target_spec(spec);
+    if let Some(p) = port {
+        target.port = Some(p);
+    }
+    if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty()) {
+        target.identity_file = Some(k.to_string());
+    }
+    if let Some(j) = jump.map(str::trim).filter(|s| !s.is_empty()) {
+        target.proxy_jump = Some(j.to_string());
+    }
+    target.use_ssh_config = use_ssh_config;
+    target
+}
+
+fn cli_ssh_auth_from_env() -> SshRuntimeAuth {
+    SshRuntimeAuth {
+        ssh_password: std::env::var("WIREFIN_SSH_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        sudo_password: std::env::var("WIREFIN_SUDO_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+fn run_interfaces(
+    ssh: Option<&str>,
+    ssh_port: Option<u16>,
+    ssh_key: Option<&str>,
+    ssh_jump: Option<&str>,
+    use_ssh_config: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ifaces = if let Some(spec) = ssh {
+        let target = build_cli_ssh_target(spec, ssh_port, ssh_key, ssh_jump, use_ssh_config);
+        let auth = cli_ssh_auth_from_env();
+        let transport = OpenSshCliTransport::new();
+        let probe = probe_remote_host(&transport, &target, &auth)?;
+        let priv_note = if probe.is_root {
+            "root"
+        } else if probe.can_sudo_nopasswd {
+            "sudo -n ready"
+        } else {
+            "non-root (needs CAP_NET_RAW or sudo)"
+        };
+        eprintln!(
+            "Remote host: {} ({}) | tool={} | privilege={}",
+            probe.hostname,
+            probe.os_hint,
+            probe.capture_tool.as_deref().unwrap_or("missing tcpdump"),
+            priv_note
+        );
+        probe.interfaces
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        {
+            wirefin_capture::list_live_interfaces()?
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            wirefin_capture::default_interfaces()
+        }
+    };
 
     for iface in ifaces {
         let kind = if iface.is_loopback { "loopback" } else { "net" };
@@ -849,15 +1010,106 @@ fn run_interfaces() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_remote_ssh_capture(
+    ssh_spec: &str,
+    ssh_port: Option<u16>,
+    ssh_key: Option<&str>,
+    ssh_jump: Option<&str>,
+    use_ssh_config: bool,
+    iface: &str,
+    duration_secs: u64,
+    filter: &str,
+    snaplen: u32,
+    max_packets: Option<u64>,
+    privilege_mode: RemotePrivilegeMode,
+    exclude_ssh_session: bool,
+    out: Option<&PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target = build_cli_ssh_target(ssh_spec, ssh_port, ssh_key, ssh_jump, use_ssh_config);
+    let label = target.effective_label();
+    let cfg = RemoteCaptureConfig {
+        target,
+        iface: iface.to_string(),
+        bpf_filter: filter.to_string(),
+        snaplen,
+        max_packets,
+        privilege_mode,
+        exclude_ssh_session,
+    };
+    let auth = cli_ssh_auth_from_env();
+    let transport = Arc::new(OpenSshCliTransport::new());
+    let mut source = RemotePacketSource::new(transport, cfg, auth);
+    source.start()?;
+    eprintln!(
+        "Capturing remotely over SSH on {label} ({iface}) for {}s (snaplen={snaplen}B, exclude_ssh={exclude_ssh_session})...",
+        duration_secs.max(1)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(duration_secs.max(1));
+    let mut packets = Vec::new();
+    let mut capture_error: Option<String> = None;
+    while Instant::now() < deadline {
+        let batch = source.poll_batch(256);
+        let was_empty = batch.is_empty();
+        if !was_empty {
+            packets.extend(batch);
+        }
+        if let Some(limit) = max_packets
+            && (packets.len() as u64) >= limit
+        {
+            break;
+        }
+        match source.status() {
+            CaptureStatus::Running | CaptureStatus::Paused => {
+                if was_empty {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            CaptureStatus::Error(msg) => {
+                capture_error = Some(msg.clone());
+                break;
+            }
+            CaptureStatus::PermissionRequired { hint } => {
+                capture_error = Some(hint.clone());
+                break;
+            }
+            CaptureStatus::Stopped | CaptureStatus::Idle => break,
+        }
+    }
+    source.stop();
+
+    if let Some(err) = capture_error {
+        if packets.is_empty() {
+            return Err(format!("Remote SSH capture aborted on '{label}:{iface}': {err}").into());
+        }
+        eprintln!("Warning: remote capture stopped early on '{label}:{iface}': {err}");
+    }
+
+    eprintln!(
+        "Captured {} remote packets from {label}:{iface}.",
+        packets.len()
+    );
+    if let Some(path) = out {
+        let bytes = write_pcapng(&packets);
+        fs::write(path, bytes)?;
+        eprintln!("Saved capture to {}", path.display());
+    }
+    let flows = analyze_packets(&packets);
+    print!("{}", format_flow_report(&flows));
+    Ok(())
+}
+
 fn run_capture(
     iface: &str,
     duration_secs: u64,
     filter: &str,
+    snaplen: u32,
     out: Option<&PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (iface, duration_secs, filter, out);
+        let _ = (iface, duration_secs, filter, snaplen, out);
         return Err("native live capture is not supported on this platform".into());
     }
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -865,7 +1117,7 @@ fn run_capture(
         let cfg = CaptureConfig {
             iface: iface.to_string(),
             bpf_filter: filter.to_string(),
-            snaplen: 65_535,
+            snaplen,
             promisc: false,
         };
         let mut source = wirefin_capture::LibpcapSource::new(cfg);

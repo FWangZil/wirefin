@@ -2,26 +2,37 @@
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod macos;
+pub mod pcap_stream;
 pub mod platform;
 #[cfg(target_os = "macos")]
 pub mod proc_macos;
+pub mod remote;
 pub mod replay;
 pub mod source;
+pub mod ssh_cli;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use macos::{LibpcapSource, list_live_interfaces};
+pub use pcap_stream::StreamingPcapReader;
 #[cfg(target_os = "macos")]
 pub use platform::request_bpf_permission_persistent;
 pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
 #[cfg(target_os = "macos")]
 pub use proc_macos::ProcessIndex;
+pub use remote::{
+    RemoteCaptureConfig, RemoteCaptureStream, RemoteExecTransport, RemotePacketSource,
+    RemotePrivilegeMode, RemoteProbeResult, SshRuntimeAuth, SshTargetConfig,
+    build_remote_capture_command, build_remote_probe_command, parse_remote_probe_output,
+    probe_remote_host,
+};
 pub use replay::ReplaySource;
 pub use source::{
     BatchAccumulator, CaptureConfig, CaptureStatus, DEFAULT_FLUSH_INTERVAL, DEFAULT_MAX_BATCH_SIZE,
     PacketSource,
 };
+pub use ssh_cli::OpenSshCliTransport;
 #[cfg(target_os = "windows")]
 pub use windows::{LibpcapSource, is_npcap_available, list_live_interfaces};
 
