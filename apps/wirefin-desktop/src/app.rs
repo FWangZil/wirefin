@@ -44,7 +44,7 @@ use wirefin_analyzer::{
 use wirefin_capture::{CaptureConfig, CaptureStatus, DEFAULT_MAX_BATCH_SIZE, PacketSource};
 use wirefin_capture::{
     InterfaceInfo, OpenSshCliTransport, PermissionState, RemoteCaptureConfig, RemotePacketSource,
-    RemotePrivilegeMode, RemoteProbeResult, SshRuntimeAuth, SshTargetConfig,
+    RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
     check_capture_permission, default_interfaces, probe_remote_host,
 };
 use wirefin_core::{
@@ -100,8 +100,8 @@ use crate::tls_decrypt::{
 };
 use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot};
 use crate::ui_kit::button::{
-    action_btn_ghost, action_btn_primary, action_btn_secondary, segmented_item, segmented_track,
-    toolbar_icon_btn, toolbar_pill_btn,
+    action_btn_ghost, action_btn_primary, action_btn_secondary, mac_switch, segmented_item,
+    segmented_track, toolbar_icon_btn, toolbar_pill_btn,
 };
 use crate::ui_kit::icon::{wf_icon, wf_icon_colored};
 use crate::ui_kit::input::{wf_input, wf_textarea};
@@ -997,10 +997,17 @@ pub(crate) struct WirefinApp {
     ssh_host_input: Entity<InputState>,
     ssh_port_input: Entity<InputState>,
     ssh_user_input: Entity<InputState>,
+    ssh_use_key: bool,
     ssh_key_input: Entity<InputState>,
-    ssh_jump_input: Entity<InputState>,
+    ssh_use_password: bool,
     ssh_pw_input: Entity<InputState>,
     ssh_sudo_pw_input: Entity<InputState>,
+    ssh_use_jump: bool,
+    ssh_jump_host_input: Entity<InputState>,
+    ssh_jump_port_input: Entity<InputState>,
+    ssh_jump_user_input: Entity<InputState>,
+    ssh_jump_key_input: Entity<InputState>,
+    ssh_jump_pw_input: Entity<InputState>,
     ssh_iface_input: Entity<InputState>,
     ssh_bpf_input: Entity<InputState>,
     ssh_snaplen: u32,
@@ -1423,15 +1430,27 @@ impl WirefinApp {
         let ssh_key_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.field.key_ph"))
         });
-        let ssh_jump_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.field.jump_ph"))
-        });
         let ssh_pw_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(ssh_lang, "ssh.field.pw_ph"))
                 .masked(true)
         });
         let ssh_sudo_pw_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(ssh_lang, "ssh.field.pw_ph"))
+                .masked(true)
+        });
+        let ssh_jump_host_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.jump.host_ph"))
+        });
+        let ssh_jump_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        let ssh_jump_user_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.field.user_ph"))
+        });
+        let ssh_jump_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.field.key_ph"))
+        });
+        let ssh_jump_pw_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(ssh_lang, "ssh.field.pw_ph"))
                 .masked(true)
@@ -1562,10 +1581,17 @@ impl WirefinApp {
             ssh_host_input,
             ssh_port_input,
             ssh_user_input,
+            ssh_use_key: false,
             ssh_key_input,
-            ssh_jump_input,
+            ssh_use_password: false,
             ssh_pw_input,
             ssh_sudo_pw_input,
+            ssh_use_jump: false,
+            ssh_jump_host_input,
+            ssh_jump_port_input,
+            ssh_jump_user_input,
+            ssh_jump_key_input,
+            ssh_jump_pw_input,
             ssh_iface_input,
             ssh_bpf_input,
             ssh_snaplen: 2048,
@@ -4187,24 +4213,61 @@ impl WirefinApp {
         if !user_str.is_empty() {
             target.username = Some(user_str);
         }
-        let key_str = self.ssh_key_input.read(cx).value().trim().to_string();
-        if !key_str.is_empty() {
-            target.identity_file = Some(key_str);
+        if self.ssh_use_key {
+            let key_str = self.ssh_key_input.read(cx).value().trim().to_string();
+            if !key_str.is_empty() {
+                target.identity_file = Some(key_str);
+            }
         }
-        let jump_str = self.ssh_jump_input.read(cx).value().trim().to_string();
-        if !jump_str.is_empty() {
-            target.proxy_jump = Some(jump_str);
+        if self.ssh_use_jump {
+            let raw_jump = self.ssh_jump_host_input.read(cx).value().trim().to_string();
+            if !raw_jump.is_empty() {
+                let mut jump = SshJumpConfig::from_spec(&raw_jump)
+                    .ok_or_else(|| format!("Invalid Jump Host: {raw_jump}"))?;
+                let jport_str = self.ssh_jump_port_input.read(cx).value().trim().to_string();
+                if !jport_str.is_empty() {
+                    let jp = jport_str
+                        .parse::<u16>()
+                        .map_err(|_| format!("Invalid Jump Host port: {jport_str}"))?;
+                    jump.port = Some(jp);
+                }
+                let juser_str = self.ssh_jump_user_input.read(cx).value().trim().to_string();
+                if !juser_str.is_empty() {
+                    jump.username = Some(juser_str);
+                }
+                let jkey_str = self.ssh_jump_key_input.read(cx).value().trim().to_string();
+                if !jkey_str.is_empty() {
+                    jump.identity_file = Some(jkey_str);
+                }
+                target.proxy_jump = Some(jump.to_jump_spec());
+                target.jump = Some(jump);
+            }
         }
         target.use_ssh_config = self.ssh_use_config;
         Ok(target)
     }
 
     fn build_ssh_runtime_auth_from_inputs(&self, cx: &Context<Self>) -> SshRuntimeAuth {
-        let ssh_pw = self.ssh_pw_input.read(cx).value().to_string();
-        let sudo_pw = self.ssh_sudo_pw_input.read(cx).value().to_string();
+        let (ssh_password, sudo_password) = if self.ssh_use_password {
+            let ssh_pw = self.ssh_pw_input.read(cx).value().to_string();
+            let sudo_pw = self.ssh_sudo_pw_input.read(cx).value().to_string();
+            (
+                (!ssh_pw.is_empty()).then_some(ssh_pw),
+                (!sudo_pw.is_empty()).then_some(sudo_pw),
+            )
+        } else {
+            (None, None)
+        };
+        let jump_password = if self.ssh_use_jump {
+            let jpw = self.ssh_jump_pw_input.read(cx).value().to_string();
+            (!jpw.is_empty()).then_some(jpw)
+        } else {
+            None
+        };
         SshRuntimeAuth {
-            ssh_password: (!ssh_pw.is_empty()).then_some(ssh_pw),
-            sudo_password: (!sudo_pw.is_empty()).then_some(sudo_pw),
+            ssh_password,
+            sudo_password,
+            jump_password,
         }
     }
 
@@ -4224,6 +4287,7 @@ impl WirefinApp {
             RemotePrivilegeMode::Direct => "direct",
             RemotePrivilegeMode::Sudo => "sudo",
         };
+        let jump = target.jump.as_ref();
         let entry = SavedSshHost {
             label: label.clone(),
             host: target.host,
@@ -4231,6 +4295,12 @@ impl WirefinApp {
             username: target.username.unwrap_or_default(),
             identity_file: target.identity_file.unwrap_or_default(),
             proxy_jump: target.proxy_jump.unwrap_or_default(),
+            jump_host: jump.map(|j| j.host.clone()).unwrap_or_default(),
+            jump_port: jump.and_then(|j| j.port),
+            jump_username: jump.and_then(|j| j.username.clone()).unwrap_or_default(),
+            jump_identity_file: jump
+                .and_then(|j| j.identity_file.clone())
+                .unwrap_or_default(),
             use_ssh_config: target.use_ssh_config,
             last_iface: if iface.is_empty() {
                 "any".to_string()
@@ -4269,11 +4339,67 @@ impl WirefinApp {
         self.ssh_user_input.update(cx, |inp, cx| {
             inp.set_value(saved.username.clone(), window, cx);
         });
+        self.ssh_use_key = !saved.identity_file.trim().is_empty();
         self.ssh_key_input.update(cx, |inp, cx| {
             inp.set_value(saved.identity_file.clone(), window, cx);
         });
-        self.ssh_jump_input.update(cx, |inp, cx| {
-            inp.set_value(saved.proxy_jump.clone(), window, cx);
+
+        let resolved_jump = if !saved.jump_host.trim().is_empty() {
+            Some(SshJumpConfig {
+                host: saved.jump_host.clone(),
+                port: saved.jump_port,
+                username: (!saved.jump_username.trim().is_empty())
+                    .then(|| saved.jump_username.clone()),
+                identity_file: (!saved.jump_identity_file.trim().is_empty())
+                    .then(|| saved.jump_identity_file.clone()),
+            })
+        } else {
+            SshJumpConfig::from_spec(&saved.proxy_jump)
+        };
+        self.ssh_use_jump = resolved_jump.is_some();
+        self.ssh_jump_host_input.update(cx, |inp, cx| {
+            inp.set_value(
+                resolved_jump
+                    .as_ref()
+                    .map(|j| j.host.clone())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.ssh_jump_port_input.update(cx, |inp, cx| {
+            inp.set_value(
+                resolved_jump
+                    .as_ref()
+                    .and_then(|j| j.port)
+                    .map(|p| p.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.ssh_jump_user_input.update(cx, |inp, cx| {
+            inp.set_value(
+                resolved_jump
+                    .as_ref()
+                    .and_then(|j| j.username.clone())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.ssh_jump_key_input.update(cx, |inp, cx| {
+            inp.set_value(
+                resolved_jump
+                    .as_ref()
+                    .and_then(|j| j.identity_file.clone())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            );
+        });
+        self.ssh_jump_pw_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
         });
         self.ssh_iface_input.update(cx, |inp, cx| {
             inp.set_value(saved.last_iface.clone(), window, cx);
@@ -5254,13 +5380,22 @@ impl WirefinApp {
         self.ssh_key_input.update(cx, |inp, cx| {
             inp.set_placeholder(i18n::t(lang, "ssh.field.key_ph"), window, cx);
         });
-        self.ssh_jump_input.update(cx, |inp, cx| {
-            inp.set_placeholder(i18n::t(lang, "ssh.field.jump_ph"), window, cx);
-        });
         self.ssh_pw_input.update(cx, |inp, cx| {
             inp.set_placeholder(i18n::t(lang, "ssh.field.pw_ph"), window, cx);
         });
         self.ssh_sudo_pw_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.pw_ph"), window, cx);
+        });
+        self.ssh_jump_host_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.jump.host_ph"), window, cx);
+        });
+        self.ssh_jump_user_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.user_ph"), window, cx);
+        });
+        self.ssh_jump_key_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.field.key_ph"), window, cx);
+        });
+        self.ssh_jump_pw_input.update(cx, |inp, cx| {
             inp.set_placeholder(i18n::t(lang, "ssh.field.pw_ph"), window, cx);
         });
         self.ssh_bpf_input.update(cx, |inp, cx| {
@@ -19620,7 +19755,7 @@ impl WirefinApp {
         let mut ssh_body = v_flex()
             .id("ssh-capture-scroll")
             .w_full()
-            .flex_shrink(1.0)
+            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .p(tokens::SPACE_4)
@@ -19706,192 +19841,389 @@ impl WirefinApp {
                     .child(txt)
             };
 
+            let snaplen_tip = self.t("ssh.snaplen.tip");
+            let snaplen_lbl = h_flex()
+                .gap(tokens::SPACE_1)
+                .items_center()
+                .child(field_lbl(self.t("ssh.field.snaplen")))
+                .child(
+                    div()
+                        .id("ssh-snaplen-tip")
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_color(muted)
+                        .hover(|s| s.text_color(pal.fg))
+                        .tooltip(move |window, cx| Tooltip::new(snaplen_tip).build(window, cx))
+                        .child(wf_icon(IconName::CircleQuestionMark, tokens::ICON_XS)),
+                );
+
             // Row 1: Host + Port + Username
-            ssh_body =
-                ssh_body
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.host")))
-                                    .child(wf_input(&self.ssh_host_input)),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(72.))
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.port")))
-                                    .child(wf_input(&self.ssh_port_input)),
-                            )
-                            .child(
-                                v_flex()
-                                    .w(px(136.))
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.user")))
-                                    .child(wf_input(&self.ssh_user_input)),
-                            ),
-                    )
-                    // Row 2: Private Key + ProxyJump
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.key")))
-                                    .child(wf_input(&self.ssh_key_input)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.jump")))
-                                    .child(wf_input(&self.ssh_jump_input)),
-                            ),
-                    )
-                    // Row 3: Optional memory-only passwords
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.ssh_pw")))
-                                    .child(wf_input(&self.ssh_pw_input)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.sudo_pw")))
-                                    .child(wf_input(&self.ssh_sudo_pw_input)),
-                            ),
-                    )
-                    // Row 4: Remote iface + Privilege + Snaplen (256B / 2KB / 64KB)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_end()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.iface")))
-                                    .child(wf_input(&self.ssh_iface_input)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.priv")))
-                                    .child(
-                                        segmented_track(pal)
-                                            .child(
-                                                segmented_item(
-                                                    "ssh-priv-auto",
-                                                    self.t("ssh.priv.auto"),
-                                                    self.ssh_priv_mode == RemotePrivilegeMode::Auto,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
+            ssh_body = ssh_body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(field_lbl(self.t("ssh.field.host")))
+                                .child(wf_input(&self.ssh_host_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(64.))
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(field_lbl(self.t("ssh.field.port")))
+                                .child(wf_input(&self.ssh_port_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(124.))
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(field_lbl(self.t("ssh.field.user")))
+                                .child(wf_input(&self.ssh_user_input)),
+                        ),
+                )
+                // Row 2: Remote iface + Privilege + Snaplen (with ? cost tooltip)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(field_lbl(self.t("ssh.field.iface")))
+                                .child(wf_input(&self.ssh_iface_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(field_lbl(self.t("ssh.field.priv")))
+                                .child(
+                                    segmented_track(pal)
+                                        .child(
+                                            segmented_item(
+                                                "ssh-priv-auto",
+                                                self.t("ssh.priv.auto"),
+                                                self.ssh_priv_mode == RemotePrivilegeMode::Auto,
+                                                pal,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
                                                     this.ssh_priv_mode = RemotePrivilegeMode::Auto;
                                                     cx.notify();
-                                                })),
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            segmented_item(
+                                                "ssh-priv-direct",
+                                                self.t("ssh.priv.direct"),
+                                                self.ssh_priv_mode == RemotePrivilegeMode::Direct,
+                                                pal,
                                             )
-                                            .child(
-                                                segmented_item(
-                                                    "ssh-priv-direct",
-                                                    self.t("ssh.priv.direct"),
-                                                    self.ssh_priv_mode
-                                                        == RemotePrivilegeMode::Direct,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
                                                     this.ssh_priv_mode =
                                                         RemotePrivilegeMode::Direct;
                                                     cx.notify();
-                                                })),
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            segmented_item(
+                                                "ssh-priv-sudo",
+                                                self.t("ssh.priv.sudo"),
+                                                self.ssh_priv_mode == RemotePrivilegeMode::Sudo,
+                                                pal,
                                             )
-                                            .child(
-                                                segmented_item(
-                                                    "ssh-priv-sudo",
-                                                    self.t("ssh.priv.sudo"),
-                                                    self.ssh_priv_mode == RemotePrivilegeMode::Sudo,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
                                                     this.ssh_priv_mode = RemotePrivilegeMode::Sudo;
                                                     cx.notify();
-                                                })),
+                                                }),
                                             ),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .child(field_lbl(self.t("ssh.field.snaplen")))
+                                        ),
+                                ),
+                        )
+                        .child(
+                            v_flex().flex_shrink_0().gap_1().child(snaplen_lbl).child(
+                                segmented_track(pal)
                                     .child(
-                                        segmented_track(pal)
-                                            .child(
-                                                segmented_item(
-                                                    "ssh-snap-256",
-                                                    "256B",
-                                                    self.ssh_snaplen == 256,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.ssh_snaplen = 256;
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .child(
-                                                segmented_item(
-                                                    "ssh-snap-2048",
-                                                    "2KB",
-                                                    self.ssh_snaplen == 2048,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.ssh_snaplen = 2048;
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .child(
-                                                segmented_item(
-                                                    "ssh-snap-full",
-                                                    "64KB",
-                                                    self.ssh_snaplen == 65_535,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.ssh_snaplen = 65_535;
-                                                    cx.notify();
-                                                })),
-                                            ),
+                                        segmented_item(
+                                            "ssh-snap-256",
+                                            "256B",
+                                            self.ssh_snaplen == 256,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ssh_snaplen = 256;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_item(
+                                            "ssh-snap-2048",
+                                            "2KB",
+                                            self.ssh_snaplen == 2048,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ssh_snaplen = 2048;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_item(
+                                            "ssh-snap-full",
+                                            "64KB",
+                                            self.ssh_snaplen == 65_535,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ssh_snaplen = 65_535;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ),
                             ),
-                    )
-                    // Row 5: Remote BPF filter
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(field_lbl(self.t("ssh.field.bpf")))
-                            .child(wf_input(&self.ssh_bpf_input)),
-                    );
+                        ),
+                )
+                // Row 3: Remote BPF filter
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(field_lbl(self.t("ssh.field.bpf")))
+                        .child(wf_input(&self.ssh_bpf_input)),
+                )
+                // Row 4: Apple Settings-style collapsible switches (Private Key / Passwords / Jump Host)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .rounded(tokens::RADIUS_LG)
+                        .border_1()
+                        .border_color(border)
+                        .bg(card_bg)
+                        // Switch 1: Identity Key
+                        .child(
+                            v_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(wf_icon_colored(
+                                                    IconName::KeyRound,
+                                                    tokens::ICON_XS,
+                                                    muted,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_COMPACT)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.fg)
+                                                        .child(self.t("ssh.toggle.key")),
+                                                ),
+                                        )
+                                        .child(
+                                            mac_switch("ssh-sw-key", self.ssh_use_key, pal)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_use_key = !this.ssh_use_key;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(self.ssh_use_key, |el| {
+                                    el.child(wf_input(&self.ssh_key_input))
+                                }),
+                        )
+                        .child(div().h(px(1.)).w_full().bg(border))
+                        // Switch 2: Password Auth (SSH + Sudo, memory-only)
+                        .child(
+                            v_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(wf_icon_colored(
+                                                    IconName::Shield,
+                                                    tokens::ICON_XS,
+                                                    muted,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_COMPACT)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.fg)
+                                                        .child(self.t("ssh.toggle.pw")),
+                                                ),
+                                        )
+                                        .child(
+                                            mac_switch("ssh-sw-pw", self.ssh_use_password, pal)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_use_password = !this.ssh_use_password;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(self.ssh_use_password, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .child(field_lbl(self.t("ssh.field.ssh_pw")))
+                                                    .child(wf_input(&self.ssh_pw_input)),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .child(field_lbl(self.t("ssh.field.sudo_pw")))
+                                                    .child(wf_input(&self.ssh_sudo_pw_input)),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(div().h(px(1.)).w_full().bg(border))
+                        // Switch 3: Jump Host (full bastion SSH config)
+                        .child(
+                            v_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(wf_icon_colored(
+                                                    IconName::Globe,
+                                                    tokens::ICON_XS,
+                                                    muted,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_COMPACT)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.fg)
+                                                        .child(self.t("ssh.toggle.jump")),
+                                                ),
+                                        )
+                                        .child(
+                                            mac_switch("ssh-sw-jump", self.ssh_use_jump, pal)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_use_jump = !this.ssh_use_jump;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(self.ssh_use_jump, |el| {
+                                    el.child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(
+                                                                self.t("ssh.jump.host"),
+                                                            ))
+                                                            .child(wf_input(
+                                                                &self.ssh_jump_host_input,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .w(px(64.))
+                                                            .flex_shrink_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(
+                                                                self.t("ssh.field.port"),
+                                                            ))
+                                                            .child(wf_input(
+                                                                &self.ssh_jump_port_input,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .w(px(116.))
+                                                            .flex_shrink_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(
+                                                                self.t("ssh.field.user"),
+                                                            ))
+                                                            .child(wf_input(
+                                                                &self.ssh_jump_user_input,
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(
+                                                                self.t("ssh.jump.key"),
+                                                            ))
+                                                            .child(wf_input(
+                                                                &self.ssh_jump_key_input,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(self.t("ssh.jump.pw")))
+                                                            .child(wf_input(
+                                                                &self.ssh_jump_pw_input,
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                }),
+                        ),
+                );
 
             if let Some(ref err) = self.ssh_probe_error {
                 ssh_body = ssh_body.child(
@@ -20126,11 +20458,9 @@ impl WirefinApp {
                     ),
             );
 
-        let card_shell = if is_ssh_tab {
-            modal_card_auto("iface-picker-card", ModalTier::Standard, pal)
-        } else {
-            modal_card("iface-picker-card", ModalTier::Compact, pal)
-        };
+        // Keep identical Compact dimensions across Local and Remote SSH tabs so switching
+        // tabs never causes the modal window to resize or jump.
+        let card_shell = modal_card("iface-picker-card", ModalTier::Compact, pal);
 
         modal_overlay("iface-picker-overlay", cx.theme().mode.is_dark())
             .on_mouse_down(
@@ -20264,50 +20594,55 @@ impl WirefinApp {
                                     .items_center()
                                     .when(cfg!(target_os = "macos") && !self.capture_perm.is_ready(), |this| {
                                         this.child(
-                                            Button::new("iface-grant-bpf")
-                                                .primary()
-                                                .small()
-                                                .label(crate::i18n::tr("授权 BPF"))
-                                                .on_click(cx.listener(|this, _, _window, cx| {
-                                                    #[cfg(target_os = "macos")]
-                                                    {
-                                                        match wirefin_capture::request_bpf_permission_persistent() {
-                                                            Ok(()) => {
-                                                                this.capture_perm = check_capture_permission();
-                                                                this.update_status = if this.capture_perm.is_ready() {
-                                                                    crate::i18n::tr("BPF 抓包权限已就绪").to_string()
-                                                                } else {
-                                                                    crate::i18n::tr("已安装 ChmodBPF；请重启应用/终端（或注销重登）使 access_bpf 组生效").to_string()
-                                                                };
-                                                            }
-                                                            Err(err) => {
-                                                                this.update_status = err;
-                                                            }
+                                            action_btn_primary(
+                                                "iface-grant-bpf",
+                                                crate::i18n::tr("授权 BPF"),
+                                                false,
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                #[cfg(target_os = "macos")]
+                                                {
+                                                    match wirefin_capture::request_bpf_permission_persistent() {
+                                                        Ok(()) => {
+                                                            this.capture_perm = check_capture_permission();
+                                                            this.update_status = if this.capture_perm.is_ready() {
+                                                                crate::i18n::tr("BPF 抓包权限已就绪").to_string()
+                                                            } else {
+                                                                crate::i18n::tr("已安装 ChmodBPF；请重启应用/终端（或注销重登）使 access_bpf 组生效").to_string()
+                                                            };
+                                                        }
+                                                        Err(err) => {
+                                                            this.update_status = err;
                                                         }
                                                     }
-                                                    cx.notify();
-                                                })),
+                                                }
+                                                cx.notify();
+                                            })),
                                         )
                                     })
                                     .when(cfg!(target_os = "windows") && !self.capture_perm.is_ready(), |this| {
                                         this.child(
-                                            Button::new("iface-download-npcap")
-                                                .primary()
-                                                .small()
-                                                .label(crate::i18n::tr("下载 Npcap"))
-                                                .on_click(cx.listener(|_this, _, _window, cx| {
-                                                    cx.open_url("https://npcap.com/#download");
-                                                })),
+                                            action_btn_primary(
+                                                "iface-download-npcap",
+                                                crate::i18n::tr("下载 Npcap"),
+                                                false,
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(|_this, _, _window, cx| {
+                                                cx.open_url("https://npcap.com/#download");
+                                            })),
                                         )
                                     })
                                     .child(
-                                        Button::new("iface-refresh-btn")
-                                            .ghost()
-                                            .small()
-                                            .label(crate::i18n::tr("刷新"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.refresh_capture_probe(cx);
-                                            })),
+                                        action_btn_ghost(
+                                            "iface-refresh-btn",
+                                            crate::i18n::tr("刷新"),
+                                            pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.refresh_capture_probe(cx);
+                                        })),
                                     ),
                             ),
                     )

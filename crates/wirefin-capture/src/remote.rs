@@ -20,6 +20,56 @@ use crate::source::{CaptureStatus, PacketSource};
 const MAX_QUEUE_PACKETS: usize = 65_536;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Optional jump host (bastion) SSH connection parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SshJumpConfig {
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub identity_file: Option<String>,
+}
+
+impl SshJumpConfig {
+    /// Parses a jump spec such as `"bastion"`, `"ops@jump"`, or `"ops@jump:2222"`.
+    pub fn from_spec(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parsed = SshTargetConfig::parse_target_spec(trimmed);
+        if parsed.host.is_empty() {
+            return None;
+        }
+        Some(Self {
+            host: parsed.host,
+            port: parsed.port,
+            username: parsed.username,
+            identity_file: None,
+        })
+    }
+
+    /// Formats as `[user@]host[:port]` suitable for `-J`.
+    pub fn to_jump_spec(&self) -> String {
+        let mut out = String::new();
+        if let Some(user) = self.username.as_deref().filter(|u| !u.is_empty()) {
+            out.push_str(user);
+            out.push('@');
+        }
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            out.push('[');
+            out.push_str(&self.host);
+            out.push(']');
+        } else {
+            out.push_str(&self.host);
+        }
+        if let Some(port) = self.port {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+        out
+    }
+}
+
 /// Target host connection parameters for a remote SSH capture session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshTargetConfig {
@@ -28,6 +78,7 @@ pub struct SshTargetConfig {
     pub username: Option<String>,
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
+    pub jump: Option<SshJumpConfig>,
     pub use_ssh_config: bool,
     pub label: Option<String>,
 }
@@ -40,6 +91,7 @@ impl Default for SshTargetConfig {
             username: None,
             identity_file: None,
             proxy_jump: None,
+            jump: None,
             use_ssh_config: true,
             label: None,
         }
@@ -85,6 +137,18 @@ impl SshTargetConfig {
         }
     }
 
+    /// Resolves structured jump host parameters, falling back to parsing `proxy_jump`.
+    pub fn resolved_jump(&self) -> Option<SshJumpConfig> {
+        if let Some(ref jump) = self.jump
+            && !jump.host.trim().is_empty()
+        {
+            return Some(jump.clone());
+        }
+        self.proxy_jump
+            .as_deref()
+            .and_then(SshJumpConfig::from_spec)
+    }
+
     /// Returns a human-readable display label for the target host.
     pub fn effective_label(&self) -> String {
         if let Some(label) = self.label.as_deref().map(str::trim)
@@ -113,6 +177,7 @@ impl SshTargetConfig {
 pub struct SshRuntimeAuth {
     pub ssh_password: Option<String>,
     pub sudo_password: Option<String>,
+    pub jump_password: Option<String>,
 }
 
 impl fmt::Debug for SshRuntimeAuth {
@@ -120,6 +185,7 @@ impl fmt::Debug for SshRuntimeAuth {
         f.debug_struct("SshRuntimeAuth")
             .field("ssh_password", &self.ssh_password.as_ref().map(|_| "***"))
             .field("sudo_password", &self.sudo_password.as_ref().map(|_| "***"))
+            .field("jump_password", &self.jump_password.as_ref().map(|_| "***"))
             .finish()
     }
 }
@@ -913,10 +979,12 @@ mod tests {
         let auth = SshRuntimeAuth {
             ssh_password: Some("super-secret".into()),
             sudo_password: Some("root-secret".into()),
+            jump_password: Some("jump-secret".into()),
         };
         let dbg = format!("{auth:?}");
         assert!(!dbg.contains("super-secret"));
         assert!(!dbg.contains("root-secret"));
+        assert!(!dbg.contains("jump-secret"));
         assert!(dbg.contains("***"));
     }
 

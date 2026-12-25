@@ -23,7 +23,7 @@ pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, def
 pub use proc_macos::ProcessIndex;
 pub use remote::{
     RemoteCaptureConfig, RemoteCaptureStream, RemoteExecTransport, RemotePacketSource,
-    RemotePrivilegeMode, RemoteProbeResult, SshRuntimeAuth, SshTargetConfig,
+    RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
     build_remote_capture_command, build_remote_probe_command, parse_remote_probe_output,
     probe_remote_host,
 };

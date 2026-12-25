@@ -947,6 +947,9 @@ fn cli_ssh_auth_from_env() -> SshRuntimeAuth {
         sudo_password: std::env::var("WIREFIN_SUDO_PASSWORD")
             .ok()
             .filter(|s| !s.is_empty()),
+        jump_password: std::env::var("WIREFIN_SSH_JUMP_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty()),
     }
 }
 

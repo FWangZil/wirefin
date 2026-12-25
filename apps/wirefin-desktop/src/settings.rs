@@ -89,6 +89,14 @@ pub struct SavedSshHost {
     pub identity_file: String,
     #[serde(default)]
     pub proxy_jump: String,
+    #[serde(default)]
+    pub jump_host: String,
+    #[serde(default)]
+    pub jump_port: Option<u16>,
+    #[serde(default)]
+    pub jump_username: String,
+    #[serde(default)]
+    pub jump_identity_file: String,
     #[serde(default = "default_true")]
     pub use_ssh_config: bool,
     #[serde(default = "default_ssh_iface")]
@@ -250,7 +258,11 @@ mod tests {
                 port: Some(22),
                 username: "root".to_string(),
                 identity_file: "~/.ssh/id_ed25519".to_string(),
-                proxy_jump: "bastion".to_string(),
+                proxy_jump: "ops@bastion:2222".to_string(),
+                jump_host: "bastion".to_string(),
+                jump_port: Some(2222),
+                jump_username: "ops".to_string(),
+                jump_identity_file: "~/.ssh/id_bastion".to_string(),
                 use_ssh_config: true,
                 last_iface: "eth0".to_string(),
                 privilege_mode: "auto".to_string(),

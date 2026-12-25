@@ -1,7 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
-use gpui_kit::{Div, ElementId, FontWeight, Hsla, MouseButton, SharedString, Stateful, div};
+use gpui_kit::{Div, ElementId, FontWeight, Hsla, MouseButton, SharedString, Stateful, div, px};
 
 use crate::ui_kit::icon::wf_icon;
 use crate::ui_tokens::{UiPalette, tokens};
@@ -187,4 +187,32 @@ pub fn action_btn_ghost(
         .text_color(pal.muted)
         .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
         .child(label.into())
+}
+
+/// Compact Apple macOS pill switch (`30×16px`, `pal.primary` when ON, white `12px` circular thumb).
+pub fn mac_switch(id: impl Into<ElementId>, checked: bool, pal: UiPalette) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w(px(30.))
+        .h(px(16.))
+        .p(px(2.))
+        .flex_shrink_0()
+        .items_center()
+        .when(checked, |el| el.justify_end())
+        .when(!checked, |el| el.justify_start())
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if checked {
+            pal.primary
+        } else {
+            pal.border_strong
+        })
+        .child(
+            div()
+                .w(px(12.))
+                .h(px(12.))
+                .rounded_full()
+                .bg(pal.primary_fg)
+                .shadow_xs(),
+        )
 }

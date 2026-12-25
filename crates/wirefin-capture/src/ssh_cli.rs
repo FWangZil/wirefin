@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use wirefin_core::CoreError;
 
-use crate::remote::{RemoteCaptureStream, RemoteExecTransport, SshRuntimeAuth, SshTargetConfig};
+use crate::remote::{
+    RemoteCaptureStream, RemoteExecTransport, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
+    posix_shell_quote,
+};
 
 const STDERR_TAIL_CAP: usize = 4096;
 static ASKPASS_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -55,6 +58,97 @@ impl OpenSshCliTransport {
 ///
 /// Always includes `-T` (no PTY/shell), connection timeout, and keepalive flags.
 pub fn build_ssh_args(target: &SshTargetConfig, has_ssh_password: bool) -> Vec<String> {
+    build_ssh_args_with_auth(target, has_ssh_password, false)
+}
+
+fn quote_proxy_arg(s: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = s.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        posix_shell_quote(s)
+    }
+}
+
+fn build_jump_proxy_command(
+    ssh_binary: &str,
+    jump: &SshJumpConfig,
+    use_ssh_config: bool,
+    has_jump_password: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    #[cfg(not(target_os = "windows"))]
+    if has_jump_password {
+        parts.push("env".to_string());
+        parts.push("WIREFIN_SSH_PW_VAL=\"$WIREFIN_SSH_JUMP_PW_VAL\"".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    if has_jump_password {
+        parts.push("cmd /C set WIREFIN_SSH_PW_VAL=%WIREFIN_SSH_JUMP_PW_VAL% &&".to_string());
+    }
+
+    parts.push(quote_proxy_arg(ssh_binary));
+    parts.push("-T".to_string());
+    parts.push("-W".to_string());
+    parts.push("%h:%p".to_string());
+    parts.push("-o".to_string());
+    parts.push("StrictHostKeyChecking=accept-new".to_string());
+    parts.push("-o".to_string());
+    parts.push("ConnectTimeout=10".to_string());
+
+    if !has_jump_password {
+        parts.push("-o".to_string());
+        parts.push("BatchMode=yes".to_string());
+    }
+    if !use_ssh_config {
+        parts.push("-F".to_string());
+        #[cfg(target_os = "windows")]
+        parts.push("NUL".to_string());
+        #[cfg(not(target_os = "windows"))]
+        parts.push("/dev/null".to_string());
+    }
+    if let Some(port) = jump.port {
+        parts.push("-p".to_string());
+        parts.push(port.to_string());
+    }
+    if let Some(user) = jump.username.as_deref().filter(|u| !u.is_empty()) {
+        parts.push("-l".to_string());
+        parts.push(quote_proxy_arg(user));
+    }
+    if let Some(key) = jump.identity_file.as_deref().filter(|k| !k.is_empty()) {
+        parts.push("-i".to_string());
+        parts.push(quote_proxy_arg(key));
+    }
+    parts.push(quote_proxy_arg(jump.host.trim()));
+    parts.join(" ")
+}
+
+/// Builds non-interactive `ssh` CLI arguments with independent target & jump-host auth options.
+pub fn build_ssh_args_with_auth(
+    target: &SshTargetConfig,
+    has_ssh_password: bool,
+    has_jump_password: bool,
+) -> Vec<String> {
+    build_ssh_args_for_binary(
+        #[cfg(target_os = "windows")]
+        "ssh.exe",
+        #[cfg(not(target_os = "windows"))]
+        "ssh",
+        target,
+        has_ssh_password,
+        has_jump_password,
+    )
+}
+
+fn build_ssh_args_for_binary(
+    ssh_binary: &str,
+    target: &SshTargetConfig,
+    has_ssh_password: bool,
+    has_jump_password: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-T".to_string(),
         "-o".to_string(),
@@ -92,9 +186,26 @@ pub fn build_ssh_args(target: &SshTargetConfig, has_ssh_password: bool) -> Vec<S
         args.push("-i".to_string());
         args.push(identity.to_string());
     }
-    if let Some(jump) = target.proxy_jump.as_deref().filter(|j| !j.is_empty()) {
-        args.push("-J".to_string());
-        args.push(jump.to_string());
+    if let Some(jump) = target.resolved_jump() {
+        let has_jump_key = jump
+            .identity_file
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        // Use ProxyCommand when jump host carries its own key/password or when target uses a
+        // password so each hop keeps isolated BatchMode / askpass / identity settings.
+        if has_jump_key || has_jump_password || has_ssh_password {
+            let proxy_cmd = build_jump_proxy_command(
+                ssh_binary,
+                &jump,
+                target.use_ssh_config,
+                has_jump_password,
+            );
+            args.push("-o".to_string());
+            args.push(format!("ProxyCommand={proxy_cmd}"));
+        } else {
+            args.push("-J".to_string());
+            args.push(jump.to_jump_spec());
+        }
     }
 
     args.push(target.host.clone());
@@ -136,11 +247,16 @@ impl EphemeralAskpass {
         Ok(Self { path })
     }
 
-    fn apply(&self, cmd: &mut Command, password: &str) {
+    fn apply(&self, cmd: &mut Command, target_password: Option<&str>, jump_password: Option<&str>) {
         cmd.env("SSH_ASKPASS", &self.path)
             .env("SSH_ASKPASS_REQUIRE", "force")
-            .env("DISPLAY", "wirefin:0")
-            .env("WIREFIN_SSH_PW_VAL", password);
+            .env("DISPLAY", "wirefin:0");
+        if let Some(pw) = target_password {
+            cmd.env("WIREFIN_SSH_PW_VAL", pw);
+        }
+        if let Some(jpw) = jump_password {
+            cmd.env("WIREFIN_SSH_JUMP_PW_VAL", jpw);
+        }
     }
 }
 
@@ -173,16 +289,27 @@ impl RemoteExecTransport for OpenSshCliTransport {
         timeout: Duration,
     ) -> Result<(i32, String, String), CoreError> {
         let has_pw = auth.ssh_password.is_some();
-        let mut cmd = Command::new(self.resolve_binary());
-        cmd.args(build_ssh_args(target, has_pw))
-            .arg(remote_command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let has_jump_pw = auth.jump_password.is_some();
+        let ssh_bin = self.resolve_binary();
+        let mut cmd = Command::new(ssh_bin);
+        cmd.args(build_ssh_args_for_binary(
+            ssh_bin,
+            target,
+            has_pw,
+            has_jump_pw,
+        ))
+        .arg(remote_command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-        let _askpass = if let Some(pw) = auth.ssh_password.as_deref() {
+        let _askpass = if has_pw || has_jump_pw {
             let guard = EphemeralAskpass::create()?;
-            guard.apply(&mut cmd, pw);
+            guard.apply(
+                &mut cmd,
+                auth.ssh_password.as_deref(),
+                auth.jump_password.as_deref(),
+            );
             Some(guard)
         } else {
             None
@@ -239,20 +366,31 @@ impl RemoteExecTransport for OpenSshCliTransport {
         initial_stdin: Option<String>,
     ) -> Result<RemoteCaptureStream, CoreError> {
         let has_pw = auth.ssh_password.is_some();
-        let mut cmd = Command::new(self.resolve_binary());
-        cmd.args(build_ssh_args(target, has_pw))
-            .arg(remote_command)
-            .stdin(if initial_stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let has_jump_pw = auth.jump_password.is_some();
+        let ssh_bin = self.resolve_binary();
+        let mut cmd = Command::new(ssh_bin);
+        cmd.args(build_ssh_args_for_binary(
+            ssh_bin,
+            target,
+            has_pw,
+            has_jump_pw,
+        ))
+        .arg(remote_command)
+        .stdin(if initial_stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-        let askpass = if let Some(pw) = auth.ssh_password.as_deref() {
+        let askpass = if has_pw || has_jump_pw {
             let guard = EphemeralAskpass::create()?;
-            guard.apply(&mut cmd, pw);
+            guard.apply(
+                &mut cmd,
+                auth.ssh_password.as_deref(),
+                auth.jump_password.as_deref(),
+            );
             Some(guard)
         } else {
             None
@@ -319,6 +457,7 @@ mod tests {
             username: Some("ops".into()),
             identity_file: Some("/tmp/id_ed25519".into()),
             proxy_jump: Some("bastion.example.com".into()),
+            jump: None,
             use_ssh_config: false,
             label: None,
         };
@@ -351,5 +490,48 @@ mod tests {
             guard.path.clone()
         };
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn jump_host_with_custom_key_and_password_uses_isolated_proxy_command() {
+        let target = SshTargetConfig {
+            host: "10.0.0.9".into(),
+            port: Some(22),
+            username: Some("root".into()),
+            identity_file: Some("/tmp/id_target".into()),
+            proxy_jump: None,
+            jump: Some(SshJumpConfig {
+                host: "bastion.internal".into(),
+                port: Some(2222),
+                username: Some("jumpuser".into()),
+                identity_file: Some("/tmp/id_jump".into()),
+            }),
+            use_ssh_config: true,
+            label: None,
+        };
+
+        // Jump uses key + password, target uses key only: outer has BatchMode=yes, inner omits it
+        let args = build_ssh_args_with_auth(&target, false, true);
+        assert!(args.contains(&"BatchMode=yes".to_string()));
+        let proxy = args
+            .iter()
+            .find(|a| a.starts_with("ProxyCommand="))
+            .expect("expected ProxyCommand");
+        assert!(proxy.contains("bastion.internal"));
+        assert!(proxy.contains("2222"));
+        assert!(proxy.contains("jumpuser"));
+        assert!(proxy.contains("/tmp/id_jump"));
+        assert!(proxy.contains("WIREFIN_SSH_JUMP_PW_VAL"));
+        assert!(!proxy.contains("BatchMode=yes"));
+
+        // Jump uses key only, target uses password: outer omits BatchMode, inner sets BatchMode=yes
+        let args_target_pw = build_ssh_args_with_auth(&target, true, false);
+        assert!(!args_target_pw.contains(&"BatchMode=yes".to_string()));
+        let proxy2 = args_target_pw
+            .iter()
+            .find(|a| a.starts_with("ProxyCommand="))
+            .expect("expected ProxyCommand");
+        assert!(proxy2.contains("BatchMode=yes"));
+        assert!(!proxy2.contains("WIREFIN_SSH_JUMP_PW_VAL"));
     }
 }
