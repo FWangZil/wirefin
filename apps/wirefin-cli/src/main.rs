@@ -42,7 +42,7 @@ enum Commands {
         /// 以结构化 JSON 格式输出（便于脚本/jq/AI 消费）
         #[arg(long)]
         json: bool,
-        /// 仅筛选指定协议（http/https/grpc/ws/sip/sdp/rtp/redis/mysql/pg/kafka/oracle/dns）
+        /// 仅筛选指定协议（http/https/grpc/ws/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/dns）
         #[arg(long)]
         protocol: Option<String>,
         /// 仅显示存在异常/断口的会话
@@ -65,7 +65,7 @@ enum Commands {
         /// 指定单条会话 ID（省略则遍历全部匹配会话）
         #[arg(long)]
         flow: Option<u64>,
-        /// 按协议筛选（http/grpc/ws/sip/sdp/rtp/redis/mysql/pg/kafka/oracle）
+        /// 按协议筛选（http/grpc/ws/sip/sdp/rtp/bgp/bfd/redis/mysql/pg/kafka/oracle）
         #[arg(long)]
         protocol: Option<String>,
         /// 仅显示异常/报错事务
@@ -87,13 +87,13 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
-    /// 全抓包深度检索 URL、SQL、Redis Key、Kafka Topic、Oracle 报错及 JSON/Protobuf 载荷。
+    /// 全抓包深度检索 URL、SQL、Redis Key、Kafka Topic、Oracle 报错、路由控制面字段（OSPF/BGP/IS-IS/LLDP/VRRP）及 JSON/Protobuf 载荷。
     Search {
         /// 输入的 .pcap 或 .pcapng 文件路径
         path: PathBuf,
         /// 搜索关键词（不区分大小写）
         query: String,
-        /// 限定协议类型
+        /// 限定协议类型（支持 http/sip/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/arp 等）
         #[arg(long)]
         protocol: Option<String>,
         /// 仅搜索异常事务
@@ -109,14 +109,14 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
-    /// 输出全抓包专家级异常诊断报告（网络断口/重传/高延迟 + 各 L7 协议报错）。
+    /// 输出全抓包专家级异常诊断报告（网络断口/重传/高延迟 + BGP/BFD/IS-IS/VRRP 路由告警 + 各 L7 协议报错）。
     Expert {
         /// 输入的 .pcap 或 .pcapng 文件路径
         path: PathBuf,
         /// 严重度筛选：all | error | warn
         #[arg(long, default_value = "all")]
         severity: String,
-        /// 限定协议类型
+        /// 限定协议类型（支持 http/sip/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/arp 等）
         #[arg(long)]
         protocol: Option<String>,
         /// 最多返回告警条数
@@ -447,7 +447,10 @@ fn run_txs(
                 let matched = fl == pl
                     || (pl == "postgres" && fl == "pg")
                     || (pl == "websocket" && fl == "ws")
-                    || (pl == "tns" && fl == "oracle");
+                    || (pl == "tns" && fl == "oracle")
+                    || (pl == "isis" && fl == "is-is")
+                    || ((pl == "esp" || pl == "ah") && fl == "ipsec")
+                    || (pl == "rstp" && fl == "stp");
                 if !matched {
                     return false;
                 }

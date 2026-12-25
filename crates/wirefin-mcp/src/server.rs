@@ -549,6 +549,15 @@ impl McpServer {
             .to_ascii_lowercase();
         let limit = parse_bounded_limit(args, "limit", DEFAULT_FLOW_LIMIT, MAX_FLOW_LIMIT);
 
+        let text_filter = if filter.is_empty() {
+            None
+        } else {
+            Some(wirefin_core::FlowFilter {
+                search_text: filter.clone(),
+                ..Default::default()
+            })
+        };
+
         let mut matched: Vec<&FlowChain> = self
             .flows
             .iter()
@@ -561,27 +570,10 @@ impl McpServer {
                 {
                     return false;
                 }
-                if !filter.is_empty() {
-                    let proc_name = flow
-                        .process
-                        .as_ref()
-                        .map(|p| p.name.to_ascii_lowercase())
-                        .unwrap_or_default();
-                    let server_ip = flow.key.server.ip.to_string().to_ascii_lowercase();
-                    let client_ip = flow.key.client.ip.to_string().to_ascii_lowercase();
-                    let hit = flow.service_name.to_ascii_lowercase().contains(&filter)
-                        || flow.title.to_ascii_lowercase().contains(&filter)
-                        || flow
-                            .app_proto
-                            .label()
-                            .to_ascii_lowercase()
-                            .contains(&filter)
-                        || server_ip.contains(&filter)
-                        || client_ip.contains(&filter)
-                        || proc_name.contains(&filter);
-                    if !hit {
-                        return false;
-                    }
+                if let Some(ref tf) = text_filter
+                    && !tf.matches(flow)
+                {
+                    return false;
                 }
                 true
             })
@@ -1028,6 +1020,111 @@ impl McpServer {
                                     "summary": self.redactor.redact_text(&pkt.summary),
                                 }),
                             ));
+                        }
+                    }
+
+                    // Derived L3/L4/L7 & routing control-plane field diagnostics.
+                    for layer in &pkt.layers {
+                        for field in &layer.fields {
+                            if layer.title.starts_with("IPv4")
+                                && field.name == "Header Checksum"
+                                && field.value.contains("Incorrect")
+                            {
+                                findings.push((
+                                    0,
+                                    json!({
+                                        "severity": "error",
+                                        "category": "ipv4_checksum",
+                                        "flow_id": flow.id.0,
+                                        "packet_id": pkt.id.0,
+                                        "protocol": flow.app_proto.label(),
+                                        "service": svc,
+                                        "summary": format!("Bad IPv4 Header Checksum: {}", field.value),
+                                    }),
+                                ));
+                            } else if layer.title.starts_with("IPv4")
+                                && field.name == "Fragment Offset"
+                                && field.value.contains("Fragmented")
+                            {
+                                findings.push((
+                                    1,
+                                    json!({
+                                        "severity": "warn",
+                                        "category": "ipv4_fragmentation",
+                                        "flow_id": flow.id.0,
+                                        "packet_id": pkt.id.0,
+                                        "protocol": flow.app_proto.label(),
+                                        "service": svc,
+                                        "summary": format!("IPv4 Fragmented Packet: {}", field.value),
+                                    }),
+                                ));
+                            } else if field.name == "Certificate Validity"
+                                && field.value.contains("(Expired)")
+                            {
+                                findings.push((
+                                    0,
+                                    json!({
+                                        "severity": "error",
+                                        "category": "tls_cert_expired",
+                                        "flow_id": flow.id.0,
+                                        "packet_id": pkt.id.0,
+                                        "protocol": flow.app_proto.label(),
+                                        "service": svc,
+                                        "summary": format!("Expired TLS Certificate: {}", field.value),
+                                    }),
+                                ));
+                            } else if field.name == "RTP Stream Stats"
+                                && !field.value.contains("· 0 lost")
+                                && field.value.contains("lost")
+                            {
+                                findings.push((
+                                    1,
+                                    json!({
+                                        "severity": "warn",
+                                        "category": "rtp_loss",
+                                        "flow_id": flow.id.0,
+                                        "packet_id": pkt.id.0,
+                                        "protocol": flow.app_proto.label(),
+                                        "service": svc,
+                                        "summary": format!("RTP Media Packet Loss: {}", field.value),
+                                    }),
+                                ));
+                            } else if layer.title.starts_with("IS-IS")
+                                && ((field.name == "Flags" && field.value.contains("OL"))
+                                    || (field.name == "Remaining Lifetime"
+                                        && field.value.contains("Purge"))
+                                    || (field.name == "P2P Three-Way Adjacency"
+                                        && field.value.contains("Down")))
+                            {
+                                findings.push((
+                                    1,
+                                    json!({
+                                        "severity": "warn",
+                                        "category": "routing_warning",
+                                        "flow_id": flow.id.0,
+                                        "packet_id": pkt.id.0,
+                                        "protocol": "IS-IS",
+                                        "service": svc,
+                                        "summary": format!("IS-IS Routing Warning ({}: {})", field.name, field.value),
+                                    }),
+                                ));
+                            } else if layer.title.starts_with("VRRP")
+                                && field.name == "Priority"
+                                && field.value.contains("Step-Down")
+                            {
+                                findings.push((
+                                    1,
+                                    json!({
+                                        "severity": "warn",
+                                        "category": "routing_warning",
+                                        "flow_id": flow.id.0,
+                                        "packet_id": pkt.id.0,
+                                        "protocol": "VRRP",
+                                        "service": svc,
+                                        "summary": format!("VRRP Master Step-Down ({}: {})", field.name, field.value),
+                                    }),
+                                ));
+                            }
                         }
                     }
                 }
@@ -2564,7 +2661,14 @@ fn find_packet_snippet(pkt: &DecodedPacket, query_lower: &str) -> Option<String>
     if pkt.summary.to_ascii_lowercase().contains(query_lower) {
         return Some(pkt.summary.clone());
     }
-    for layer in pkt.layers.iter().filter(|l| l.level == LayerLevel::L7) {
+    for layer in pkt
+        .layers
+        .iter()
+        .filter(|l| matches!(l.level, LayerLevel::L7 | LayerLevel::L4 | LayerLevel::L3))
+    {
+        if layer.title.to_ascii_lowercase().contains(query_lower) {
+            return Some(layer.title.clone());
+        }
         for field in &layer.fields {
             if field.value.to_ascii_lowercase().contains(query_lower)
                 || field.name.to_ascii_lowercase().contains(query_lower)
@@ -2625,7 +2729,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "list_flows",
-            "description": "List reconstructed flows with optional protocol, error, query filters, sort order, and limit",
+            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), error, query filters, sort order, and limit",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2667,7 +2771,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "search_payloads",
-            "description": "Search across all flows' (or a specific flow's) decoded L7 transactions, headers, SQL/Redis/Protobuf/JSON payloads, and packet summaries",
+            "description": "Search across all flows' (or a specific flow's) decoded L7 transactions, headers, SQL/Redis/Protobuf/JSON payloads, routing/control-plane L3/L4/L7 fields (OSPF/BGP/IS-IS/BFD/VRRP/EIGRP/GRE/IPsec/PIM/LLDP/STP), and packet summaries",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2682,7 +2786,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "get_expert_findings",
-            "description": "Scan all flows for transport break events, retransmissions, latency spikes, DNS errors, and deep L7 protocol anomalies",
+            "description": "Scan all flows for transport break events, retransmissions, latency spikes, IPv4 checksum/fragmentation, TLS cert expiry, DNS/RTP errors, routing control-plane alerts (BGP NOTIFICATION, BFD Down, IS-IS Overload/Purge, VRRP Step-Down), and deep L7 protocol anomalies",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2694,7 +2798,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "get_packet_layers",
-            "description": "Return top-down L7->L1 decoded layers, byte spans, and owning L7 transaction payload preview for one packet",
+            "description": "Return top-down L7->L1 decoded layers (incl. OSPF/BGP/IS-IS/BFD/VRRP/EIGRP/GRE/IPsec/PIM/LLDP/STP, TCP options/derived metrics, TLS JA3/cert, SIP/SDP/RTP), byte spans, and owning L7 transaction payload preview for one packet",
             "inputSchema": {
                 "type": "object",
                 "properties": {

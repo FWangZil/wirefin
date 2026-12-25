@@ -169,10 +169,27 @@ impl FlowFilter {
             return true;
         }
 
-        // For SIP / RTP / TLS flows, plain-text search also matches Call-ID, SSRC, JA3, Cert Subject & summaries
+        // For SIP / RTP / TLS and routing/control-plane flows, plain-text search also matches
+        // key decoded fields (Call-ID, SSRC, JA3, Cert Subject, Router ID, Area ID, AS_PATH,
+        // IS-IS SysID/Hostname, VRRP VIP, LLDP System Name, SPI, etc.) & packet summaries.
         if matches!(
             flow.app_proto,
-            AppProto::Sip | AppProto::Rtp | AppProto::Tls | AppProto::Https
+            AppProto::Sip
+                | AppProto::Rtp
+                | AppProto::Tls
+                | AppProto::Https
+                | AppProto::Ospf
+                | AppProto::Bgp
+                | AppProto::Isis
+                | AppProto::Bfd
+                | AppProto::Vrrp
+                | AppProto::Eigrp
+                | AppProto::Gre
+                | AppProto::Ipsec
+                | AppProto::Pim
+                | AppProto::Lldp
+                | AppProto::Stp
+                | AppProto::Arp
         ) {
             for stage in &flow.stages {
                 for pkt in &stage.packets {
@@ -180,7 +197,12 @@ impl FlowFilter {
                         return true;
                     }
                     for layer in &pkt.layers {
-                        if layer.level == crate::model::LayerLevel::L7 {
+                        if matches!(
+                            layer.level,
+                            crate::model::LayerLevel::L7
+                                | crate::model::LayerLevel::L4
+                                | crate::model::LayerLevel::L3
+                        ) {
                             for field in &layer.fields {
                                 if (field.name.eq_ignore_ascii_case("Call-ID")
                                     || field.name.eq_ignore_ascii_case("SIP Call-ID")
@@ -191,7 +213,29 @@ impl FlowFilter {
                                     || field.name.eq_ignore_ascii_case("SSRC")
                                     || field.name == "JA3 Fingerprint"
                                     || field.name == "Certificate Subject"
-                                    || field.name == "Certificate SAN")
+                                    || field.name == "Certificate SAN"
+                                    || field.name == "Router ID"
+                                    || field.name == "Area ID"
+                                    || field.name == "Active Neighbors"
+                                    || field.name == "My AS"
+                                    || field.name == "AS_PATH"
+                                    || field.name == "NLRI Prefixes"
+                                    || field.name == "Withdrawn Routes"
+                                    || field.name == "COMMUNITY"
+                                    || field.name == "Source ID"
+                                    || field.name == "LSP ID"
+                                    || field.name == "Dynamic Hostname"
+                                    || field.name == "Area Addresses"
+                                    || field.name == "Virtual Router ID (VRID)"
+                                    || field.name == "Virtual IPs"
+                                    || field.name == "Autonomous System (AS)"
+                                    || field.name == "SPI"
+                                    || field.name == "System Name"
+                                    || field.name == "Chassis ID"
+                                    || field.name == "Port ID"
+                                    || field.name == "Root Bridge ID"
+                                    || field.name == "Sender IP"
+                                    || field.name == "Target IP")
                                     && field.value.to_ascii_lowercase().contains(&query)
                                 {
                                     return true;

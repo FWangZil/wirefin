@@ -269,8 +269,8 @@ pub fn build_forensic_tool_system_prompt(
              - list_flows {\"limit\":20,\"protocol\":\"\",\"query\":\"\",\"only_errors\":false,\"sort_by\":\"time|duration|packets|errors\"}: 按条件筛选并排序流列表。\n\
              - get_flow_transactions {\"flow_id\":1,\"limit\":20}: 获取指定流的解码事务摘要（HTTP/gRPC/WebSocket/SIP·SDP/RTP·RTCP/Redis/MySQL/PostgreSQL/Kafka/Oracle 请求、响应、状态码、SQL/key/topic/Call-ID/SSRC、耗时）。\n\
              - get_flow_timeline {\"flow_id\":1,\"max_packets\":40}: 获取指定流的时间线阶段、报文间隔与异常断点。\n\
-             - search_payloads {\"query\":\"keyword\",\"flow_id\":null,\"limit\":20}: 在解码载荷、Header、URL、SQL、Call-ID/SSRC 与文本内容中搜索关键词。\n\
-             - get_expert_findings {\"severity\":\"all|error|warn\",\"limit\":25}: 获取专家诊断发现（高延迟、RST、重传、校验和异常、分片、证书过期、RTP 丢包、错误响应等）。\n\
+             - search_payloads {\"query\":\"keyword\",\"flow_id\":null,\"limit\":20}: 在解码载荷、Header、URL、SQL、Call-ID/SSRC、路由控制面字段（OSPF/BGP/IS-IS/LLDP/VRRP 等）与文本内容中搜索关键词。\n\
+             - get_expert_findings {\"severity\":\"all|error|warn\",\"limit\":25}: 获取专家诊断发现（高延迟、RST、重传、校验和异常、分片、证书过期、RTP 丢包、BGP NOTIFICATION、BFD Down、IS-IS Overload/Purge、VRRP 主备切换、L7 错误响应等）。\n\
              - get_packet_layers {\"packet_id\":1}: 查看指定帧号/包 ID 的协议分层解析详情（含 L1–L4 字段、OSPF/BGP/IS-IS/BFD/VRRP/EIGRP/GRE/IPsec/PIM/LLDP/STP 路由与控制面字段、TCP Options/iRTT/Bytes in Flight、DNS RR、TLS JA3/证书摘要、RTP/RTCP/GB28181 PS）。\n\
              - get_dns_correlations {\"flow_id\":1}: 查看指定流的 DNS 解析关联、SIP Call-ID 跨流关联及 SDP ↔ RTP/RTCP/GB28181 媒体流关联。\n\
              - follow_stream {\"flow_id\":1,\"format\":\"text|json|hex\",\"max_chars\":4096}: 读取指定流的重组应用层双向文本流（已脱敏）。\n\

@@ -989,4 +989,118 @@ mod tests {
         assert!(stream_txt.contains("INVITE sip:1002@pbx.local:5088"));
         assert!(!stream_txt.contains("SECRETKEYMATERIAL123456"));
     }
+
+    #[test]
+    fn mcp_tools_filter_search_and_diagnose_routing_protocols() {
+        // 1. OSPFv2 Hello (IP proto 89, Router ID 10.10.10.1, Area 0.0.0.0)
+        let mut ospf_payload = Vec::new();
+        ospf_payload.push(2); // v2
+        ospf_payload.push(1); // Hello
+        ospf_payload.extend_from_slice(&44u16.to_be_bytes());
+        ospf_payload.extend_from_slice(&[10, 10, 10, 1]); // Router ID
+        ospf_payload.extend_from_slice(&[0, 0, 0, 0]); // Area 0.0.0.0
+        ospf_payload.extend_from_slice(&[0, 0, 0, 0]); // csum + auth type
+        ospf_payload.extend_from_slice(&[0; 8]); // auth
+        ospf_payload.extend_from_slice(&[255, 255, 255, 0]); // mask
+        ospf_payload.extend_from_slice(&10u16.to_be_bytes()); // hello int
+        ospf_payload.push(0x02); // options E
+        ospf_payload.push(1); // prio
+        ospf_payload.extend_from_slice(&40u32.to_be_bytes()); // dead int
+        ospf_payload.extend_from_slice(&[10, 10, 10, 1]); // DR
+        ospf_payload.extend_from_slice(&[0, 0, 0, 0]); // BDR
+        let mut ospf_frame = Vec::new();
+        ospf_frame.extend_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0x05]);
+        ospf_frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0x00, 0x01, 0x01]);
+        ospf_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        let ospf_ip_len = (20 + ospf_payload.len()) as u16;
+        ospf_frame.extend_from_slice(&[0x45, 0xc0]);
+        ospf_frame.extend_from_slice(&ospf_ip_len.to_be_bytes());
+        ospf_frame.extend_from_slice(&[0, 1, 0, 0, 1, 89, 0, 0, 10, 0, 0, 1, 224, 0, 0, 5]);
+        ospf_frame.extend_from_slice(&ospf_payload);
+
+        // 2. IS-IS L2 LSP over IEEE 802.3 LLC (FE:FE:03 + 0x83) with Overload bit & Dynamic Hostname "Core-R2"
+        let mut isis_pdu = Vec::new();
+        isis_pdu.extend_from_slice(&[0x83, 27, 1, 0, 20, 1, 0, 3]); // common hdr (type 20 = L2 LSP)
+        let mut tlv = vec![137u8, 7]; // TLV 137 Dynamic Hostname
+        tlv.extend_from_slice(b"Core-R2");
+        let pdu_len = (27 + tlv.len()) as u16;
+        isis_pdu.extend_from_slice(&pdu_len.to_be_bytes());
+        isis_pdu.extend_from_slice(&1200u16.to_be_bytes()); // remaining lifetime
+        isis_pdu.extend_from_slice(&[0x19, 0x21, 0x68, 0x00, 0x10, 0x02, 0x00, 0x00]); // LSP ID
+        isis_pdu.extend_from_slice(&5u32.to_be_bytes()); // seq
+        isis_pdu.extend_from_slice(&0x1234u16.to_be_bytes()); // checksum
+        isis_pdu.push(0x07); // OL (bit 2) + IS Type L1/L2 (3)
+        isis_pdu.extend_from_slice(&tlv);
+        let llc_len = (3 + isis_pdu.len()) as u16;
+        let mut isis_frame = Vec::new();
+        isis_frame.extend_from_slice(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x15]); // AllL2ISs
+        isis_frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0x00, 0x02, 0x02]);
+        isis_frame.extend_from_slice(&llc_len.to_be_bytes());
+        isis_frame.extend_from_slice(&[0xfe, 0xfe, 0x03]);
+        isis_frame.extend_from_slice(&isis_pdu);
+
+        // 3. VRRPv2 Master Step-Down (Priority 0)
+        let vrrp_payload = [0x21, 10, 0, 1, 0, 1, 0x00, 0x00, 192, 168, 1, 254];
+        let mut vrrp_frame = Vec::new();
+        vrrp_frame.extend_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0x12]);
+        vrrp_frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0x00, 0x03, 0x03]);
+        vrrp_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        let vrrp_ip_len = (20 + vrrp_payload.len()) as u16;
+        vrrp_frame.extend_from_slice(&[0x45, 0xc0]);
+        vrrp_frame.extend_from_slice(&vrrp_ip_len.to_be_bytes());
+        vrrp_frame.extend_from_slice(&[0, 2, 0, 0, 255, 112, 0, 0, 192, 168, 1, 1, 224, 0, 0, 18]);
+        vrrp_frame.extend_from_slice(&vrrp_payload);
+
+        let mk_raw = |id: u64, data: Vec<u8>, ts: u64| wirefin_core::RawPacket {
+            id: wirefin_core::PacketId(id),
+            timestamp_ns: ts,
+            wire_len: data.len() as u32,
+            data: data.into(),
+            link_type: wirefin_core::LinkType::Ethernet,
+            iface: None,
+            process: None,
+        };
+        let flows = wirefin_analyzer::analyze_packets(&[
+            mk_raw(1, ospf_frame, 1_000_000),
+            mk_raw(2, isis_frame, 2_000_000),
+            mk_raw(3, vrrp_frame, 3_000_000),
+        ]);
+
+        let mut srv = McpServer::new();
+        srv.load_flows("routing-test", flows);
+
+        let ospf_flows = srv
+            .call_tool_direct("list_flows", r#"{"protocol":"ospf"}"#)
+            .expect("list_flows ospf");
+        assert!(ospf_flows.contains("OSPFv2 Hello"));
+
+        // Plain-text query via FlowFilter must match OSPF Router ID in L3/L4 fields
+        let ospf_by_router_id = srv
+            .call_tool_direct("list_flows", r#"{"query":"10.10.10.1"}"#)
+            .expect("list_flows query router id");
+        assert!(ospf_by_router_id.contains("OSPFv2 Hello"));
+
+        let isis_flows = srv
+            .call_tool_direct("list_flows", r#"{"protocol":"isis"}"#)
+            .expect("list_flows isis");
+        assert!(isis_flows.contains("Core-R2"));
+
+        // Search L3/L4 routing fields directly via search_payloads
+        let search_ospf = srv
+            .call_tool_direct("search_payloads", r#"{"query":"10.10.10.1"}"#)
+            .expect("search_payloads ospf router id");
+        assert!(search_ospf.contains("Router ID") || search_ospf.contains("10.10.10.1"));
+
+        let search_isis = srv
+            .call_tool_direct("search_payloads", r#"{"query":"Core-R2"}"#)
+            .expect("search_payloads isis hostname");
+        assert!(search_isis.contains("Core-R2"));
+
+        // Expert findings must surface IS-IS Overload & VRRP Priority 0 Step-Down warnings
+        let findings = srv
+            .call_tool_direct("get_expert_findings", r#"{"severity":"warn"}"#)
+            .expect("get_expert_findings warn");
+        assert!(findings.contains("IS-IS Routing Warning"));
+        assert!(findings.contains("VRRP Master Step-Down"));
+    }
 }
