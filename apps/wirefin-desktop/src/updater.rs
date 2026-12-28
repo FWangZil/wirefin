@@ -242,7 +242,7 @@ fn pick_best_github_asset_for<'a>(assets: &'a [Value], os: &str, arch: &str) -> 
             continue;
         }
         let lower = name.to_ascii_lowercase();
-        if is_checksum_or_sig_name(&lower) {
+        if is_checksum_or_sig_name(&lower) || lower.starts_with("wirefin-ebpf") {
             continue;
         }
 

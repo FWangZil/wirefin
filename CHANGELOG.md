@@ -5,6 +5,29 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.8] - 2026-12-28
+
+### Features / 新增功能
+- **零部署 SSH 远程抓包与跳板机支持（Zero-Deployment SSH Remote Capture & Bastion ProxyJump）**：
+  - 无需在目标服务器预装 Agent、不开启交互式 Shell，直接复用 `~/.ssh/config`、`ssh-agent`、指定私钥或内存临时密码（SSH / Sudo 密码不落盘）通过后台 `tcpdump`/`dumpcap` 实时流式拉取远端网卡报文，并自动注入防回声规则排除当前 SSH 隧道流量。
+  - 统一本地网卡与远程 SSH 抓包弹窗尺寸，以 Apple 风格折叠开关收纳「指定私钥」「密码认证」与独立完整的「通过跳板机连接（主机/端口/用户名/私钥/跳板密码）」，新增 `256B` 省流量截断档位、紧凑问号提示与常用主机保存/一键探测远端网卡。
+- **Linux eBPF uprobe 无密钥 HTTPS 实时解密（Opt-in Keyless HTTPS Decryption via Linux eBPF）**：
+  - 在远程 SSH 抓包选项卡新增默认关闭的 **`HTTPS 解密 (eBPF)`** 开关，支持 OpenSSL / BoringSSL 与 Go TLS（含 stripped 二进制 `.gopclntab` 解析）动态提取 TLS 1.2/1.3 会话密钥，经 SSH 通道随流实时注入本地解密引擎并支持导出内嵌 DSB 密钥块的 `.pcapng`。
+  - **纯 `/dev/shm` 内存按需注入与自动销毁**：优先复用远端已有探针；远端无探针时经现有 SSH 通道将自包含单文件静态 `musl` 探针临时注入 `/dev/shm` 内存盘运行（不落磁盘），并在停止抓包、断连或到达超时熔断（`2m` / `5m` / `10m`）时自动卸载 uprobe 并彻底删除 `/dev/shm` 临时文件。
+  - **全平台安装包内置双架构 Linux eBPF 探针**：CI 自动构建内嵌 CO-RE BPF 字节码（零 `.rodata` + 自动 Map FD 重定位）的静态 `wirefin-ebpf-linux-x86_64` 与 `wirefin-ebpf-linux-aarch64` 单文件探针，内置进 macOS（`Wirefin.app/Contents/Resources/ebpf/`）、Windows（`{app}\ebpf\` 与便携 ZIP）、Linux（`.deb` 与便携包）及 Release 独立下载资产，开箱即用。
+- **主流分布式链路追踪与跨流调用瀑布（Distributed Trace Extraction & Cross-Flow Waterfall）**：
+  - 原生提取 HTTP/1.1、HTTP/2、gRPC、Kafka RecordBatch v2、MySQL/PostgreSQL（`sqlcommenter`）与 SIP 中的 W3C `traceparent`/`tracestate`、Zipkin `X-B3-*`、`b3`、SkyWalking `sw8`、Jaeger `uber-trace-id`、AWS `X-Amzn-Trace-Id` 与 `X-Request-Id`。
+  - 桌面端、CLI 与 MCP 新增跨流 **Trace 瀑布图**（`list_traces` / `get_trace_waterfall`），在调用链时间轴上同步叠加底层 TCP 重传与建连慢异常。
+- **企业级安全脱敏加固与本地 NDJSON 审计日志（Enterprise Redaction Hardening & NDJSON Audit Logging）**：
+  - 全面强化 `SecretRedactor`，覆盖 JSON/Query/URL 凭据、PEM 私钥、云厂商 API Key、Redis/SQL 认证口令及精准校验的中国大陆 PII（身份证号、手机号、Luhn 银行卡号）；封堵 MCP `get_packet_hex` 原始字节与 `search_payloads` 检索旁路，开启 TLS 解密且关闭脱敏时在 AI 助手顶部弹出明确风险提醒。
+  - 新增本地 `0600` 权限、自动轮转的 NDJSON 安全审计日志（`audit.jsonl`）与运行日志（`wirefin.log.jsonl`），完整记录抓包、SSH/eBPF 会话、密钥加载、导出、脱敏策略变更与 AI/MCP 工具调用；设置页新增「安全与日志」面板（按系统本地时区展示时间、支持审计/运行日志切换与一键定位日志目录）及 `wirefin audit` CLI 命令。
+
+### Improvements & Fixes / 体验优化与修复
+- **远程 SSH 交互与边界修复**：切换常用主机或修改主机/IP 时自动清空旧主机的探测网卡、eBPF 状态与已输入密码（含防并发探测串台的代际号保护）；开启 `HTTPS 解密 (eBPF)` 时自动将截断升级为 `64KB` 防止 TLS 密文记录被截断；修复长内核版本状态条溢出并重做统一的 `268px` 紧凑 macOS 风格问号提示气泡；修复分析中重新发起远程抓包误跳回欢迎页的竞态问题。
+- **路由协议全链路同步**：将 OSPF/BGP/IS-IS/BFD/VRRP 等路由与控制面协议完整同步至 CLI、MCP 工具模式、AI 提示词与全文检索；修复单测污染用户审计日志目录的问题，并防止桌面端自动更新器误匹配独立 eBPF 探针资产。
+
+---
+
 ## [v0.1.7] - 2026-12-25
 
 ### Features / 新增功能

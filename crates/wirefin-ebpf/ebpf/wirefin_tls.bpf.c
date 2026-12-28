@@ -221,7 +221,7 @@ static __always_inline int read_client_random(
 }
 
 static __always_inline int already_emitted(const __u8 client_random[KEYLOG_RANDOM_LEN], __u8 label_tag) {
-    struct secret_dedup_key_t key = {};
+    struct secret_dedup_key_t key = {0};
     __builtin_memcpy(key.client_random, client_random, KEYLOG_RANDOM_LEN);
     key.label_tag = label_tag;
     if (bpf_map_lookup_elem(&seen_secrets, &key) != NULL) {
@@ -359,7 +359,7 @@ int wirefin_ssl_master_key(struct pt_regs *ctx) {
         return 0;
     }
 
-    __u8 client_random[KEYLOG_RANDOM_LEN] = {};
+    __u8 client_random[KEYLOG_RANDOM_LEN] = {0};
     if (read_client_random(ssl_ptr, cfg, client_random) != 0) {
         return 0;
     }

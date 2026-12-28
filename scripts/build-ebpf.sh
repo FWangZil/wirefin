@@ -84,10 +84,14 @@ fi
 echo "[wirefin-ebpf] Building single-file wirefin-ebpf with embedded BPF object"
 BUILD_RUSTFLAGS="${RUSTFLAGS:-} -C strip=symbols"
 if command -v rustup >/dev/null 2>&1; then
-  RUSTC="$(rustup which --toolchain stable rustc)"
-  RUSTDOC="$(rustup which --toolchain stable rustdoc)"
-  CARGO="$(rustup which --toolchain stable cargo)"
-  RUSTFLAGS="${BUILD_RUSTFLAGS}" WIREFIN_BPF_OBJ_PATH="${BPF_OBJ}" RUSTC="${RUSTC}" RUSTDOC="${RUSTDOC}" "${CARGO}" "${CARGO_ARGS[@]}"
+  RUSTC="$(rustup which --toolchain stable rustc 2>/dev/null || true)"
+  RUSTDOC="$(rustup which --toolchain stable rustdoc 2>/dev/null || true)"
+  CARGO="$(rustup which --toolchain stable cargo 2>/dev/null || true)"
+  if [[ -n "${RUSTC}" && -n "${RUSTDOC}" && -n "${CARGO}" ]]; then
+    RUSTFLAGS="${BUILD_RUSTFLAGS}" WIREFIN_BPF_OBJ_PATH="${BPF_OBJ}" RUSTC="${RUSTC}" RUSTDOC="${RUSTDOC}" "${CARGO}" "${CARGO_ARGS[@]}"
+  else
+    RUSTFLAGS="${BUILD_RUSTFLAGS}" WIREFIN_BPF_OBJ_PATH="${BPF_OBJ}" cargo "${CARGO_ARGS[@]}"
+  fi
 else
   RUSTFLAGS="${BUILD_RUSTFLAGS}" WIREFIN_BPF_OBJ_PATH="${BPF_OBJ}" cargo "${CARGO_ARGS[@]}"
 fi
