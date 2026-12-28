@@ -5188,6 +5188,7 @@ impl WirefinApp {
                 timeout_secs: self.ssh_ebpf_timeout_secs,
                 auto_inject: self.ssh_ebpf_auto_inject,
                 local_probe_override: None,
+                cached_capability: self.ssh_probe_result.as_ref().map(|p| p.ebpf.clone()),
             }
         } else {
             RemoteEbpfConfig::default()
@@ -5469,6 +5470,20 @@ impl WirefinApp {
             && let Some(st) = st_guard.take()
             && self.active_ebpf_status.as_deref() != Some(st.as_str())
         {
+            let lvl = if st.starts_with("ERROR:") || st == "no-targets" || st.starts_with("warn ") {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            };
+            app_log(
+                lvl,
+                "ebpf.status",
+                &format!("Remote eBPF probe status: {st}"),
+                &[(
+                    "target",
+                    self.active_capture_label.as_deref().unwrap_or("ssh"),
+                )],
+            );
             self.active_ebpf_status = Some(st);
             changed = true;
         }
@@ -5712,8 +5727,24 @@ impl WirefinApp {
                 .active_capture_label
                 .as_deref()
                 .unwrap_or(iface_disp.as_str());
+            if self.active_ebpf_enabled && count == 0 && self.active_ebpf_status.is_none() {
+                return format!("{prefix}{active_disp} {}", crate::i18n::tr("注入 eBPF 中…"));
+            }
             let ebpf_suffix = if self.active_ebpf_enabled {
-                format!(" · eBPF {} keys", self.active_ebpf_key_count)
+                match self.active_ebpf_status.as_deref() {
+                    Some(st) if st.starts_with("ERROR:") || st == "no-targets" => format!(
+                        " · eBPF {} ({} keys)",
+                        crate::i18n::tr("未命中目标"),
+                        self.active_ebpf_key_count
+                    ),
+                    Some(st) if let Some(hooks) = st.strip_prefix("ready hooks=") => {
+                        format!(
+                            " · eBPF {hooks} hooks · {} keys",
+                            self.active_ebpf_key_count
+                        )
+                    }
+                    _ => format!(" · eBPF {} keys", self.active_ebpf_key_count),
+                }
             } else {
                 String::new()
             };
@@ -26380,12 +26411,29 @@ impl WirefinApp {
                             )
                     })
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
-                    .child(
+                    .child({
+                        let ebpf_tip_text = self.active_ebpf_status.clone().map(|st| {
+                            format!(
+                                "eBPF TLS: {st}\n{} {}",
+                                crate::i18n::tr("已提取密钥："),
+                                self.active_ebpf_key_count
+                            )
+                        });
+                        let ebpf_has_warn = self
+                            .active_ebpf_status
+                            .as_deref()
+                            .is_some_and(|st| st.starts_with("ERROR:") || st == "no-targets");
                         h_flex()
+                            .id("status-capture-indicator")
                             .gap(tokens::SPACE_1)
                             .items_center()
+                            .when_some(ebpf_tip_text, |el, tip| {
+                                el.tooltip(move |window, cx| {
+                                    wf_help_tooltip(tip.clone(), pal, window, cx)
+                                })
+                            })
                             .child(status_dot(if self.capture_running {
-                                pal.red
+                                if ebpf_has_warn { pal.amber } else { pal.red }
                             } else if self.capture_perm.is_ready() {
                                 ok
                             } else {
@@ -26395,10 +26443,14 @@ impl WirefinApp {
                                 div()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_CAPTION)
-                                    .text_color(if self.capture_running { pal.red } else { muted })
+                                    .text_color(if self.capture_running {
+                                        if ebpf_has_warn { pal.amber } else { pal.red }
+                                    } else {
+                                        muted
+                                    })
                                     .child(SharedString::from(self.capture_status_text())),
-                            ),
-                    )
+                            )
+                    })
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         div()

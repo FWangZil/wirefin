@@ -264,6 +264,21 @@ pub trait RemoteExecTransport: Send + Sync {
         timeout: Duration,
     ) -> Result<(i32, String, String), CoreError>;
 
+    /// Executes a command while streaming raw binary bytes into remote `stdin`.
+    ///
+    /// Returns `Ok(None)` if this transport does not implement raw stdin streaming
+    /// (callers fall back to chunked Base64 over `exec_once`).
+    fn exec_with_stdin(
+        &self,
+        _target: &SshTargetConfig,
+        _auth: &SshRuntimeAuth,
+        _remote_command: &str,
+        _stdin_bytes: &[u8],
+        _timeout: Duration,
+    ) -> Result<Option<(i32, String, String)>, CoreError> {
+        Ok(None)
+    }
+
     /// Launches a long-running streaming capture command whose stdout emits PCAP/PCAPNG bytes.
     fn spawn_capture_stream(
         &self,
@@ -833,34 +848,37 @@ impl PacketSource for RemotePacketSource {
 
         let mut injected_path: Option<String> = None;
         let command = if self.config.ebpf_tls.enabled {
-            let probe =
-                probe_remote_host(self.transport.as_ref(), &self.config.target, &self.auth)?;
-            if !probe.ebpf.is_linux || !probe.ebpf.kernel_supported || !probe.ebpf.btf_available {
+            let ebpf_cap = if let Some(cached) = self.config.ebpf_tls.cached_capability.clone() {
+                cached
+            } else {
+                probe_remote_host(self.transport.as_ref(), &self.config.target, &self.auth)?.ebpf
+            };
+            if !ebpf_cap.is_linux || !ebpf_cap.kernel_supported || !ebpf_cap.btf_available {
                 return Err(CoreError::Capture(format!(
                     "remote eBPF TLS decryption unavailable: {}",
-                    probe.ebpf.readiness_summary(false)
+                    ebpf_cap.readiness_summary(false)
                 )));
             }
-            let (engine, engine_bin) = if let Some(ref bin) = probe.ebpf.remote_wirefin_ebpf {
+            let (engine, engine_bin) = if let Some(ref bin) = ebpf_cap.remote_wirefin_ebpf {
                 (EbpfEngineKind::RemoteWirefinEbpf, bin.clone())
-            } else if let Some(ref bin) = probe.ebpf.remote_ecapture {
+            } else if let Some(ref bin) = ebpf_cap.remote_ecapture {
                 (EbpfEngineKind::RemoteEcapture, bin.clone())
             } else if self.config.ebpf_tls.auto_inject {
-                if !probe.ebpf.shm_writable {
+                if !ebpf_cap.shm_writable {
                     return Err(CoreError::Capture(
                         "remote eBPF TLS decryption unavailable: no remote engine found and /dev/shm is not writable"
                             .to_string(),
                     ));
                 }
                 let local_probe = discover_local_ebpf_probe(
-                    &probe.ebpf.arch,
+                    &ebpf_cap.arch,
                     self.config.ebpf_tls.local_probe_override.as_deref(),
                 )
                 .ok_or_else(|| {
-                    let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
+                    let hint = default_local_ebpf_probe_hint(&ebpf_cap.arch);
                     CoreError::Capture(format!(
                         "remote eBPF TLS decryption unavailable: {} (expected local probe at '{}')",
-                        probe.ebpf.readiness_summary(false),
+                        ebpf_cap.readiness_summary(false),
                         hint.display()
                     ))
                 })?;
@@ -875,10 +893,10 @@ impl PacketSource for RemotePacketSource {
                 injected_path = Some(remote_bin.clone());
                 (EbpfEngineKind::InjectedWirefinEbpf, remote_bin)
             } else {
-                let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
+                let hint = default_local_ebpf_probe_hint(&ebpf_cap.arch);
                 return Err(CoreError::Capture(format!(
                     "remote eBPF TLS decryption unavailable: {} (auto-inject disabled; expected probe at '{}')",
-                    probe.ebpf.readiness_summary(false),
+                    ebpf_cap.readiness_summary(false),
                     hint.display()
                 )));
             };

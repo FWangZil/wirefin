@@ -486,6 +486,7 @@ fn main() {
                     timeout_secs: ebpf_timeout,
                     auto_inject: !ebpf_no_inject,
                     local_probe_override: ebpf_probe,
+                    cached_capability: None,
                 };
                 run_remote_ssh_capture(
                     ssh_spec,

@@ -74,12 +74,18 @@ struct pt_regs {
 #define PT_REGS_PARM2(x) ((x)->rsi)
 #define PT_REGS_PARM3(x) ((x)->rdx)
 #define PT_REGS_PARM4(x) ((x)->rcx)
+/* Go 1.18+ register ABI on x86_64:
+ *   func (c *Config) writeKeyLog(label string, clientRandom, secret []byte) error
+ *   RAX=c, RBX=label.ptr, RCX=label.len,
+ *   RDI=random.ptr, RSI=random.len, R8=random.cap,
+ *   R9=secret.ptr, R10=secret.len, R11=secret.cap
+ */
 #define GO_REG_LABEL_PTR(x) ((x)->rbx)
 #define GO_REG_LABEL_LEN(x) ((x)->rcx)
 #define GO_REG_RANDOM_PTR(x) ((x)->rdi)
 #define GO_REG_RANDOM_LEN(x) ((x)->rsi)
-#define GO_REG_SECRET_PTR(x) ((x)->r8)
-#define GO_REG_SECRET_LEN(x) ((x)->r9)
+#define GO_REG_SECRET_PTR(x) ((x)->r9)
+#define GO_REG_SECRET_LEN(x) ((x)->r10)
 #elif defined(__TARGET_ARCH_arm64)
 struct pt_regs {
     __u64 regs[31];
@@ -135,10 +141,10 @@ struct probe_config_t {
     __u32 off_s3;
     __u32 off_s3_client_random;
     __u32 off_session_master_key;
-    __u32 off_session_master_key_len;
+    __u32 off_cipher_id;
     __u32 off_tls13_handshake_secret;
-    __u32 off_tls13_client_hs_secret;
-    __u32 off_tls13_server_hs_secret;
+    __u32 off_session_cipher;
+    __u32 off_session_cipher_id;
     __u32 off_tls13_client_app_secret;
     __u32 off_tls13_server_app_secret;
     __u32 off_tls13_exporter_secret;
@@ -220,16 +226,19 @@ static __always_inline int read_client_random(
     return 0;
 }
 
-static __always_inline int already_emitted(const __u8 client_random[KEYLOG_RANDOM_LEN], __u8 label_tag) {
+static __always_inline int is_already_emitted(const __u8 client_random[KEYLOG_RANDOM_LEN], __u8 label_tag) {
     struct secret_dedup_key_t key = {0};
     __builtin_memcpy(key.client_random, client_random, KEYLOG_RANDOM_LEN);
     key.label_tag = label_tag;
-    if (bpf_map_lookup_elem(&seen_secrets, &key) != NULL) {
-        return 1;
-    }
+    return bpf_map_lookup_elem(&seen_secrets, &key) != NULL;
+}
+
+static __always_inline void mark_emitted(const __u8 client_random[KEYLOG_RANDOM_LEN], __u8 label_tag) {
+    struct secret_dedup_key_t key = {0};
+    __builtin_memcpy(key.client_random, client_random, KEYLOG_RANDOM_LEN);
+    key.label_tag = label_tag;
     __u8 marker = 1;
     bpf_map_update_elem(&seen_secrets, &key, &marker, BPF_ANY);
-    return 0;
 }
 
 /*
@@ -250,7 +259,7 @@ static __always_inline void emit_ssl_secret_tagged(
     if (secret_len < 32 || secret_len > KEYLOG_SECRET_MAX) {
         return;
     }
-    if (already_emitted(client_random, label_tag)) {
+    if (is_already_emitted(client_random, label_tag)) {
         return;
     }
     struct keylog_event_t *evt = bpf_ringbuf_reserve(&keylog_events, sizeof(*evt), 0);
@@ -273,6 +282,7 @@ static __always_inline void emit_ssl_secret_tagged(
         return;
     }
     evt->secret_len = (__u8)secret_len;
+    mark_emitted(client_random, label_tag);
     bpf_ringbuf_submit(evt, 0);
 }
 
@@ -340,8 +350,8 @@ int wirefin_ssl_log_secret(struct pt_regs *ctx) {
 }
 
 /*
- * 2. Fallback uprobe attached to SSL_write / SSL_read / SSL_do_handshake
- *    for stripped OpenSSL / BoringSSL builds without ssl_log_secret.
+ * 2. Fallback uprobe attached to SSL_do_handshake / SSL_write / SSL_write_ex /
+ *    SSL_read / SSL_read_ex for stripped OpenSSL / BoringSSL builds without ssl_log_secret.
  */
 SEC("uprobe/ssl_master_key")
 int wirefin_ssl_master_key(struct pt_regs *ctx) {
@@ -359,51 +369,71 @@ int wirefin_ssl_master_key(struct pt_regs *ctx) {
         return 0;
     }
 
+    __s32 tls_version = 0;
+    if (bpf_probe_read_user(&tls_version, sizeof(tls_version), (const __u8 *)ssl_ptr + cfg->off_version) != 0) {
+        return 0;
+    }
+    /* Ignore uninitialized or non-TLS SSL objects (TLS 1.0=0x0301 .. TLS 1.3=0x0304) */
+    if (tls_version < 0x0301 || tls_version > 0x0304) {
+        return 0;
+    }
+
     __u8 client_random[KEYLOG_RANDOM_LEN] = {0};
     if (read_client_random(ssl_ptr, cfg, client_random) != 0) {
         return 0;
     }
 
-    /* TLS 1.2 session->master_key */
-    if (cfg->off_session != 0 && cfg->off_session_master_key != 0) {
-        const void *session_ptr = NULL;
-        if (bpf_probe_read_user(&session_ptr, sizeof(session_ptr), (const __u8 *)ssl_ptr + cfg->off_session) == 0 &&
-            session_ptr != NULL) {
-            __u32 mk_len = 48;
-            if (cfg->off_session_master_key_len != 0) {
-                __u32 read_len = 0;
-                if (bpf_probe_read_user(&read_len, sizeof(read_len), (const __u8 *)session_ptr + cfg->off_session_master_key_len) == 0 &&
-                    read_len >= 32 && read_len <= KEYLOG_SECRET_MAX) {
-                    mk_len = read_len;
-                }
-            }
+    const void *session_ptr = NULL;
+    if (cfg->off_session != 0) {
+        bpf_probe_read_user(&session_ptr, sizeof(session_ptr), (const __u8 *)ssl_ptr + cfg->off_session);
+    }
+
+    /* TLS 1.0 / 1.1 / 1.2: 48-byte session->master_key */
+    if (tls_version != 0x0304) {
+        if (session_ptr != NULL && cfg->off_session_master_key != 0) {
             emit_ssl_secret_tagged(
                 pid,
                 client_random,
                 (const __u8 *)session_ptr + cfg->off_session_master_key,
-                mk_len,
+                48,
                 1
             );
         }
+        return 0;
     }
 
-    /* TLS 1.3 traffic secrets (SHA-256 = 32 bytes, SHA-384 = 48 bytes) */
-    __u32 t13_len = cfg->secret_len_hint;
-    if (t13_len != 32 && t13_len != 48 && t13_len != 64) {
-        t13_len = 32;
+    /* TLS 1.3: resolve secret length from negotiated cipher suite (0x1302 SHA-384 = 48B, else 32B) */
+    __u32 t13_len = 32;
+    if (cfg->secret_len_hint == 48) {
+        t13_len = 48;
+    }
+    if (session_ptr != NULL) {
+        __u32 cipher_id = 0;
+        const void *cipher_ptr = NULL;
+        if (cfg->off_session_cipher != 0 &&
+            bpf_probe_read_user(&cipher_ptr, sizeof(cipher_ptr), (const __u8 *)session_ptr + cfg->off_session_cipher) == 0 &&
+            cipher_ptr != NULL && cfg->off_cipher_id != 0) {
+            bpf_probe_read_user(&cipher_id, sizeof(cipher_id), (const __u8 *)cipher_ptr + cfg->off_cipher_id);
+        }
+        if (cipher_id == 0 && cfg->off_session_cipher_id != 0) {
+            bpf_probe_read_user(&cipher_id, sizeof(cipher_id), (const __u8 *)session_ptr + cfg->off_session_cipher_id);
+        }
+        /* IANA TLS_AES_256_GCM_SHA384 = 0x1302 (OpenSSL stores 0x03001302) */
+        if ((cipher_id & 0xffff) == 0x1302) {
+            t13_len = 48;
+        } else if ((cipher_id & 0xffff) == 0x1301 || (cipher_id & 0xffff) == 0x1303 || (cipher_id & 0xffff) == 0x00c6) {
+            t13_len = 32;
+        }
     }
 
-    if (cfg->off_tls13_client_hs_secret != 0) {
-        emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_client_hs_secret, t13_len, 2);
-    }
-    if (cfg->off_tls13_server_hs_secret != 0) {
-        emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_server_hs_secret, t13_len, 3);
-    }
     if (cfg->off_tls13_client_app_secret != 0) {
         emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_client_app_secret, t13_len, 4);
     }
     if (cfg->off_tls13_server_app_secret != 0) {
         emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_server_app_secret, t13_len, 5);
+    }
+    if (cfg->off_tls13_exporter_secret != 0) {
+        emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_exporter_secret, t13_len, 6);
     }
     return 0;
 }

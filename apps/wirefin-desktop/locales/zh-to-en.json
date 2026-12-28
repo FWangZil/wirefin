@@ -579,5 +579,8 @@
   "远程 SSH 抓包": "Remote SSH Capture",
   "请先填写远端主机地址或 SSH 别名": "Please enter a remote host or SSH alias first",
   "请先填写远端网卡名（如 any / eth0）": "Please enter a remote interface name (e.g. any / eth0)",
-  "已保存 SSH 主机配置（不含密码）": "Saved SSH host profile (passwords excluded)"
+  "已保存 SSH 主机配置（不含密码）": "Saved SSH host profile (passwords excluded)",
+  "注入 eBPF 中…": "injecting eBPF…",
+  "未命中目标": "no target",
+  "已提取密钥：": "Extracted keys:"
 }
