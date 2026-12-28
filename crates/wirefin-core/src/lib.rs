@@ -10,7 +10,7 @@ pub mod trace;
 pub use audit::{
     AuditLogger, AuditRecord, LogCategory, LogLevel, app_log, app_log_path, audit_event,
     audit_log_path, clear_audit_logs, default_log_dir, init_default_logger, log_dir_path,
-    read_recent_audit_events,
+    read_recent_app_logs, read_recent_audit_events,
 };
 pub use error::CoreError;
 pub use flow::{

@@ -50,8 +50,9 @@ use wirefin_capture::{
 use wirefin_core::{
     AppProto, AuditRecord, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId,
     FocusRange, LayerLevel, LayerNode, LogLevel, PacketId, RawPacket, SelectionState, Severity,
-    SortOrder, StageId, TimeDisplayMode, app_log, audit_event, audit_log_path, clear_audit_logs,
-    init_default_logger, log_dir_path, read_recent_audit_events,
+    SortOrder, StageId, TimeDisplayMode, app_log, app_log_path, audit_event, audit_log_path,
+    clear_audit_logs, init_default_logger, log_dir_path, read_recent_app_logs,
+    read_recent_audit_events,
 };
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, McpClientKind, McpClientStatus,
@@ -1063,6 +1064,7 @@ pub(crate) struct WirefinApp {
     mcp_clients: Vec<McpClientStatus>,
     mcp_cli_path: String,
     mcp_status_msg: Option<(bool, String)>,
+    audit_log_view: &'static str,
     audit_records_cache: Vec<AuditRecord>,
     #[cfg(not(target_os = "macos"))]
     app_menu_bar: Entity<AppMenuBar>,
@@ -1674,6 +1676,7 @@ impl WirefinApp {
             mcp_clients,
             mcp_cli_path,
             mcp_status_msg,
+            audit_log_view: "audit",
             audit_records_cache: Vec::new(),
             #[cfg(not(target_os = "macos"))]
             app_menu_bar,
@@ -1901,7 +1904,11 @@ impl WirefinApp {
     }
 
     fn refresh_audit_records(&mut self) {
-        self.audit_records_cache = read_recent_audit_events(40);
+        self.audit_records_cache = if self.audit_log_view == "app" {
+            read_recent_app_logs(50)
+        } else {
+            read_recent_audit_events(50)
+        };
     }
 
     fn persist_mcp_custom_cli_path(&mut self, cx: &App) {
@@ -19880,7 +19887,12 @@ impl WirefinApp {
             }
             "security" => {
                 let log_dir = log_dir_path();
-                let audit_path = audit_log_path();
+                let showing_app_log = self.audit_log_view == "app";
+                let active_log_path = if showing_app_log {
+                    app_log_path()
+                } else {
+                    audit_log_path()
+                };
                 let log_dir_for_open = log_dir.clone();
                 let records = &self.audit_records_cache;
 
@@ -19931,11 +19943,16 @@ impl WirefinApp {
                             .py_4()
                             .text_size(tokens::FONT_CAPTION)
                             .text_color(muted)
-                            .child(self.t("security.audit.empty")),
+                            .child(if showing_app_log {
+                                self.t("security.app.empty")
+                            } else {
+                                self.t("security.audit.empty")
+                            }),
                     );
                 } else {
                     for (ri, rec) in records.iter().enumerate() {
-                        let (lvl_fg, lvl_bg, lvl_bd) = match rec.level.as_str() {
+                        let (lvl_fg, lvl_bg, lvl_bd) = match rec.level.to_ascii_lowercase().as_str()
+                        {
                             "error" => (pal.red, pal.red_bg, pal.red_bd),
                             "warn" => (pal.amber, pal.amber_bg, pal.amber_bd),
                             _ => (pal.blue, pal.blue_bg, pal.blue_bd),
@@ -20115,11 +20132,45 @@ impl WirefinApp {
                             .justify_between()
                             .items_center()
                             .child(
-                                div()
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(self.t("security.section.audit")),
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(muted)
+                                            .child(self.t("security.section.audit")),
+                                    )
+                                    .child(
+                                        segmented_track(pal)
+                                            .child(
+                                                segmented_item(
+                                                    "sec-log-tab-audit",
+                                                    self.t("security.tab.audit"),
+                                                    !showing_app_log,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.audit_log_view = "audit";
+                                                    this.refresh_audit_records();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "sec-log-tab-app",
+                                                    self.t("security.tab.app"),
+                                                    showing_app_log,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.audit_log_view = "app";
+                                                    this.refresh_audit_records();
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -20195,7 +20246,7 @@ impl WirefinApp {
                                             .text_size(tokens::FONT_CAPTION)
                                             .text_color(pal.fg)
                                             .child(SharedString::from(
-                                                audit_path.display().to_string(),
+                                                active_log_path.display().to_string(),
                                             )),
                                     ),
                             )

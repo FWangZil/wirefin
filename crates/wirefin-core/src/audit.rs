@@ -79,6 +79,13 @@ pub fn default_log_dir() -> PathBuf {
         }
     }
 
+    // Prevent `cargo test` binaries from writing mock audit events into the user's real log dir.
+    if let Ok(exe) = std::env::current_exe()
+        && is_test_runner_exe(&exe)
+    {
+        return std::env::temp_dir().join("wirefin-test-logs");
+    }
+
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME")
@@ -193,30 +200,11 @@ impl AuditLogger {
     }
 
     pub fn read_recent_audit(&self, limit: usize) -> Vec<AuditRecord> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let path = self.audit_path();
-        let Ok(file) = File::open(&path) else {
-            return Vec::new();
-        };
-        let reader = BufReader::new(file);
-        let mut records = Vec::new();
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else {
-                continue;
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(rec) = parse_audit_record_json(trimmed) {
-                records.push(rec);
-            }
-        }
-        records.reverse();
-        records.truncate(limit);
-        records
+        read_recent_from_path(&self.audit_path(), limit)
+    }
+
+    pub fn read_recent_app(&self, limit: usize) -> Vec<AuditRecord> {
+        read_recent_from_path(&self.app_path(), limit)
     }
 
     pub fn clear(&self) -> std::io::Result<()> {
@@ -347,6 +335,55 @@ pub fn read_recent_audit_events(limit: usize) -> Vec<AuditRecord> {
         .lock()
         .map(|g| g.read_recent_audit(limit))
         .unwrap_or_default()
+}
+
+/// Reads up to `limit` most recent operational log records from `wirefin.log.jsonl`, newest-first.
+pub fn read_recent_app_logs(limit: usize) -> Vec<AuditRecord> {
+    global_logger()
+        .lock()
+        .map(|g| g.read_recent_app(limit))
+        .unwrap_or_default()
+}
+
+fn read_recent_from_path(path: &Path, limit: usize) -> Vec<AuditRecord> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rec) = parse_audit_record_json(trimmed) {
+            records.push(rec);
+        }
+    }
+    records.reverse();
+    records.truncate(limit);
+    records
+}
+
+fn is_test_runner_exe(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let in_cargo_test_dir = normalized.contains("/target/")
+        && (normalized.contains("/deps/") || normalized.contains("/build/"));
+    if !in_cargo_test_dir {
+        return false;
+    }
+    let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+    if let Some((_, suffix)) = stem.rsplit_once('-') {
+        suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        false
+    }
 }
 
 /// Clears active and rotated log files in the global log directory.
@@ -1021,5 +1058,21 @@ mod tests {
         assert_eq!(file_mode, 0o600);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_runner_exe_detection_isolates_cargo_tests() {
+        assert!(is_test_runner_exe(Path::new(
+            "/work/wirefin/target/debug/deps/wirefin_mcp-a928e8e3a9d003aa"
+        )));
+        assert!(is_test_runner_exe(Path::new(
+            "/work/wirefin/target/debug/build/wirefin-mcp/a928e8e3a9d003aa/out/wirefin_mcp-a928e8e3a9d003aa"
+        )));
+        assert!(!is_test_runner_exe(Path::new(
+            "/work/wirefin/target/release/wirefin"
+        )));
+        assert!(!is_test_runner_exe(Path::new(
+            "/Applications/Wirefin.app/Contents/MacOS/wirefin-desktop"
+        )));
     }
 }

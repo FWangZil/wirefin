@@ -384,10 +384,13 @@
   "security.mcp_redact": "MCP 工具响应与 Hex 字节脱敏",
   "security.mcp_redact_desc": "外部 Agent 调用 MCP 时同步脱敏事务、流载荷、get_packet_hex 原始字节与检索索引",
   "security.section.audit": "审计与运行日志",
-  "security.log_dir": "日志目录",
+  "security.tab.audit": "安全审计",
+  "security.tab.app": "运行日志",
+  "security.log_dir": "日志文件",
   "security.btn.refresh": "刷新",
   "security.btn.open_dir": "打开目录",
-  "security.btn.clear": "清空审计",
-  "security.audit.empty": "暂无审计记录（抓包、SSH 连接、密钥加载、导出、AI/MCP 调用会自动记入 audit.jsonl）",
+  "security.btn.clear": "清空日志",
+  "security.audit.empty": "暂无审计记录（抓包、SSH 连接、密钥加载、导出、脱敏切换、AI/MCP 调用会自动记入 audit.jsonl）",
+  "security.app.empty": "暂无运行日志（应用启动及 WARN/ERROR 异常会自动记入 wirefin.log.jsonl）",
   "ai.tip.redact_off_tls": "警告：当前会话含 TLS 解密密钥且脱敏已关闭，发送云端模型可能外泄明文凭据（点击开启脱敏）"
 }
