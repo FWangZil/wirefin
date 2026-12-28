@@ -128,9 +128,13 @@ open target/release/Wirefin.app
 
 The live window holds up to 8,192 parsed frames or 16 MiB of raw data, whichever limit comes first. Each flow displays its most recent 2,048 frames. Filters, filtered exports, diagnostics, AI and live MCP use this window. Earlier handshakes and requests may have expired.
 
-Click the status bar cache metrics to locate temporary PCAPNG segments. Wirefin rotates up to 32 segments of 32 MiB each, replacing the oldest first. To retain them, stop capture and copy the segments to a secure location before clearing, switching sessions or quitting. Normal exit removes the cache. A crash may leave temporary files. Raw packets are unredacted and no decryption keys are embedded.
+**Local history** keeps unredacted, unencrypted local and SSH frames across sessions and restarts in wirefin/history/frames.wfr under the local application data directory. No decryption keys are embedded. After stopping capture, open Settings → Appearance & View → Local history to delete this data or set the file limit. The default is 100 MB. Enter 1–2048 MB (binary units) or choose a preset. The limit includes metadata. Oldest frames expire individually on overflow or shrink. Resizing uses temporary disk space.
 
-Drop estimates combine kernel and queue drops over processed plus dropped packets. They measure capture loss, not network loss. If kernel counters are unavailable only queue drops are shown. CPU and memory are sampled for the Wirefin process. Cache size covers retained files.
+Open Local history in the status bar and press Enter in the filter box to search. Browse older or newer matches and export all matches to PCAPNG. Flow analysis runs per page (up to 512 frames or 2 MiB), so transactions spanning pages can be incomplete. Unfiltered history export includes undecoded frames. Stop capture before exporting if ongoing writes might overwrite the selected range.
+
+On macOS and Linux, the interface picker checks representative IPv4, IPv6 and default routes. macOS also shows system proxy status. A running Clash/Mihomo process does not establish ownership of a tunnel. Refresh the picker and select joint capture when both a tunnel and an uplink are detected. Filter with iface == utun3 or iface == en1. Each interface counts separately. CLI example with local interface names substituted as needed: wirefin capture --iface utun3,en1 --duration 10 --out dual.pcapng.
+
+Drop estimates combine kernel and queue drops over processed plus dropped packets. They measure capture loss, not network loss. If kernel counters are unavailable only queue drops are shown. CPU and memory are sampled for the Wirefin process. Cache size covers retained records.
 
 ## MCP Server & AI Agent Integration
 

@@ -1,6 +1,8 @@
 //! Cross-platform packet capture abstraction, native live backends, replay source, and batch coalescing.
 
 pub mod ebpf_remote;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub mod local;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod macos;
 pub mod pcap_stream;
@@ -9,6 +11,7 @@ pub mod platform;
 pub mod proc_macos;
 pub mod remote;
 pub mod replay;
+pub mod routes;
 pub mod source;
 pub mod ssh_cli;
 #[cfg(target_os = "windows")]

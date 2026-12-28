@@ -1,10 +1,6 @@
-//! Reader -> bounded queue -> rolling PCAPNG + analysis -> UI deltas.
+//! Reader -> bounded queue -> rolling history + analysis -> UI deltas.
 //! The reader never waits for dissection, process lookup, filesystem or GPUI.
 use std::{
-    collections::VecDeque,
-    fs::File,
-    io::{self, Write},
-    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -14,17 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-use wirefin_analyzer::{
-    engine::{FlowChanges, LiveAnalyzer},
-    write_pcapng,
-};
+use wirefin_analyzer::engine::{FlowChanges, LiveAnalyzer};
 use wirefin_core::RawPacket;
 
 const MIB: usize = 1024 * 1024;
 const QUEUE_BYTES: usize = 32 * MIB;
-const SEGMENT_BYTES: usize = 32 * MIB;
-const SEGMENTS: usize = 32;
-
+use crate::history::Store;
 #[derive(Default)]
 struct Shared {
     queue_bytes: AtomicUsize,
@@ -62,7 +53,6 @@ pub struct Update {
 pub struct Live {
     shared: Arc<Shared>,
     pub metrics: Metrics,
-    dir: Option<tempfile::TempDir>,
 }
 
 struct Batch {
@@ -79,24 +69,12 @@ pub struct Feed {
 }
 
 impl Live {
-    pub fn start(local: bool) -> (Self, Feed) {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("wirefin-live-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let dir = builder.tempdir().ok();
-        let path = dir.as_ref().map(|d| d.path().to_owned());
-        let live = Self {
-            dir,
-            ..Default::default()
-        };
+    pub fn start(local: bool, archive: Option<Store>) -> (Self, Feed) {
+        let live = Self::default();
         let shared = live.shared.clone();
         let output = shared.clone();
         let (sender, rx) = mpsc::sync_channel(128);
-        let worker = thread::spawn(move || run(rx, output, path, local));
+        let worker = thread::spawn(move || run(rx, output, archive, local));
         (
             live,
             Feed {
@@ -108,9 +86,6 @@ impl Live {
         )
     }
 
-    pub fn directory(&self) -> Option<&Path> {
-        self.dir.as_ref().map(|d| d.path())
-    }
     pub fn drain(&mut self) -> Vec<Update> {
         let mut pending = self.shared.pending.lock().unwrap();
         std::mem::take(&mut *pending)
@@ -156,64 +131,8 @@ impl Drop for Feed {
     }
 }
 
-struct Archive {
-    dir: PathBuf,
-    files: VecDeque<(PathBuf, usize)>,
-    current: Option<File>,
-    seq: u64,
-    bytes: usize,
-}
-
-impl Archive {
-    fn new(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            files: VecDeque::new(),
-            current: None,
-            seq: 0,
-            bytes: 0,
-        }
-    }
-
-    fn append(&mut self, packets: &[RawPacket]) -> io::Result<()> {
-        // Each batch is an independent PCAPNG section, including its interface data.
-        let data = write_pcapng(packets);
-        if self
-            .files
-            .back()
-            .is_none_or(|(_, n)| n + data.len() > SEGMENT_BYTES)
-        {
-            if self.files.len() >= SEGMENTS {
-                let (old, len) = self.files.pop_front().unwrap();
-                std::fs::remove_file(old)?;
-                self.bytes -= len;
-            }
-            self.seq += 1;
-            let path = self.dir.join(format!("capture-{:06}.pcapng", self.seq));
-            let mut opts = File::options();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            self.current = Some(opts.open(&path)?);
-            self.files.push_back((path, 0));
-        }
-        let file = self.current.as_mut().unwrap();
-        if let Err(e) = file.write_all(&data) {
-            let _ = file.set_len(self.files.back().unwrap().1 as u64);
-            return Err(e);
-        }
-        self.files.back_mut().unwrap().1 += data.len();
-        self.bytes += data.len();
-        Ok(())
-    }
-}
-
-fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, dir: Option<PathBuf>, local: bool) {
+fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, mut archive: Option<Store>, local: bool) {
     let mut analyzer = LiveAnalyzer::default();
-    let mut archive = dir.map(Archive::new);
     let mut stats = Metrics::default();
     let mut system = System::new();
     let pid = sysinfo::Pid::from_u32(std::process::id());
@@ -243,12 +162,17 @@ fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, dir: Option<PathBuf>, loc
                         p.process = index.lookup_for_frame(&p.data, p.link_type);
                     }
                 }
-                if let Some(writer) = archive.as_mut() {
-                    if writer.append(&batch.packets).is_err() {
-                        archive = None;
-                    } else {
-                        stats.disk = writer.bytes / MIB;
-                        stats.rotated = writer.seq > SEGMENTS as u64;
+                if let Some(store) = &archive {
+                    let result = store
+                        .lock()
+                        .unwrap()
+                        .append(&batch.packets, stats.total == 0);
+                    match result {
+                        Ok((bytes, rotated)) => {
+                            stats.disk = bytes / MIB;
+                            stats.rotated = rotated
+                        }
+                        Err(_) => archive = None,
                     }
                 }
                 for p in &batch.packets {
@@ -305,27 +229,6 @@ fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, dir: Option<PathBuf>, loc
 mod tests {
     use super::*;
     #[test]
-    fn rotation_retires_only_the_oldest_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut writer = Archive::new(dir.path().to_owned());
-        for i in 1..=SEGMENTS + 1 {
-            // Force a boundary without allocating a gigabyte in the test.
-            if let Some((_, size)) = writer.files.back_mut() {
-                writer.bytes += SEGMENT_BYTES - *size;
-                *size = SEGMENT_BYTES;
-            }
-            writer
-                .append(&wirefin_analyzer::build_demo_packets())
-                .unwrap();
-            assert!(writer.files.len() <= SEGMENTS && writer.bytes <= SEGMENTS * SEGMENT_BYTES);
-            assert_eq!(writer.seq, i as u64);
-        }
-        assert!(!dir.path().join("capture-000001.pcapng").exists());
-        assert!(dir.path().join("capture-000002.pcapng").exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), SEGMENTS);
-    }
-
-    #[test]
     fn full_reader_queue_counts_drops_without_blocking() {
         let (sender, rx) = mpsc::sync_channel(1);
         let shared = Arc::new(Shared::default());
@@ -347,7 +250,9 @@ mod tests {
 
     #[test]
     fn final_drain_and_private_multisection_archive() {
-        let (mut live, mut feed) = Live::start(false);
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::history::Archive::open(dir.path().join("frames"), 1048576).unwrap();
+        let (mut live, mut feed) = Live::start(false, Some(store));
         let demo = wirefin_analyzer::build_demo_packets();
         feed.send(demo.clone(), Some(3));
         feed.send(demo.clone(), Some(4));
@@ -356,18 +261,45 @@ mod tests {
         let last = &updates.last().unwrap().metrics;
         assert_eq!(last.total, 2 * demo.len() as u64);
         assert_eq!(last.drops(), 4);
-        let path = live.directory().unwrap().join("capture-000001.pcapng");
-        let bytes = std::fs::read(&path).unwrap();
+        drop(live);
+        let path = dir.path().join("frames");
+        let store = crate::history::Archive::open(path.clone(), 1048576).unwrap();
+        let out = dir.path().join("dump.pcapng");
+        crate::history::scan(&store, None, false, Some(&out), |_| true, false).unwrap();
         assert_eq!(
-            wirefin_analyzer::read_capture(&bytes).unwrap().len(),
-            2 * demo.len()
+            wirefin_analyzer::read_capture(&std::fs::read(out).unwrap())
+                .unwrap()
+                .len(),
+            demo.len() * 2
         );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
         }
-        drop(live);
-        assert!(!path.exists());
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn read_local(
+    names: Vec<String>,
+    filter: String,
+    stop: &std::sync::atomic::AtomicBool,
+    feed: &mut Feed,
+) -> Result<(), String> {
+    let mut group = wirefin_capture::local::LocalSources::start(
+        names,
+        filter,
+        wirefin_capture::CaptureConfig::default().snaplen,
+        true,
+    )?;
+    while !stop.load(Relaxed) {
+        let (batch, drops) = group.poll()?;
+        if batch.is_empty() {
+            thread::sleep(Duration::from_millis(4));
+        } else {
+            feed.send(batch, drops)
+        }
+    }
+    Ok(())
 }

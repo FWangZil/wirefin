@@ -14,11 +14,11 @@ pub struct FlowChanges {
 
 #[derive(Default)]
 pub struct LiveAnalyzer {
-    frames: VecDeque<(FlowKey, ParsedPacket)>,
+    frames: VecDeque<(CaptureKey, ParsedPacket)>,
     bytes: usize,
     // id, count, published, process
-    flows: HashMap<FlowKey, LiveFlow>,
-    dirty: HashSet<FlowKey>,
+    flows: HashMap<CaptureKey, LiveFlow>,
+    dirty: HashSet<CaptureKey>,
     expired: HashSet<FlowId>,
     next_id: u64,
     media_changed: bool,
@@ -45,7 +45,8 @@ impl LiveAnalyzer {
             proto,
         }
         .canonical();
-        let flow = self.flows.entry(key).or_insert_with(|| {
+        let key = (key, raw.iface.clone());
+        let flow = self.flows.entry(key.clone()).or_insert_with(|| {
             self.next_id += 1;
             LiveFlow {
                 id: FlowId(self.next_id),
@@ -58,7 +59,7 @@ impl LiveAnalyzer {
         if flow.process.is_none() {
             flow.process = raw.process.clone();
         }
-        self.dirty.insert(key);
+        self.dirty.insert(key.clone());
         self.media_changed |= !pkt.l7_meta.sip_sdp_media.is_empty();
         self.bytes += pkt.decoded.raw_bytes.len();
         self.frames.push_back((key, pkt));
@@ -87,6 +88,7 @@ impl LiveAnalyzer {
             let state = &self.flows[key];
             for ep in &pkt.l7_meta.sip_sdp_media {
                 announced.push(AnnouncedMedia {
+                    iface: key.1.clone(),
                     sip_flow_id: state.id,
                     endpoint: ep.clone(),
                 });
@@ -94,7 +96,7 @@ impl LiveAnalyzer {
             if !self.media_changed && !self.dirty.contains(key) {
                 continue;
             }
-            let group = builders.entry(*key).or_insert_with(Vec::new);
+            let group = builders.entry(key.clone()).or_insert_with(Vec::new);
             if group.len() < PER_FLOW {
                 group.push(pkt.clone());
             }
@@ -105,12 +107,14 @@ impl LiveAnalyzer {
             let state = self.flows.get_mut(&key).unwrap();
             state.published = true;
             packets.reverse();
-            let mut builder = new_flow(state.id, key, &packets[0]);
+            let mut builder = new_flow(state.id, key.0, &packets[0]);
             builder.packets = packets;
             builder.process = state.process.clone();
             // Stage IDs are local to this flow's range; another flow's edits cannot shift them.
             let mut stage_id = (state.id.0 << 32) + 1;
-            updated.push(finalize_flow(builder, &mut stage_id));
+            let mut flow = finalize_flow(builder, &mut stage_id);
+            flow.iface = key.1;
+            updated.push(flow);
         }
         correlate_rtp_flows(&mut updated, &announced);
         self.dirty.clear();

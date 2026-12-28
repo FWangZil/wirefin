@@ -1,3 +1,4 @@
+mod history_ui;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -41,7 +42,7 @@ use wirefin_analyzer::{
     write_pcapng,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use wirefin_capture::{CaptureConfig, CaptureStatus, DEFAULT_MAX_BATCH_SIZE, PacketSource};
+use wirefin_capture::{CaptureStatus, DEFAULT_MAX_BATCH_SIZE, PacketSource};
 use wirefin_capture::{
     EbpfTlsStack, InterfaceInfo, OpenSshCliTransport, PermissionState, RemoteCaptureConfig,
     RemoteEbpfConfig, RemotePacketSource, RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig,
@@ -882,6 +883,7 @@ struct CaptureRollbackSnapshot {
 }
 
 pub(crate) struct WirefinApp {
+    history: history_ui::HistoryUi,
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     source_label: String,
@@ -947,6 +949,8 @@ pub(crate) struct WirefinApp {
     update_feed_input: Entity<InputState>,
     capture_perm: PermissionState,
     capture_ifaces: Vec<InterfaceInfo>,
+    routes: crate::routes::Routes,
+    secondary_iface: Option<String>,
     selected_iface: String,
     capture_running: bool,
     capture_generation: u64,
@@ -1399,7 +1403,8 @@ impl WirefinApp {
         let source_label = crate::i18n::tr("就绪").to_string();
         let capture_perm = check_capture_permission();
         let capture_ifaces = load_capture_interfaces();
-        let selected_iface = pick_default_interface(&capture_ifaces);
+        let routes = crate::routes::Routes::probe();
+        let selected_iface = routes.recommend(&capture_ifaces);
         let selection = SelectionState::new();
         #[cfg(not(target_os = "macos"))]
         let app_menu_bar = AppMenuBar::new(cx);
@@ -1676,6 +1681,8 @@ impl WirefinApp {
             update_feed_input,
             capture_perm,
             capture_ifaces,
+            routes,
+            secondary_iface: None,
             selected_iface,
             capture_running: false,
             capture_generation: 0,
@@ -1686,6 +1693,7 @@ impl WirefinApp {
             capture_ebpf_status: Arc::new(Mutex::new(None)),
             capture_error: Arc::new(Mutex::new(None)),
             capture_thread: None,
+            history: history_ui::HistoryUi::new(initial_settings.history_mb, window, cx),
             app_settings: initial_settings,
             ai_settings_subtab: "providers",
             iface_picker_open: false,
@@ -1822,7 +1830,7 @@ impl WirefinApp {
     /// Synchronizes current Desktop flows, source label, and decrypted TLS/TLCP plaintexts
     /// into the live loopback HTTP MCP mirror whenever the HTTP server is running.
     fn sync_live_mcp_snapshot(&self) {
-        if self.mcp_http_handle.is_none() {
+        if self.history.saved.is_some() || self.mcp_http_handle.is_none() {
             return;
         }
         let redact = self.mcp_local_settings.redact_secrets;
@@ -4217,6 +4225,14 @@ impl WirefinApp {
                 cx.notify();
             }
         }
+        if self.history.saved.is_some()
+            && !matches!(
+                evaluate_combined_filter(&self.filter_chips, &self.search_draft),
+                CombinedFilterPlan::Invalid(_)
+            )
+        {
+            self.browse_history(None, true, None, cx);
+        }
     }
 
     fn apply_filter_preset(&mut self, expr: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -4327,6 +4343,7 @@ impl WirefinApp {
     }
 
     fn close_capture(&mut self, cx: &mut Context<Self>) {
+        self.leave_history();
         if self.capture_running {
             self.stop_live_capture(cx);
         }
@@ -4361,6 +4378,7 @@ impl WirefinApp {
     }
 
     fn load_capture_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.leave_history();
         if self.capture_running {
             self.stop_live_capture(cx);
         }
@@ -4438,21 +4456,10 @@ impl WirefinApp {
     fn refresh_capture_probe(&mut self, cx: &mut Context<Self>) {
         self.capture_perm = check_capture_permission();
         self.capture_ifaces = load_capture_interfaces();
-        let selected_missing = !self
-            .capture_ifaces
-            .iter()
-            .any(|i| i.name == self.selected_iface);
-        let selected_is_loopback = self
-            .capture_ifaces
-            .iter()
-            .find(|i| i.name == self.selected_iface)
-            .is_some_and(|i| i.is_loopback);
-        let has_up_non_loopback = self
-            .capture_ifaces
-            .iter()
-            .any(|i| i.is_up && !i.is_loopback);
-        if selected_missing || (selected_is_loopback && has_up_non_loopback) {
-            self.selected_iface = pick_default_interface(&self.capture_ifaces);
+        self.routes = crate::routes::Routes::probe();
+        if !self.capture_running {
+            self.selected_iface = self.routes.recommend(&self.capture_ifaces);
+            self.secondary_iface = None;
         }
         cx.notify();
     }
@@ -4470,7 +4477,9 @@ impl WirefinApp {
                 .iter()
                 .any(|i| i.name == self.selected_iface)
         {
-            self.selected_iface = pick_default_interface(&self.capture_ifaces);
+            self.routes = crate::routes::Routes::probe();
+            self.selected_iface = self.routes.recommend(&self.capture_ifaces);
+            self.secondary_iface = None;
         }
         if !self.capture_perm.is_ready() || self.selected_iface.is_empty() {
             self.iface_picker_open = true;
@@ -4481,6 +4490,7 @@ impl WirefinApp {
     }
 
     fn start_live_capture(&mut self, cx: &mut Context<Self>) {
+        self.leave_history();
         if self.capture_running {
             return;
         }
@@ -4523,56 +4533,19 @@ impl WirefinApp {
             }
             self.capture_stop.store(false, Ordering::Relaxed);
             let stop = Arc::clone(&self.capture_stop);
-            let (live, mut feed) = crate::live::Live::start(true);
+            let (live, mut feed) = crate::live::Live::start(true, self.history.store.clone());
             let err_slot = Arc::clone(&self.capture_error);
-            let iface = self.selected_iface.clone();
+            let names = std::iter::once(self.selected_iface.clone())
+                .chain(self.secondary_iface.clone())
+                .collect();
             let bpf_filter_val = self.bpf_filter_input.read(cx).value().to_string();
             self.bpf_filter = bpf_filter_val.clone();
             let handle = std::thread::spawn(move || {
-                let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
-                    iface,
-                    bpf_filter: bpf_filter_val,
-                    ..Default::default()
-                });
-                #[cfg(target_os = "macos")]
-                src.defer_attribution();
-                if let Err(err) = src.start() {
-                    if let Ok(mut slot) = err_slot.lock() {
-                        *slot = Some(err.to_string());
-                    }
-                    return;
+                if let Err(err) = crate::live::read_local(names, bpf_filter_val, &stop, &mut feed)
+                    && let Ok(mut slot) = err_slot.lock()
+                {
+                    *slot = Some(err);
                 }
-                while !stop.load(Ordering::Relaxed) {
-                    let batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
-                    let idle = batch.is_empty();
-                    if !idle {
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        let drops = src.kernel_drops();
-                        #[cfg(target_os = "windows")]
-                        let drops = None;
-                        feed.send(batch, drops);
-                    }
-                    match src.status() {
-                        CaptureStatus::Running | CaptureStatus::Paused => {}
-                        CaptureStatus::Error(msg) => {
-                            if let Ok(mut slot) = err_slot.lock() {
-                                *slot = Some(msg.clone());
-                            }
-                            break;
-                        }
-                        CaptureStatus::PermissionRequired { hint } => {
-                            if let Ok(mut slot) = err_slot.lock() {
-                                *slot = Some(hint.clone());
-                            }
-                            break;
-                        }
-                        CaptureStatus::Stopped | CaptureStatus::Idle => break,
-                    }
-                    if idle {
-                        std::thread::sleep(Duration::from_millis(4));
-                    }
-                }
-                src.stop();
             });
             self.snapshot_capture_for_rollback();
             self.live = live;
@@ -5052,6 +5025,7 @@ impl WirefinApp {
     }
 
     fn start_remote_ssh_capture(&mut self, override_iface: Option<String>, cx: &mut Context<Self>) {
+        self.leave_history();
         // Validate target & interface BEFORE stopping any existing capture so validation errors
         // never disrupt an active workspace or capture session.
         let target = match self.build_ssh_target_from_inputs(cx) {
@@ -5173,7 +5147,7 @@ impl WirefinApp {
         }
         self.capture_stop.store(false, Ordering::Relaxed);
         let stop = Arc::clone(&self.capture_stop);
-        let (live, mut feed) = crate::live::Live::start(false);
+        let (live, mut feed) = crate::live::Live::start(false, self.history.store.clone());
         let keylogs = Arc::clone(&self.capture_keylogs);
         let ebpf_status_slot = Arc::clone(&self.capture_ebpf_status);
         let err_slot = Arc::clone(&self.capture_error);
@@ -5406,6 +5380,7 @@ impl WirefinApp {
     }
 
     fn stop_live_capture(&mut self, cx: &mut Context<Self>) {
+        self.leave_history();
         if !self.capture_running {
             return;
         }
@@ -5492,27 +5467,46 @@ impl WirefinApp {
                 continue;
             }
             changed = true;
+            let (flows, pinned, keys) = if let Some(saved) = &mut self.history.saved {
+                (
+                    &mut saved.flows,
+                    &mut saved.pinned_flows,
+                    &mut saved.flow_sslkeylogs,
+                )
+            } else {
+                (
+                    &mut self.flows,
+                    &mut self.pinned_flows,
+                    &mut self.flow_sslkeylogs,
+                )
+            };
             let mut replaced = delta.expired;
-            self.pinned_flows.retain(|id| !replaced.contains(id));
-            self.flow_sslkeylogs.retain(|id, _| !replaced.contains(id));
+            pinned.retain(|id| !replaced.contains(id));
+            keys.retain(|id, _| !replaced.contains(id));
             replaced.extend(delta.updated.iter().map(|f| f.id));
-            self.flows.retain(|f| !replaced.contains(&f.id));
-            self.flows.extend(delta.updated);
+            flows.retain(|f| !replaced.contains(&f.id));
+            flows.extend(delta.updated);
         }
         if !changed {
             return true;
         }
-        self.flows.sort_by_key(|f| (f.start_ns, f.id));
         self.capture_rollback = None;
         let count = self.live.metrics.total;
         let iface = self
             .active_capture_label
             .clone()
             .unwrap_or_else(|| self.selected_iface_display());
-        self.source_label = crate::tr_fmt!(
+        let label = crate::tr_fmt!(
             "实时抓包 · {iface}（累计 {count}）",
             "Live capture · {iface} ({count} total)"
         );
+        if let Some(saved) = &mut self.history.saved {
+            saved.flows.sort_by_key(|f| (f.start_ns, f.id));
+            saved.source_label = label;
+            return true;
+        }
+        self.flows.sort_by_key(|f| (f.start_ns, f.id));
+        self.source_label = label;
         if let Some(flow) = self.current_flow() {
             if self
                 .selection
@@ -5531,6 +5525,9 @@ impl WirefinApp {
     }
 
     fn selected_iface_display(&self) -> String {
+        if let Some(wan) = &self.secondary_iface {
+            return format!("{} + {wan}", self.selected_iface);
+        }
         if self.selected_iface.starts_with("\\Device\\")
             && let Some(iface) = self
                 .capture_ifaces
@@ -5685,7 +5682,7 @@ impl WirefinApp {
                     wire_len: pkt.wire_len,
                     data: Arc::clone(&pkt.raw_bytes),
                     process: flow.process.clone(),
-                    iface: Some(self.selected_iface.clone()),
+                    iface: flow.iface.clone(),
                 });
             }
         }
@@ -5728,7 +5725,7 @@ impl WirefinApp {
                         wire_len: pkt.wire_len,
                         data: Arc::clone(&pkt.raw_bytes),
                         process: flow.process.clone(),
-                        iface: Some(self.selected_iface.clone()),
+                        iface: flow.iface.clone(),
                     });
                 }
             }
@@ -6111,7 +6108,7 @@ impl WirefinApp {
         let lang = self.app_settings.language.resolve();
         self.search_input.update(cx, |inp, cx| {
             inp.set_placeholder(
-                crate::i18n::tr("搜索 Host/端口/Call-ID，或 tcp.port == 443 / sip"),
+                crate::i18n::tr("搜索 Host/端口/Call-ID，或 tcp.port == 443 / iface == en1"),
                 window,
                 cx,
             );
@@ -6266,6 +6263,7 @@ impl WirefinApp {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.confirm = false;
         self.settings_open = true;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -7809,6 +7807,7 @@ impl WirefinApp {
 
         v_flex()
             .gap_4()
+            .child(self.history_settings(cx))
             .child(
                 v_flex().gap(px(3.)).child(
                     div()
@@ -9626,6 +9625,11 @@ impl WirefinApp {
             } else {
                 flow.service_name.clone()
             };
+            let subtitle = flow
+                .iface
+                .as_ref()
+                .map(|name| format!("{name} · {subtitle}"))
+                .unwrap_or(subtitle);
             let flag_text = flow.flag_text.clone();
             let dur = format_duration_ns(flow.duration_ns());
             let title = flow.title.clone();
@@ -20940,7 +20944,7 @@ impl WirefinApp {
 
         for (idx, iface) in self.capture_ifaces.iter().enumerate() {
             let name = iface.name.clone();
-            let label = iface.label.clone();
+            let label = self.routes.label(iface);
             let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             let is_sel = self.selected_iface == iface.name;
@@ -20964,6 +20968,7 @@ impl WirefinApp {
                     .bg(if is_sel { active_bg } else { card_bg })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.secondary_iface = None;
                         this.selected_iface = name.clone();
                         this.iface_picker_open = false;
                         this.start_live_capture(cx);
@@ -22302,6 +22307,21 @@ impl WirefinApp {
                             .border_b_1()
                             .border_color(border)
                             .bg(pal.surface)
+                            .child(
+                                h_flex().gap_2().items_center().flex_wrap()
+                                    .child(div().text_size(tokens::FONT_CAPTION).text_color(pal.muted)
+                                        .child(self.routes.summary(self.t("capture.clash"))))
+                                    .when_some(self.routes.pair(&self.capture_ifaces), |row, (tun, wan)| {
+                                        let label = crate::tr_fmt!("联合抓包 {tun} + {wan}", "Capture {tun} + {wan}");
+                                        row.child(action_btn_ghost("dual-iface", label, pal)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_iface = tun.clone();
+                                                this.secondary_iface = Some(wan.clone());
+                                                this.iface_picker_open = false;
+                                                this.start_live_capture(cx);
+                                            })))
+                                    }),
+                            )
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -25345,6 +25365,11 @@ impl WirefinApp {
             .border_color(border)
             .bg(bg)
             .child(
+                action_btn_ghost("history-open", self.t("history.title"), pal).on_click(
+                    cx.listener(|app, _, _, cx| app.browse_history(None, true, None, cx)),
+                ),
+            )
+            .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
@@ -25425,9 +25450,7 @@ impl WirefinApp {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(dir) = this.live.directory() {
-                                        cx.reveal_path(dir);
-                                    }
+                                    this.browse_history(None, true, None, cx);
                                 }))
                                 .child(format!("{summary} · {cache} {} MiB", metrics.disk)),
                         )
@@ -25571,8 +25594,9 @@ impl WirefinApp {
             .capture_ifaces
             .iter()
             .filter(|i| i.is_active())
-            .take(4)
             .collect();
+        quick_ifaces.sort_by_key(|i| i.name != self.selected_iface);
+        quick_ifaces.truncate(4);
         if quick_ifaces.is_empty() {
             quick_ifaces = self.capture_ifaces.iter().take(4).collect();
         }
@@ -25580,7 +25604,7 @@ impl WirefinApp {
         let mut iface_list = v_flex().gap_1();
         for (idx, iface) in quick_ifaces.iter().enumerate() {
             let name = iface.name.clone();
-            let label = iface.label.clone();
+            let label = self.routes.label(iface);
             let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             iface_list = iface_list.child(
@@ -25598,6 +25622,7 @@ impl WirefinApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
                     .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.secondary_iface = None;
                         this.selected_iface = name.clone();
                         this.capture_perm = check_capture_permission();
                         if !this.capture_perm.is_ready() {
@@ -25911,6 +25936,10 @@ impl Render for WirefinApp {
                     .child(workspace_el)
                     .into_any_element()
             })
+            .when(
+                self.history.saved.is_some() || !self.history.message.is_empty(),
+                |el| el.child(self.history_bar(cx)),
+            )
             .child(self.render_status_bar(cx))
             .when(
                 !is_empty_start && self.ai_open && self.ai_floating && !self.ai_float_dragging,
@@ -26399,30 +26428,6 @@ fn ensure_pcapng_extension(mut path: std::path::PathBuf) -> std::path::PathBuf {
 
 fn copy_text_to_clipboard(text: &str, cx: &App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-}
-
-fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
-    if let Some(en0) = ifaces.iter().find(|i| i.name == "en0") {
-        return en0.name.clone();
-    }
-    if let Some(eth) = ifaces.iter().find(|i| {
-        let lower_label = i.label.to_ascii_lowercase();
-        !i.is_loopback
-            && !i.name.starts_with("utun")
-            && !i.name.starts_with("awdl")
-            && !i.name.starts_with("llw")
-            && !i.name.starts_with("bridge")
-            && !i.name.starts_with("ap")
-            && !i.name.starts_with("anpi")
-            && !lower_label.contains("miniport")
-            && !lower_label.contains("bluetooth")
-    }) {
-        return eth.name.clone();
-    }
-    ifaces
-        .first()
-        .map(|i| i.name.clone())
-        .unwrap_or_else(|| "en0".to_string())
 }
 
 fn load_capture_interfaces() -> Vec<InterfaceInfo> {

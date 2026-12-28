@@ -32,6 +32,9 @@ pub enum AiAttachment {
 /// Builds a concise, token-efficient summary (no raw Hex) redacted according to policy.
 pub fn build_flow_digest(flow: &FlowChain, redactor: &SecretRedactor) -> String {
     let mut out = String::new();
+    if let Some(name) = &flow.iface {
+        let _ = writeln!(out, "Interface {}", redactor.redact_text(name));
+    }
     let _ = writeln!(
         out,
         "Flow #{} {} {} ({:.1}ms, {} pkts)",
@@ -76,6 +79,7 @@ mod tests {
     fn flow_digest_redacts_flow_and_stage_titles() {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
         let flow = FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,

@@ -523,6 +523,7 @@ impl McpServer {
                 json!({
                     "id": f.id.0,
                     "proto": f.app_proto.label(),
+                    "iface": f.iface.as_deref().map(|s|self.redactor.redact_text(s)),
                     "service": self.redactor.redact_text(&f.service_name),
                     "title": self.redactor.redact_text(&f.title),
                     "duration_ms": round_ms(f.duration_ms()),
@@ -543,6 +544,7 @@ impl McpServer {
                     "id": f.id.0,
                     "proto": f.app_proto.label(),
                     "severity": severity_label(f.severity),
+                    "iface": f.iface.as_deref().map(|s|self.redactor.redact_text(s)),
                     "service": self.redactor.redact_text(&f.service_name),
                     "title": self.redactor.redact_text(&f.title),
                     "flag": f.flag_text.as_deref().map(|s| self.redactor.redact_text(s)),
@@ -662,6 +664,11 @@ impl McpServer {
         let total_matched = matched.len();
         let mut out = String::new();
         for flow in matched.into_iter().take(limit) {
+            let iface = flow
+                .iface
+                .as_ref()
+                .map(|name| format!(" | iface={}", self.redactor.redact_text(name)))
+                .unwrap_or_default();
             let flag = flow.flag_text.as_deref().unwrap_or("-");
             let proc_str = flow
                 .process
@@ -674,7 +681,7 @@ impl McpServer {
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}{}",
+                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}{}{iface}",
                 flow.id.0,
                 flow.app_proto.label(),
                 self.redactor.redact_text(&flow.service_name),
@@ -3028,7 +3035,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "list_flows",
-            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, error, query filters, sort order, and limit",
+            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, error, query (including interface name) filters, sort order, and limit",
             "inputSchema": {
                 "type": "object",
                 "properties": {

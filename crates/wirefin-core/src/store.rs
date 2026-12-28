@@ -154,7 +154,8 @@ impl FlowFilter {
             .map(|p| p.name.as_str())
             .unwrap_or_default();
         let haystack = format!(
-            "{} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
+            flow.iface.as_deref().unwrap_or_default(),
             flow.title,
             flow.service_name,
             flow.app_proto.label(),

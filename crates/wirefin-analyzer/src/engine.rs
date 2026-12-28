@@ -13,7 +13,9 @@ use wirefin_protocol::{
 
 const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
 
+type CaptureKey = (FlowKey, Option<String>);
 struct AnnouncedMedia {
+    iface: Option<String>,
     sip_flow_id: FlowId,
     endpoint: SdpMediaEndpoint,
 }
@@ -65,8 +67,8 @@ pub use rolling::{FlowChanges, LiveAnalyzer};
 /// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
 /// TCP derived analysis, L7 RTT linkage, SDP -> RTP correlation, and break-event diagnostics.
 pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
-    let mut order: Vec<FlowKey> = Vec::new();
-    let mut builders: HashMap<FlowKey, FlowBuilder> = HashMap::new();
+    let mut order: Vec<CaptureKey> = Vec::new();
+    let mut builders: HashMap<CaptureKey, FlowBuilder> = HashMap::new();
     let mut next_flow_id = 1u64;
     let mut announced_media: Vec<AnnouncedMedia> = Vec::new();
 
@@ -84,17 +86,20 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
         }
         .canonical();
 
-        let builder = builders.entry(canonical).or_insert_with(|| {
-            let id = FlowId(next_flow_id);
-            next_flow_id += 1;
-            order.push(canonical);
-            new_flow(id, canonical, &parsed)
-        });
+        let builder = builders
+            .entry((canonical, raw.iface.clone()))
+            .or_insert_with(|| {
+                let id = FlowId(next_flow_id);
+                next_flow_id += 1;
+                order.push((canonical, raw.iface.clone()));
+                new_flow(id, canonical, &parsed)
+            });
 
         if !parsed.l7_meta.sip_sdp_media.is_empty() {
             let sip_flow_id = builder.id;
             for ep in &parsed.l7_meta.sip_sdp_media {
                 announced_media.push(AnnouncedMedia {
+                    iface: raw.iface.clone(),
                     sip_flow_id,
                     endpoint: ep.clone(),
                 });
@@ -111,7 +116,9 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
     let mut flows = Vec::with_capacity(order.len());
     for key in order {
         if let Some(builder) = builders.remove(&key) {
-            flows.push(finalize_flow(builder, &mut next_stage_id));
+            let mut flow = finalize_flow(builder, &mut next_stage_id);
+            flow.iface = key.1;
+            flows.push(flow);
         }
     }
 
@@ -1013,6 +1020,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     };
 
     let mut flow = FlowChain {
+        iface: None,
         id: builder.id,
         key: builder.key,
         app_proto,
@@ -1179,7 +1187,8 @@ fn find_matching_sdp_media<'a>(
     announced
         .iter()
         .find(|m| {
-            m.endpoint.is_tcp == is_tcp
+            m.iface == flow.iface
+                && m.endpoint.is_tcp == is_tcp
                 && m.endpoint.port > 0
                 && m.endpoint.ip.is_some_and(|ip| {
                     (ip == c.ip && m.endpoint.port == c.port)
@@ -1188,7 +1197,8 @@ fn find_matching_sdp_media<'a>(
         })
         .or_else(|| {
             announced.iter().find(|m| {
-                m.endpoint.is_tcp == is_tcp
+                m.iface == flow.iface
+                    && m.endpoint.is_tcp == is_tcp
                     && m.endpoint.port > 0
                     && m.endpoint.ip.is_none()
                     && (m.endpoint.port == c.port || m.endpoint.port == s.port)
