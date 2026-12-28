@@ -73,6 +73,7 @@ pub mod tokens {
     pub const MENU_ICON_SLOT_W: Pixels = px(16.);
     pub const MENU_SHORTCUT_GAP: Pixels = px(24.);
     pub const MENU_GROUP_H: Pixels = px(22.);
+    pub const TOOLTIP_HELP_W: Pixels = px(268.);
     pub const VIEWPORT_MARGIN: Pixels = px(8.);
 
     // 7. Window chrome & layout

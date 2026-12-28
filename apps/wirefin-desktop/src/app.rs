@@ -101,7 +101,7 @@ use crate::tcp_trend::compute_tcp_trend;
 use crate::tls_decrypt::{
     TlsDecryptResult, decrypt_flow_tlcp_with_sm2_keys, decrypt_flow_tls13, format_decrypted_text,
 };
-use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot};
+use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot, wf_help_tooltip};
 use crate::ui_kit::button::{
     action_btn_ghost, action_btn_primary, action_btn_secondary, mac_switch, segmented_item,
     segmented_track, toolbar_icon_btn, toolbar_pill_btn,
@@ -20907,10 +20907,13 @@ impl WirefinApp {
                         .id("ssh-snaplen-tip")
                         .flex()
                         .items_center()
+                        .justify_center()
+                        .p(tokens::SPACE_0_5)
+                        .rounded_full()
                         .cursor_pointer()
-                        .text_color(muted)
-                        .hover(|s| s.text_color(pal.fg))
-                        .tooltip(move |window, cx| Tooltip::new(snaplen_tip).build(window, cx))
+                        .text_color(pal.faint)
+                        .hover(|s| s.text_color(pal.primary))
+                        .tooltip(move |window, cx| wf_help_tooltip(snaplen_tip, pal, window, cx))
                         .child(wf_icon(IconName::CircleQuestionMark, tokens::ICON_XS)),
                 );
 
@@ -21284,12 +21287,31 @@ impl WirefinApp {
                         .child({
                             let ebpf_tip = self.t("ssh.ebpf.tip");
                             let probed_ebpf_summary = self.ssh_probe_result.as_ref().map(|p| {
+                                let ebpf = &p.ebpf;
                                 let local_ok =
-                                    discover_local_ebpf_probe(&p.ebpf.arch, None).is_some();
-                                (
-                                    p.ebpf.can_run(local_ok),
-                                    p.ebpf.readiness_summary(local_ok),
-                                )
+                                    discover_local_ebpf_probe(&ebpf.arch, None).is_some();
+                                let ready = ebpf.can_run(local_ok);
+                                let summary = if !ebpf.is_linux {
+                                    self.t("ssh.ebpf.status.non_linux").to_string()
+                                } else if !ebpf.kernel_supported {
+                                    self.t("ssh.ebpf.status.old_kernel")
+                                        .replace("{kernel}", &ebpf.kernel_release)
+                                } else if !ebpf.btf_available {
+                                    self.t("ssh.ebpf.status.no_btf").to_string()
+                                } else if ebpf.remote_wirefin_ebpf.is_some() {
+                                    self.t("ssh.ebpf.status.ready_remote_wirefin").to_string()
+                                } else if ebpf.remote_ecapture.is_some() {
+                                    self.t("ssh.ebpf.status.ready_remote_ecapture").to_string()
+                                } else if ebpf.shm_writable && local_ok {
+                                    self.t("ssh.ebpf.status.ready_inject")
+                                        .replace("{arch}", &ebpf.arch)
+                                } else if !ebpf.shm_writable {
+                                    self.t("ssh.ebpf.status.shm_readonly").to_string()
+                                } else {
+                                    self.t("ssh.ebpf.status.missing_probe")
+                                        .replace("{arch}", &ebpf.arch)
+                                };
+                                (ready, summary)
                             });
                             v_flex()
                                 .px_3()
@@ -21324,11 +21346,16 @@ impl WirefinApp {
                                                         .id("ssh-ebpf-tip")
                                                         .flex()
                                                         .items_center()
+                                                        .justify_center()
+                                                        .p(tokens::SPACE_0_5)
+                                                        .rounded_full()
                                                         .cursor_pointer()
-                                                        .text_color(muted)
-                                                        .hover(|s| s.text_color(pal.fg))
+                                                        .text_color(pal.faint)
+                                                        .hover(|s| s.text_color(pal.primary))
                                                         .tooltip(move |window, cx| {
-                                                            Tooltip::new(ebpf_tip).build(window, cx)
+                                                            wf_help_tooltip(
+                                                                ebpf_tip, pal, window, cx,
+                                                            )
                                                         })
                                                         .child(wf_icon(
                                                             IconName::CircleQuestionMark,
@@ -21481,13 +21508,15 @@ impl WirefinApp {
                                                     ),
                                             )
                                             .child(
-                                                h_flex()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .gap_2()
+                                                v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .gap(tokens::SPACE_1_5)
                                                     .child(
                                                         h_flex()
                                                             .id("ssh-ebpf-toggle-inject")
+                                                            .w_full()
+                                                            .min_w_0()
                                                             .gap(tokens::SPACE_1_5)
                                                             .items_center()
                                                             .cursor_pointer()
@@ -21507,6 +21536,9 @@ impl WirefinApp {
                                                             ))
                                                             .child(
                                                                 div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .whitespace_normal()
                                                                     .text_size(tokens::FONT_MICRO)
                                                                     .text_color(
                                                                         if self.ssh_ebpf_auto_inject
@@ -21523,25 +21555,65 @@ impl WirefinApp {
                                                     )
                                                     .when_some(
                                                         probed_ebpf_summary,
-                                                        |row, (ready, summary)| {
-                                                            row.child(pill_badge(
-                                                                summary,
-                                                                if ready {
-                                                                    pal.green
-                                                                } else {
-                                                                    pal.amber
-                                                                },
-                                                                if ready {
-                                                                    pal.green_bg
-                                                                } else {
-                                                                    pal.amber_bg
-                                                                },
-                                                                if ready {
-                                                                    pal.green_bd
-                                                                } else {
-                                                                    pal.amber_bd
-                                                                },
-                                                            ))
+                                                        |col, (ready, summary)| {
+                                                            let (fg, bg, bd, icon) = if ready {
+                                                                (
+                                                                    pal.green,
+                                                                    pal.green_bg,
+                                                                    pal.green_bd,
+                                                                    IconName::Check,
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    pal.amber,
+                                                                    pal.amber_bg,
+                                                                    pal.amber_bd,
+                                                                    IconName::CircleAlert,
+                                                                )
+                                                            };
+                                                            col.child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .min_w_0()
+                                                                    .items_start()
+                                                                    .gap(tokens::SPACE_1_5)
+                                                                    .px(tokens::SPACE_2)
+                                                                    .py(tokens::SPACE_1)
+                                                                    .rounded(tokens::RADIUS_SM)
+                                                                    .border_1()
+                                                                    .border_color(bd)
+                                                                    .bg(bg)
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .pt(tokens::SPACE_0_5)
+                                                                            .child(
+                                                                                wf_icon_colored(
+                                                                                    icon,
+                                                                                    tokens::ICON_XS,
+                                                                                    fg,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .whitespace_normal()
+                                                                            .text_size(
+                                                                                tokens::FONT_CAPTION,
+                                                                            )
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(fg)
+                                                                            .child(
+                                                                                SharedString::from(
+                                                                                    summary,
+                                                                                ),
+                                                                            ),
+                                                                    ),
+                                                            )
                                                         },
                                                     ),
                                             ),
@@ -21579,6 +21651,9 @@ impl WirefinApp {
                 };
                 let mut rlist = v_flex().gap_1().child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
                         .px_2()
                         .py_1()
                         .justify_between()
@@ -21587,6 +21662,9 @@ impl WirefinApp {
                         .bg(pal.shell)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_CAPTION)
                                 .text_color(pal.fg)
@@ -21597,6 +21675,7 @@ impl WirefinApp {
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_1()
                                 .child(pill_badge(
                                     tool_txt.to_string(),
