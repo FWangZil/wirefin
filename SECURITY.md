@@ -17,6 +17,13 @@ We aim to acknowledge reports within **3 business days** and coordinate a fix be
 
 ## Security Design Highlights
 
-- **Memory Safety**: `#![forbid(unsafe_code)]` is enforced workspace-wide (only `wirefin-capture` uses targeted FFI for `libpcap`).
-- **Loopback-Only HTTP MCP**: The HTTP MCP transport rejects non-loopback bind addresses (`0.0.0.0`), validates `Host`/`Origin` headers against DNS rebinding, and supports Bearer Token authentication.
+- **Memory Safety**: `#![forbid(unsafe_code)]` is enforced by default (exceptions cover wirefin-capture OS bindings and the standalone wirefin-ebpf Linux probe).
+- **Loopback-Only HTTP MCP**: The HTTP MCP transport rejects non-loopback bind addresses (`0.0.0.0`), validates `Host`/`Origin` headers against DNS rebinding, and requires a Bearer token for MCP requests.
 - **Secret Redaction**: Built-in AI prompts and MCP outputs redact common tokens, `Authorization` headers, cookies, JWTs, and database credentials by default.
+
+## Release and dependency checks
+
+CI runs cargo audit on Cargo.lock. The only compatibility exception is zbus 5.19.1 for RUSTSEC-2026-0724, which received the [upstream backport](https://github.com/z-galaxy/zbus/pull/2264). Other versions and advisories still fail the check. Remove the exception once RustSec lists the backport.
+
+For releases built with the attestation workflow, verify the downloaded artifact before use with
+`gh attestation verify <file> --repo yaheeai/wirefin`.

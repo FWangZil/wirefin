@@ -319,6 +319,12 @@ impl ProviderConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if let Some(result) = crate::persist::stored_key(raw) {
+                return match result {
+                    Ok(key) => (Some(key), None),
+                    Err(_) => (None, Some("System credential store".into())),
+                };
+            }
             if let Some(var_name) = raw
                 .strip_prefix('$')
                 .map(str::trim)
@@ -558,7 +564,7 @@ pub enum DefaultAiTarget {
 }
 
 /// Active AI settings state with guards preventing stale selection/filter/probe bugs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AiSettings {
     pub schema_version: u32,
     pub providers: Vec<ProviderConfig>,
@@ -569,6 +575,13 @@ pub struct AiSettings {
     pub model_search: String,
     pub model_filter: String,
     pub redaction_enabled: bool,
+    pub strict_privacy: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self::new(vec![], vec![])
+    }
 }
 
 impl AiSettings {
@@ -585,6 +598,7 @@ impl AiSettings {
             model_search: String::new(),
             model_filter: String::new(),
             redaction_enabled: true,
+            strict_privacy: false,
         }
     }
 

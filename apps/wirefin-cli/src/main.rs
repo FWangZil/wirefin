@@ -272,9 +272,12 @@ enum Commands {
         /// 使用仅限本地回环的 Streamable HTTP 运行 MCP（如 127.0.0.1:17890）
         #[arg(long, value_name = "LOOPBACK_ADDR")]
         http: Option<String>,
-        /// HTTP 模式可选 Bearer Token（校验 Authorization: Bearer <token>）
+        /// HTTP 模式必需 Bearer Token，推荐设置 WIREFIN_MCP_TOKEN
         #[arg(long)]
         token: Option<String>,
+        /// 显式授权实时抓包工具（默认只读）
+        #[arg(long)]
+        allow_capture: bool,
         /// 可选：启动时预加载的 .pcap / .pcapng 文件
         #[arg(long)]
         file: Option<PathBuf>,
@@ -309,7 +312,7 @@ enum McpAction {
         /// 本地回环 HTTP MCP 端口（仅绑定 127.0.0.1）
         #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
         port: u16,
-        /// HTTP 模式可选 Bearer Token
+        /// HTTP 模式必需 Bearer Token，默认读取 WIREFIN_MCP_TOKEN
         #[arg(long)]
         token: Option<String>,
         /// 显式指定 wirefin 可执行文件路径（默认自动解析）
@@ -335,7 +338,7 @@ enum McpAction {
         /// 本地回环 HTTP MCP 端口
         #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
         port: u16,
-        /// HTTP 模式可选 Bearer Token
+        /// HTTP 模式必需 Bearer Token，默认读取 WIREFIN_MCP_TOKEN
         #[arg(long)]
         token: Option<String>,
         /// 显式指定 wirefin 可执行文件路径
@@ -523,11 +526,19 @@ fn main() {
             stdio,
             http,
             token,
+            allow_capture,
             file,
             no_redact,
         } => match action {
             Some(act) => run_mcp_action(act),
-            None => run_mcp(stdio, http.as_deref(), token, file.as_ref(), no_redact),
+            None => run_mcp(
+                stdio,
+                http.as_deref(),
+                token,
+                file.as_ref(),
+                no_redact,
+                allow_capture,
+            ),
         },
         Commands::Audit { limit, json, path } => run_audit(limit, json, path),
     };
@@ -1416,9 +1427,11 @@ fn run_mcp(
     token: Option<String>,
     file: Option<&PathBuf>,
     no_redact: bool,
+    allow_capture: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let local_cfg = load_mcp_settings();
-    let mut server = McpServer::new();
+    let mut server = McpServer::new().with_live_capture(allow_capture);
+    let token = token.or_else(|| std::env::var("WIREFIN_MCP_TOKEN").ok());
     server.redactor.enabled = !no_redact && local_cfg.redact_secrets;
     if let Some(path) = file {
         let bytes = fs::read(path)?;
@@ -1463,7 +1476,7 @@ fn run_mcp(
             "Wirefin stdio MCP is disabled in settings (enable it in Settings -> MCP)".into(),
         );
     }
-    server.set_allow_live_capture(local_cfg.stdio_allow_capture);
+    server.set_allow_live_capture(allow_capture || local_cfg.stdio_allow_capture);
     audit_event(
         "mcp.cli.start",
         LogLevel::Info,
@@ -1473,7 +1486,7 @@ fn run_mcp(
             ("redaction", redact_flag),
             (
                 "allow_capture",
-                if local_cfg.stdio_allow_capture {
+                if server.allow_live_capture {
                     "true"
                 } else {
                     "false"
@@ -1521,6 +1534,16 @@ fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
             binary,
         } => {
             let mode = parse_mode(&mode)?;
+            let token = if matches!(mode, McpTransportMode::Stdio) {
+                None
+            } else {
+                Some(
+                    token
+                        .or_else(|| std::env::var("WIREFIN_MCP_TOKEN").ok())
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or("HTTP MCP requires --token or WIREFIN_MCP_TOKEN")?,
+                )
+            };
             let bin = binary.unwrap_or_else(resolve_wirefin_cli_path);
             let opts = McpInstallOptions {
                 mode,
@@ -1620,6 +1643,16 @@ fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
             binary,
         } => {
             let mode = parse_mode(&mode)?;
+            let token = if matches!(mode, McpTransportMode::Stdio) {
+                None
+            } else {
+                Some(
+                    token
+                        .or_else(|| std::env::var("WIREFIN_MCP_TOKEN").ok())
+                        .filter(|t| !t.trim().is_empty())
+                        .ok_or("HTTP MCP requires --token or WIREFIN_MCP_TOKEN")?,
+                )
+            };
             let bin = binary.unwrap_or_else(resolve_wirefin_cli_path);
             let opts = McpInstallOptions {
                 mode,

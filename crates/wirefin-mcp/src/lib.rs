@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn initialize_and_list_tools() {
-        let mut srv = McpServer::new();
+        let mut srv = McpServer::new().with_live_capture(true);
         let init = srv
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
             .expect("initialize replies");
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn live_capture_tools_and_readonly_guard() {
-        let mut srv = McpServer::new();
+        let mut srv = McpServer::new().with_live_capture(true);
         assert!(srv.allow_live_capture);
 
         let ifaces_str = srv.call_tool_direct("list_interfaces", "{}").unwrap();
@@ -565,10 +565,30 @@ mod tests {
     }
 
     #[test]
+    fn mcp_defaults_require_auth_and_capture_opt_in() {
+        assert!(!McpServer::new().allow_live_capture);
+        assert!(!McpLocalSettings::default().stdio_allow_capture);
+        for auth_token in [None, Some("  ".into()), Some("bad token".into())] {
+            let server = std::sync::Arc::new(std::sync::Mutex::new(McpServer::new()));
+            assert!(
+                HttpMcpHandle::start(
+                    server,
+                    HttpMcpConfig {
+                        auth_token,
+                        port: 0,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn http_mcp_end_to_end_and_security_guards() {
         use std::sync::{Arc, Mutex};
 
-        let mut srv = McpServer::new();
+        let mut srv = McpServer::new().with_live_capture(true);
         srv.load_packets("demo", &build_demo_packets());
         let shared = Arc::new(Mutex::new(srv));
 
@@ -577,7 +597,7 @@ mod tests {
             HttpMcpConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0,
-                auth_token: None,
+                auth_token: Some("test-token".into()),
             },
         )
         .expect("start http mcp");
@@ -587,7 +607,9 @@ mod tests {
         // GET /health
         let (code, body) = http_exchange(
             addr,
-            &format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n"
+            ),
         );
         assert_eq!(code, 200);
         let health: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -599,7 +621,7 @@ mod tests {
         let (code, body) = http_exchange(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
                 init_body.len()
             ),
         );
@@ -611,7 +633,7 @@ mod tests {
         let (code, body) = http_exchange(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
                 list_body.len()
             ),
         );
@@ -623,7 +645,7 @@ mod tests {
         let (code, body) = http_exchange(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_body}",
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_body}",
                 call_body.len()
             ),
         );
@@ -641,7 +663,7 @@ mod tests {
         let (code, _) = http_exchange(
             addr,
             &format!(
-                "GET /health HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n"
+                "GET /health HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n"
             ),
         );
         assert_eq!(code, 403);
@@ -812,7 +834,7 @@ mod tests {
         save_mcp_settings_to(&cfg_path, &settings).unwrap();
         let loaded = load_mcp_settings_from(&cfg_path);
         assert_eq!(loaded, settings);
-        assert_eq!(generate_random_token().len(), 32);
+        assert_eq!(generate_random_token().unwrap().len(), 32);
 
         let opts = McpInstallOptions {
             mode: McpTransportMode::Both,

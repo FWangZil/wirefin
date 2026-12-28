@@ -193,7 +193,7 @@ mod tests {
         p1.protocol = ApiProtocol::OpenAiResponses;
         p1.models_url = Some("http://127.0.0.1:11434/v1/models".to_string());
         p1.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
-        p1.api_key = Some("sk-local-test-key".to_string());
+        p1.api_key = Some("$LOCAL_TEST_KEY".to_string());
         p1.api_key_env = Some("MY_CUSTOM_KEY".to_string());
         p1.extra_headers = vec![("X-Title".to_string(), "Wirefin".to_string())];
         p1.timeout_secs = Some(90);
@@ -237,7 +237,7 @@ mod tests {
         );
         assert_eq!(
             loaded.providers[0].api_key.as_deref(),
-            Some("sk-local-test-key")
+            Some("$LOCAL_TEST_KEY")
         );
         assert_eq!(
             loaded.providers[0].extra_headers,

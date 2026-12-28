@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,18 +31,18 @@ jobs:
             probe_arch: aarch64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
 
       - name: Install clang and musl toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang musl-tools binutils file
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache@v2
         with:
           key: release-ebpf-${{ matrix.target }}
 
@@ -60,9 +60,9 @@ jobs:
           readelf -r "target/ebpf/${{ matrix.probe_arch }}/wirefin_tls.bpf.o"
           CHECK_OUT="$("${OUT_BIN}" --check)"
           echo "${CHECK_OUT}"
-          echo "${CHECK_OUT}" | grep -qE '^embedded_bpf:[[:space:]]+[1-9][0-9]* bytes$'
+          grep -qE '^embedded_bpf:[[:space:]]+[1-9][0-9]* bytes$' <<< "${CHECK_OUT}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
         with:
           name: wirefin-ebpf-probe-${{ matrix.probe_arch }}
           path: dist-ebpf/wirefin-ebpf-linux-${{ matrix.probe_arch }}
@@ -72,19 +72,19 @@ jobs:
     needs: [build-ebpf-probes]
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
         with:
           pattern: wirefin-ebpf-probe-*
           merge-multiple: true
           path: dist-ebpf
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache@v2
         with:
           key: release-macos-dual
 
@@ -102,7 +102,7 @@ jobs:
             if [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
               ARCH_LABEL="x86_64"
             fi
-            cargo build --release --target "${TARGET}" -p wirefin-cli -p wirefin-desktop
+            cargo build --locked --release --target "${TARGET}" -p wirefin-cli -p wirefin-desktop
             rm -rf dist && mkdir -p dist/ebpf
             ./scripts/package-macos-app.sh --skip-build \
               --target-dir "target/${TARGET}/release" \
@@ -120,7 +120,7 @@ jobs:
             echo "::endgroup::"
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
         with:
           name: wirefin-macos
           path: |
@@ -145,9 +145,9 @@ jobs:
             deb_arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
         with:
           pattern: wirefin-ebpf-probe-*
           merge-multiple: true
@@ -166,16 +166,16 @@ jobs:
             libfontconfig1-dev libfreetype6-dev \
             libdbus-1-dev libssl-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} -p wirefin-cli -p wirefin-desktop
+        run: cargo build --locked --release --target ${{ matrix.target }} -p wirefin-cli -p wirefin-desktop
 
       - name: Package Windows setup.exe installer & portable zip
         if: runner.os == 'Windows'
@@ -250,7 +250,7 @@ jobs:
           cp LICENSE NOTICE THIRD_PARTY_NOTICES.md dist/
           tar -czf "wirefin-${TAG}-${{ matrix.target }}.tar.gz" -C dist .
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact@v4
         with:
           name: wirefin-${{ matrix.target }}
           path: |
@@ -259,16 +259,20 @@ jobs:
             wirefin-*-${{ matrix.target }}.*
 
   publish:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-ebpf-probes, build-macos, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
@@ -279,13 +283,18 @@ jobs:
           sha256sum Wirefin-* wirefin-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Sign build provenance for release files and checksums
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # actions/attest-build-provenance@v3
+        with:
+          subject-path: 'artifacts/*'
+
       - name: Extract Release Notes
         run: |
           chmod +x scripts/extract-release-notes.sh
           ./scripts/extract-release-notes.sh "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" > release_notes.md
           cat release_notes.md
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # softprops/action-gh-release@v2
         with:
           body_path: release_notes.md
           generate_release_notes: false

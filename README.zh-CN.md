@@ -19,12 +19,12 @@
   <img alt="Rust 1.100+" src="https://img.shields.io/badge/rust-1.100%2B%20(Edition%202024)-orange.svg">
   <img alt="Safe Rust" src="https://img.shields.io/badge/unsafe__code-forbid-28A745.svg">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-555555.svg">
-  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-16%20Tools%20(stdio%20%2B%20HTTP)-7C3AED.svg">
+  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-18%20Tools%20(stdio%20%2B%20HTTP)-7C3AED.svg">
 </p>
 
 ---
 
-**Wirefin** 是使用 **Rust + GPUI** 从零原生构建的跨平台桌面端与命令行网络分析工具——核心协议解析、TCP 流重组、TLS/TLCP 解密、AI/MCP 引擎与桌面 UI 全仓强制 `#![forbid(unsafe_code)]`（仅在 `wirefin-capture` 中隔离少量对接操作系统 `libpcap`/`wpcap` 的底层 FFI）。
+**Wirefin** 是使用 **Rust + GPUI** 从零原生构建的跨平台桌面端与命令行网络分析工具——核心协议解析、TCP 流重组、TLS/TLCP 解密、AI/MCP 引擎与桌面 UI 全仓强制 `#![forbid(unsafe_code)]`（底层 FFI 例外为 wirefin-capture 和独立的 Linux wirefin-ebpf 探针）。
 
 它不以传统一维包表为中心，而是将海量网络包重组为**关联会话链**——沿着 **DNS → TCP → TLS/TLCP → L7 协议事务** 呈现双向时序与轻量括号关联线，直观标出延迟热点、重传、协议报错与连接断口；同时将同一套深度取证引擎通过 **双模式 MCP 服务** 暴露给外部 AI Agent，并内置可自主下钻排障的 AI 助手。
 
@@ -43,9 +43,9 @@
   - 完整 TCP 流重组后送入统一事务解析器（详见下方协议矩阵）。
 - **TLS 1.2/1.3 与国密 TLCP 解密二次拆包**
   - 支持 `SSLKEYLOGFILE`、PCAPNG DSB 内嵌密钥及国密 **TLCP**（`SM2` 静态密钥 / `SM4-CBC` / `SM4-GCM`），解密明文自动重新进入 9 大 L7 协议解析器。
-- **双模式 MCP 服务（16 个取证与无头抓包工具）**
+- **双模式 MCP 服务（18 个取证与无头抓包工具）**
   - **免启动 `stdio` 模式**：零端口按需拉起，无需打开桌面端即可分析离线 `.pcap / .pcapng`，并支持 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
-  - **本地回环实时 `Streamable HTTP` 模式**：强制仅监听 `127.0.0.1` / `::1`（拒绝 `0.0.0.0`），内置 `Host`/`Origin` DNS Rebinding 防护与可选 Bearer Token，实时同步桌面抓包流与 TLS/TLCP 解密明文。
+  - **本地回环实时 `Streamable HTTP` 模式**：强制仅监听 `127.0.0.1` / `::1`（拒绝 `0.0.0.0`），内置 `Host`/`Origin` DNS Rebinding 防护与强制 Bearer 认证，实时同步桌面抓包流与 TLS/TLCP 解密明文。
   - **一键接入本机 AI 客户端**：内置自动识别、配置预览与一键安装/卸载，覆盖 **DeepSeek Harness (DSH)**、**Claude Code**、**Cursor**、**Codex**、**Gemini CLI**、**Antigravity** 与 **Claude Desktop**，并附 [scripts/install-mcp.sh](scripts/install-mcp.sh)。
 - **内置自主下钻 AI 助手**
   - 兼容 **OpenAI** / **Anthropic** / **Gemini** / **Responses** 4 种 API 协议及本机已安装的 CLI Agent。
@@ -126,7 +126,9 @@ open target/release/Wirefin.app
 
 ## MCP 服务与 AI 客户端接入
 
-Wirefin 共暴露 **16 个 MCP 工具**：12 个深度取证工具（`open_capture`、`get_capture_summary`、`list_flows`、`get_flow_timeline`、`get_flow_transactions`、`search_payloads`、`get_expert_findings`、`get_packet_layers`、`get_packet_hex`、`follow_stream`、`get_dns_correlations`、`compare_flows`）以及 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
+Wirefin 共暴露 **18 个 MCP 工具**：14 个深度取证工具（`open_capture`、`get_capture_summary`、`list_flows`、`get_flow_timeline`、`get_flow_transactions`、`search_payloads`、`get_expert_findings`、`get_packet_layers`、`get_packet_hex`、`follow_stream`、`get_dns_correlations`、`compare_flows`、`list_traces`、`get_trace_waterfall`）以及 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
+
+新配置默认关闭实时抓包。可在桌面端设置中授权 stdio，或在 CLI 启动时显式传入 --allow-capture。桌面 HTTP 服务只提供取证工具，首次启动时若令牌为空会自动生成。CLI 启动或注册 HTTP 客户端前，先在环境变量 WIREFIN_MCP_TOKEN 中设置相同的随机令牌。配置预览和客户端配置包含令牌，请勿分享。
 
 ### 一键安装脚本
 
@@ -154,7 +156,6 @@ wirefin mcp --stdio --file fixtures/demo.pcapng
 
 # 模式二：本地回环实时 Streamable HTTP（强制仅绑定 127.0.0.1 / ::1）
 wirefin mcp --http 127.0.0.1:17890
-wirefin mcp --http 127.0.0.1:17890 --token "<your-secret-token>"
 ```
 
 ## CLI 常用命令
@@ -214,7 +215,7 @@ crates/
   wirefin-analyzer   .pcap / .pcapng（含 DSB 密钥）读写、会话链聚合、阶段切分与断口诊断
   wirefin-capture    跨平台网络抓包与回放数据源抽象
   wirefin-ai         敏感凭据脱敏、多轮流式 HTTP/CLI 运行器、自主工具下钻协议与持久化
-  wirefin-mcp        双模式 MCP Server（stdio + 仅回环 Streamable HTTP，16 工具）与跨客户端安装器
+  wirefin-mcp        双模式 MCP Server（stdio + 仅回环 Streamable HTTP，18 工具）与跨客户端安装器
 apps/
   wirefin-desktop    GPUI 原生桌面端（可拖拽分屏工作台 + 悬浮 AI 助手 + 系统设置）
   wirefin-cli        命令行工具（inspect / txs / search / expert / follow / interfaces / capture / mcp）
@@ -239,8 +240,8 @@ fixtures/            内置确定性演示抓包样本（demo.pcapng）
 
 - **零遥测承诺**：Wirefin 不包含任何统计埋点、遥测、崩溃自动上报或账号追踪。
 - **唯一默认外联（自动检查更新）**：桌面端默认在启动 2 秒后及每 4 小时请求一次 `https://api.github.com/repos/yaheeai/wirefin/releases/latest` 检查新版本（对端服务器可见你的请求 IP 与请求头）。可在 **设置 → 关于** 中关闭自动检查，或替换为企业内网更新源。
-- **AI 助手数据外发与脱敏边界**：主动使用内置 AI 助手时，经脱敏处理的会话摘要、协议字段与载荷片段会发送至你自行配置的 LLM 接口或本地 CLI Agent。默认脱敏规则会抹除常见 `Authorization` 请求头、Cookie、JWT、Token 与数据库凭据，但**启发式脱敏无法保证 100% 识别所有业务自定义敏感字段**；分析涉密或高敏感生产抓包时，建议关闭 AI 功能或仅对接本地私有模型（如 Ollama / 内网模型网关）。
-- **本地配置与凭据存储**：配置与 AI 提供商档案以 JSON 保存在本机用户目录（macOS：`~/Library/Application Support/wirefin/`，Windows：`%APPDATA%\wirefin\`，Linux：`~/.config/wirefin/`）。为避免 API Key 明文落盘，建议优先使用环境变量引用语法（如 `$OPENAI_API_KEY`）。
+- **AI 隐私**　标准模式发送脱敏摘要和部分诊断字段。严格模式仅发送问题、协议、流编号、耗时、包数和严重程度，跳过对话历史和 Wirefin 工具。关闭脱敏会进入完整模式，可能发送解密载荷与凭据。可在发送前预览抓包摘要。启发式脱敏无法覆盖所有业务字段，外部 CLI Agent 的独立权限不受此开关控制。
+- **凭据存储**　启动时会把直接填写的服务商 API Key 迁移到 macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service。迁移失败时保留原文件，请解锁凭据库或改用 $OPENAI_API_KEY 等环境变量引用。自定义请求头与代理 URL 仍保存在 JSON 中。
 
 ## 安全反馈
 

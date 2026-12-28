@@ -1,4 +1,4 @@
-//! Zero-dependency JSON persistence for `AiSettings`.
+//! JSON persistence for `AiSettings`.
 
 use std::env;
 use std::fs;
@@ -61,24 +61,129 @@ pub fn load_settings(path: &Path) -> Result<AiSettings, String> {
     from_json(&text)
 }
 
-/// Saves `AiSettings` atomically-ish to the given JSON file path (creates parent directories).
-pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+const PREFIX: &str = "wirefin-keyring:";
+const STORE_ERROR: &str = "System credential store unavailable. Unlock it or use $ENV_VAR.";
+
+enum Operation<'a> {
+    Read,
+    Write(&'a str),
+    Delete,
+}
+
+fn credential(reference: &str, op: Operation<'_>) -> Result<String, String> {
+    let id = reference
+        .strip_prefix(PREFIX)
+        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or(STORE_ERROR)?;
+    platform_credential(id, op).map_err(|_| STORE_ERROR.to_owned())
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn platform_credential(id: &str, op: Operation<'_>) -> Result<String, keyring::Error> {
+    let item = keyring::Entry::new("wirefin.ai", id)?;
+    match op {
+        Operation::Read => return item.get_password(),
+        Operation::Write(key) => item.set_password(key)?,
+        Operation::Delete => item.delete_credential()?,
     }
-    let json = to_json(settings);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    Ok(String::new())
+}
+
+#[cfg(target_os = "linux")]
+fn platform_credential(id: &str, op: Operation<'_>) -> Result<String, Box<dyn std::error::Error>> {
+    use dbus_secret_service::{EncryptionType, SecretService};
+    let service = SecretService::connect(EncryptionType::Dh)?;
+    let collection = service.get_default_collection()?;
+    let attrs = std::collections::HashMap::from([("service", "wirefin.ai"), ("account", id)]);
+    if let Operation::Write(key) = op {
+        collection.create_item("Wirefin AI", attrs, key.as_bytes(), true, "text/plain")?;
+    } else {
+        let items = collection.search_items(attrs)?;
+        let [item] = items.as_slice() else {
+            return Err(STORE_ERROR.into());
+        };
+        if matches!(op, Operation::Read) {
+            return Ok(String::from_utf8(item.get_secret()?)?);
+        }
+        item.delete()?;
     }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(String::new())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn platform_credential(_: &str, _: Operation<'_>) -> Result<String, ()> {
+    Err(())
+}
+
+pub(crate) fn stored_key(raw: &str) -> Option<Result<String, String>> {
+    raw.starts_with(PREFIX)
+        .then(|| credential(raw, Operation::Read))
+}
+
+fn is_literal(key: &str) -> bool {
+    !key.is_empty() && !key.starts_with('$') && !key.starts_with(PREFIX)
+}
+
+pub fn needs_migration(settings: &AiSettings) -> bool {
+    settings
+        .providers
+        .iter()
+        .any(|p| p.api_key.as_deref().is_some_and(is_literal))
+}
+
+pub fn save_settings(path: &Path, settings: &mut AiSettings) -> Result<(), String> {
+    save_with(path, settings, |reference, value| {
+        credential(reference, value.map_or(Operation::Delete, Operation::Write)).map(|_| ())
+    })
+}
+
+fn save_with(
+    path: &Path,
+    settings: &mut AiSettings,
+    mut store: impl FnMut(&str, Option<&str>) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let old = load_settings(path).ok();
+    let mut next = settings.clone();
+    let mut created = Vec::new();
+    let result = (|| {
+        for p in &mut next.providers {
+            if let Some(key) = p.api_key.as_deref().filter(|k| is_literal(k)) {
+                let mut bytes = [0; 16];
+                getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+                let reference = format!("{PREFIX}{:032x}", u128::from_be_bytes(bytes));
+                store(&reference, Some(key))?;
+                created.push(reference.clone());
+                p.api_key = Some(reference);
+            }
+        }
+        use std::io::Write;
+        tmp.write_all(to_json(&next).as_bytes())
+            .map_err(|e| e.to_string())?;
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(path).map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    })();
+    if let Err(err) = result {
+        for reference in created {
+            let _ = store(&reference, None);
+        }
+        return Err(err);
+    }
+    *settings = next;
+    if let Some(old) = old {
+        for key in old.providers.iter().filter_map(|p| p.api_key.as_deref()) {
+            if key.starts_with(PREFIX)
+                && !settings
+                    .providers
+                    .iter()
+                    .any(|p| p.api_key.as_deref() == Some(key))
+            {
+                let _ = store(key, None);
+            }
+        }
     }
     Ok(())
 }
@@ -86,6 +191,10 @@ pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), String> {
 /// Serializes `AiSettings` to pretty-printed JSON.
 pub fn to_json(settings: &AiSettings) -> String {
     let mut out = String::from("{\n");
+    out.push_str(&format!(
+        "  \"strict_privacy\": {},\n",
+        settings.strict_privacy
+    ));
     out.push_str(&format!(
         "  \"schema_version\": {},\n",
         settings
@@ -168,7 +277,7 @@ pub fn to_json(settings: &AiSettings) -> String {
         ));
         out.push_str(&format!(
             "      \"api_key\": {},\n",
-            opt_str_json(p.api_key.as_deref())
+            opt_str_json(p.api_key.as_deref().filter(|k| !is_literal(k)))
         ));
         let headers_json = p
             .extra_headers
@@ -246,7 +355,8 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
         .filter(|v| *v >= 1 && *v <= u32::MAX as i64)
         .map(|v| v as u32)
         .unwrap_or(1);
-    let redaction_enabled = get_bool(obj, "redaction_enabled").unwrap_or(true);
+    let strict_privacy = get_bool(obj, "strict_privacy").unwrap_or(false);
+    let redaction_enabled = strict_privacy || get_bool(obj, "redaction_enabled").unwrap_or(true);
     let selected_provider_id = get_opt_str(obj, "selected_provider_id");
     let default_target = match get_field(obj, "default_target").and_then(JsonVal::as_object) {
         Some(t_obj) => match get_str(t_obj, "kind").as_deref() {
@@ -388,6 +498,7 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
         default_target,
         model_search: String::new(),
         model_filter: String::new(),
+        strict_privacy,
         redaction_enabled,
     })
 }
@@ -572,6 +683,48 @@ mod tests {
                 .join(".config")
                 .join("wirefin")
                 .join("ai_settings.json")
+        );
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    #[test]
+    fn migrate_without_plaintext_and_rollback_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut p = ProviderConfig::from_preset("test", ProviderPreset::OpenAi, vec![]);
+        p.api_key = Some("$TEST_KEY".into());
+        let mut settings = AiSettings::new(vec![p], vec![]);
+        settings.strict_privacy = true;
+        let old = to_json(&settings).replace("$TEST_KEY", "dummy-secret");
+        fs::write(&path, &old).unwrap();
+        let mut settings = load_settings(&path).unwrap();
+        assert!(settings.strict_privacy && needs_migration(&settings));
+        assert!(!to_json(&settings).contains("dummy-secret"));
+        assert!(save_with(&path, &mut settings, |_, _| Err("locked".into())).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        let mut vault = std::collections::HashMap::new();
+        let mut store = |id: &str, key: Option<&str>| {
+            if let Some(k) = key {
+                vault.insert(id.to_owned(), k.to_owned());
+            } else {
+                vault.remove(id);
+            }
+            Ok(())
+        };
+        save_with(&path, &mut settings, &mut store).unwrap();
+        assert!(!needs_migration(&load_settings(&path).unwrap()));
+        assert!(!fs::read_to_string(&path).unwrap().contains("dummy-secret"));
+        settings.providers[0].api_key = Some("$TEST_KEY".into());
+        save_with(&path, &mut settings, &mut store).unwrap();
+        assert!(vault.is_empty());
+        assert_eq!(
+            load_settings(&path).unwrap().providers[0]
+                .api_key
+                .as_deref(),
+            Some("$TEST_KEY")
         );
     }
 }

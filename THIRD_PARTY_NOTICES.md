@@ -13,6 +13,11 @@ Wirefin incorporates open-source Rust crates and icon assets under permissive an
 | **gpui-kit** (`gpui-kit`, `gpui-component`, `gpui-kit-assets`, `gpui-fast`) | Apache-2.0 | <https://github.com/longbridge/gpui-kit> |
 | **Lucide Icons** (embedded via `gpui-kit-assets`) | ISC | <https://lucide.dev/> |
 
+## System Credential Storage
+
+- keyring (MIT OR Apache-2.0) — <https://github.com/hwchen/keyring-rs>
+- dbus-secret-service (MIT OR Apache-2.0) — <https://github.com/open-source-cooperative/dbus-secret-service>
+
 ## Cryptography & Compression Crates
 
 | Component | License | Upstream Source |

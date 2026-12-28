@@ -86,7 +86,7 @@
   "已暴露工具（16）": "Exposed Tools (16)",
   "复制地址": "Copy URL",
   "复制 JSON": "Copy JSON",
-  "留空则无需认证（仅限本机 127.0.0.1）": "Optional (127.0.0.1 only)",
+  "留空将在启动时自动生成令牌": "Generate a token on start if empty",
   "清空": "Clear",
   "端口必须为 1024–65535 之间的整数": "Port must be an integer between 1024 and 65535",
   "端口必须为 1024–65535 之间的非特权端口": "Port must be an unprivileged port (1024–65535)",

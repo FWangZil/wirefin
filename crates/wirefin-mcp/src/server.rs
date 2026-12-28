@@ -184,7 +184,7 @@ impl Default for McpServer {
             flows: Vec::new(),
             redactor: SecretRedactor::default(),
             decrypted_streams: HashMap::new(),
-            allow_live_capture: true,
+            allow_live_capture: false,
             active_capture: None,
         }
     }
@@ -400,7 +400,7 @@ impl McpServer {
     fn dispatch_tool(&mut self, name: &str, args: Option<&JsonValue>) -> Result<String, String> {
         if LIVE_CAPTURE_TOOL_NAMES.contains(&name) && !self.allow_live_capture {
             return Err(
-                "Live capture tools are disabled on this read-only server (managed by Wirefin Desktop GUI). Use `wirefin mcp --stdio` or `wirefin mcp --http` for headless live capture."
+                "Live capture tools are disabled on this read-only server. Enable headless capture explicitly with --allow-capture."
                     .to_string(),
             );
         }
