@@ -356,7 +356,7 @@ fn routes_match(parent_endpoint: Option<&str>, target: &str) -> bool {
     a == b || a.ends_with(&b) || b.ends_with(&a)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ServiceDirectory {
     endpoint_to_service: HashMap<String, String>,
     ip_to_services: HashMap<String, BTreeSet<String>>,
@@ -726,12 +726,35 @@ pub fn build_trace_waterfall_with_options(
     extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
     include_inferred: bool,
 ) -> Option<TraceWaterfall> {
+    build_trace_waterfall_inner(
+        flows,
+        trace_id,
+        extra_txs,
+        include_inferred,
+        true,
+        None,
+        None,
+    )
+}
+
+fn build_trace_waterfall_inner(
+    flows: &[FlowChain],
+    trace_id: &str,
+    extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+    include_inferred: bool,
+    scan_inferred: bool,
+    prelearned_dir: Option<&ServiceDirectory>,
+    candidate_flow_indices: Option<&[usize]>,
+) -> Option<TraceWaterfall> {
     let target_lower = trace_id.trim().to_ascii_lowercase();
     if target_lower.is_empty() {
         return None;
     }
 
-    let mut service_dir = ServiceDirectory::learn(flows, extra_txs);
+    let mut service_dir = match prelearned_dir {
+        Some(dir) => dir.clone(),
+        None => ServiceDirectory::learn(flows, extra_txs),
+    };
 
     let mut nodes: Vec<TraceSpanNode> = Vec::new();
     let mut matched_flows: BTreeSet<FlowId> = BTreeSet::new();
@@ -739,7 +762,21 @@ pub fn build_trace_waterfall_with_options(
     let mut canonical_trace_id: Option<String> = None;
     let mut participating_hosts: HashSet<String> = HashSet::new();
 
-    for flow in flows {
+    let all_indices_iter = (0..flows.len()).take(if candidate_flow_indices.is_some() {
+        0
+    } else {
+        flows.len()
+    });
+    let iter_indices = candidate_flow_indices
+        .into_iter()
+        .flatten()
+        .copied()
+        .chain(all_indices_iter);
+
+    for flow_idx in iter_indices {
+        let Some(flow) = flows.get(flow_idx) else {
+            continue;
+        };
         let flow_has_trace = flow
             .traces
             .iter()
@@ -895,16 +932,20 @@ pub fn build_trace_waterfall_with_options(
         .unwrap_or(explicit_start_ns);
     let canonical_id = canonical_trace_id.unwrap_or_else(|| trace_id.to_string());
 
-    let inferred_candidates = collect_inferred_downstream_spans(
-        flows,
-        extra_txs,
-        &canonical_id,
-        &matched_flows,
-        &participating_hosts,
-        explicit_start_ns,
-        explicit_end_ns,
-        &service_dir,
-    );
+    let inferred_candidates = if scan_inferred || include_inferred {
+        collect_inferred_downstream_spans(
+            flows,
+            extra_txs,
+            &canonical_id,
+            &matched_flows,
+            &participating_hosts,
+            explicit_start_ns,
+            explicit_end_ns,
+            &service_dir,
+        )
+    } else {
+        Vec::new()
+    };
     let inferred_available = inferred_candidates.len();
     let explicit_count = nodes.len();
 
@@ -1128,28 +1169,64 @@ pub fn list_all_traces(
     flows: &[FlowChain],
     extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
 ) -> Vec<TraceSummary> {
-    let mut trace_keys: HashMap<String, String> = HashMap::new(); // lower -> original casing
+    // Single-pass index: trace_id_lower -> (original_casing, candidate flow indices).
+    let mut trace_index: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+    let mut traced_flow_indices: HashSet<usize> = HashSet::new();
 
-    for flow in flows {
+    for (idx, flow) in flows.iter().enumerate() {
+        let mut seen_in_flow: HashSet<String> = HashSet::new();
         for t in &flow.traces {
-            trace_keys
-                .entry(t.trace_id.to_ascii_lowercase())
-                .or_insert_with(|| t.trace_id.clone());
+            let lower = t.trace_id.to_ascii_lowercase();
+            if seen_in_flow.insert(lower.clone()) {
+                let entry = trace_index
+                    .entry(lower)
+                    .or_insert_with(|| (t.trace_id.clone(), Vec::new()));
+                entry.1.push(idx);
+                traced_flow_indices.insert(idx);
+            }
         }
         if let Some(txs) = extra_txs.get(&flow.id) {
             for tx in txs {
                 for t in &tx.traces {
-                    trace_keys
-                        .entry(t.trace_id.to_ascii_lowercase())
-                        .or_insert_with(|| t.trace_id.clone());
+                    let lower = t.trace_id.to_ascii_lowercase();
+                    if seen_in_flow.insert(lower.clone()) {
+                        let entry = trace_index
+                            .entry(lower)
+                            .or_insert_with(|| (t.trace_id.clone(), Vec::new()));
+                        entry.1.push(idx);
+                        traced_flow_indices.insert(idx);
+                    }
                 }
             }
         }
     }
 
-    let mut summaries = Vec::with_capacity(trace_keys.len());
-    for (_lower, original_tid) in trace_keys {
-        if let Some(wf) = build_trace_waterfall(flows, &original_tid, extra_txs) {
+    if trace_index.is_empty() {
+        return Vec::new();
+    }
+
+    // Dissect each traced flow at most once across all traces (O(F) instead of O(T * F)).
+    let mut merged_txs: HashMap<FlowId, Vec<ProtocolTransaction>> =
+        HashMap::with_capacity(traced_flow_indices.len());
+    for &idx in &traced_flow_indices {
+        let flow = &flows[idx];
+        let txs = resolve_txs_for_flow(flow, extra_txs);
+        merged_txs.insert(flow.id, txs);
+    }
+
+    let service_dir = ServiceDirectory::learn(flows, &merged_txs);
+
+    let mut summaries = Vec::with_capacity(trace_index.len());
+    for (_lower, (original_tid, candidate_indices)) in trace_index {
+        if let Some(wf) = build_trace_waterfall_inner(
+            flows,
+            &original_tid,
+            &merged_txs,
+            false,
+            false,
+            Some(&service_dir),
+            Some(&candidate_indices),
+        ) {
             let mut flow_ids: BTreeSet<FlowId> = BTreeSet::new();
             let mut protos: BTreeSet<String> = BTreeSet::new();
             let mut flow_retrans_counted: HashSet<FlowId> = HashSet::new();
