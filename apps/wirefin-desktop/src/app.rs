@@ -1028,8 +1028,11 @@ pub(crate) struct WirefinApp {
     active_ebpf_key_count: usize,
     active_ebpf_status: Option<String>,
     ssh_probing: bool,
+    ssh_probe_generation: u64,
     ssh_probe_result: Option<RemoteProbeResult>,
     ssh_probe_error: Option<String>,
+    ssh_last_host_value: String,
+    ssh_last_jump_host_value: String,
     sslkeylog_open: bool,
     decrypt_tab: &'static str,
     sslkeylog_input: Entity<InputState>,
@@ -1536,6 +1539,62 @@ impl WirefinApp {
             InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.ebpf.target_ph"))
         });
 
+        // When target SSH host/IP is edited, immediately discard stale probed interfaces & passwords.
+        cx.subscribe_in(
+            &ssh_host_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = *event {
+                    let current = this.ssh_host_input.read(cx).value().to_string();
+                    if current != this.ssh_last_host_value {
+                        this.ssh_last_host_value = current;
+                        this.invalidate_ssh_probe_state();
+                        this.clear_ssh_passwords(window, cx);
+                        if this.ssh_iface_input.read(cx).value().trim() != "any" {
+                            this.ssh_iface_input.update(cx, |inp, cx| {
+                                inp.set_value("any", window, cx);
+                            });
+                        }
+                        cx.notify();
+                    }
+                }
+            },
+        )
+        .detach();
+        for inp_entity in [&ssh_port_input, &ssh_user_input] {
+            cx.subscribe_in(
+                inp_entity,
+                window,
+                |this, _, event: &InputEvent, _window, cx| {
+                    if let InputEvent::Change = *event
+                        && (this.ssh_probing
+                            || this.ssh_probe_result.is_some()
+                            || this.ssh_probe_error.is_some())
+                    {
+                        this.invalidate_ssh_probe_state();
+                        cx.notify();
+                    }
+                },
+            )
+            .detach();
+        }
+        cx.subscribe_in(
+            &ssh_jump_host_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = *event {
+                    let current = this.ssh_jump_host_input.read(cx).value().to_string();
+                    if current != this.ssh_last_jump_host_value {
+                        this.ssh_last_jump_host_value = current;
+                        this.invalidate_ssh_probe_state();
+                        this.clear_ssh_jump_password(window, cx);
+                        cx.notify();
+                    }
+                }
+            },
+        )
+        .detach();
+
         Self {
             focus_handle: cx.focus_handle(),
             search_input,
@@ -1681,8 +1740,11 @@ impl WirefinApp {
             active_ebpf_key_count: 0,
             active_ebpf_status: None,
             ssh_probing: false,
+            ssh_probe_generation: 0,
             ssh_probe_result: None,
             ssh_probe_error: None,
+            ssh_last_host_value: String::new(),
+            ssh_last_jump_host_value: String::new(),
             sslkeylog_open: false,
             decrypt_tab: "tls",
             sslkeylog_input,
@@ -4653,12 +4715,64 @@ impl WirefinApp {
         cx.notify();
     }
 
+    fn invalidate_ssh_probe_state(&mut self) {
+        self.ssh_probe_generation = self.ssh_probe_generation.wrapping_add(1);
+        self.ssh_probing = false;
+        self.ssh_probe_result = None;
+        self.ssh_probe_error = None;
+    }
+
+    fn clear_ssh_passwords(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ssh_pw_input.read(cx).value().is_empty() {
+            self.ssh_pw_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+            });
+        }
+        if !self.ssh_sudo_pw_input.read(cx).value().is_empty() {
+            self.ssh_sudo_pw_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+            });
+        }
+    }
+
+    fn clear_ssh_jump_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ssh_jump_pw_input.read(cx).value().is_empty() {
+            self.ssh_jump_pw_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+            });
+        }
+    }
+
     fn apply_saved_ssh_host(
         &mut self,
         saved: SavedSshHost,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let resolved_jump = if !saved.jump_host.trim().is_empty() {
+            Some(SshJumpConfig {
+                host: saved.jump_host.clone(),
+                port: saved.jump_port,
+                username: (!saved.jump_username.trim().is_empty())
+                    .then(|| saved.jump_username.clone()),
+                identity_file: (!saved.jump_identity_file.trim().is_empty())
+                    .then(|| saved.jump_identity_file.clone()),
+            })
+        } else {
+            SshJumpConfig::from_spec(&saved.proxy_jump)
+        };
+        let jump_host_str = resolved_jump
+            .as_ref()
+            .map(|j| j.host.clone())
+            .unwrap_or_default();
+
+        // Update tracked values before set_value so Change subscriptions don't clobber last_iface.
+        self.ssh_last_host_value = saved.host.clone();
+        self.ssh_last_jump_host_value = jump_host_str.clone();
+        self.invalidate_ssh_probe_state();
+        self.clear_ssh_passwords(window, cx);
+        self.clear_ssh_jump_password(window, cx);
+
         self.ssh_host_input.update(cx, |inp, cx| {
             inp.set_value(saved.host.clone(), window, cx);
         });
@@ -4676,29 +4790,9 @@ impl WirefinApp {
         self.ssh_key_input.update(cx, |inp, cx| {
             inp.set_value(saved.identity_file.clone(), window, cx);
         });
-
-        let resolved_jump = if !saved.jump_host.trim().is_empty() {
-            Some(SshJumpConfig {
-                host: saved.jump_host.clone(),
-                port: saved.jump_port,
-                username: (!saved.jump_username.trim().is_empty())
-                    .then(|| saved.jump_username.clone()),
-                identity_file: (!saved.jump_identity_file.trim().is_empty())
-                    .then(|| saved.jump_identity_file.clone()),
-            })
-        } else {
-            SshJumpConfig::from_spec(&saved.proxy_jump)
-        };
         self.ssh_use_jump = resolved_jump.is_some();
         self.ssh_jump_host_input.update(cx, |inp, cx| {
-            inp.set_value(
-                resolved_jump
-                    .as_ref()
-                    .map(|j| j.host.clone())
-                    .unwrap_or_default(),
-                window,
-                cx,
-            );
+            inp.set_value(jump_host_str, window, cx);
         });
         self.ssh_jump_port_input.update(cx, |inp, cx| {
             inp.set_value(
@@ -4731,13 +4825,18 @@ impl WirefinApp {
                 cx,
             );
         });
-        self.ssh_jump_pw_input.update(cx, |inp, cx| {
-            inp.set_value(String::new(), window, cx);
-        });
+        let iface_val = if saved.last_iface.trim().is_empty() {
+            "any".to_string()
+        } else {
+            saved.last_iface.clone()
+        };
         self.ssh_iface_input.update(cx, |inp, cx| {
-            inp.set_value(saved.last_iface.clone(), window, cx);
+            inp.set_value(iface_val, window, cx);
         });
         self.ssh_ebpf_enabled = saved.ebpf_enabled;
+        if self.ssh_ebpf_enabled && self.ssh_snaplen < 65_535 {
+            self.ssh_snaplen = 65_535;
+        }
         self.ssh_ebpf_target_input.update(cx, |inp, cx| {
             inp.set_value(saved.ebpf_target_proc.clone(), window, cx);
         });
@@ -4749,8 +4848,6 @@ impl WirefinApp {
             "sudo" => RemotePrivilegeMode::Sudo,
             _ => RemotePrivilegeMode::Auto,
         };
-        self.ssh_probe_result = None;
-        self.ssh_probe_error = None;
         cx.notify();
     }
 
@@ -4767,6 +4864,8 @@ impl WirefinApp {
             }
         };
         let auth = self.build_ssh_runtime_auth_from_inputs(cx);
+        let probe_gen = self.ssh_probe_generation.wrapping_add(1);
+        self.ssh_probe_generation = probe_gen;
         self.ssh_probing = true;
         self.ssh_probe_error = None;
         cx.notify();
@@ -4786,6 +4885,9 @@ impl WirefinApp {
                 match rx.try_recv() {
                     Ok(result) => {
                         let _ = this.update(cx, |app, cx| {
+                            if app.ssh_probe_generation != probe_gen {
+                                return;
+                            }
                             app.ssh_probing = false;
                             match result {
                                 Ok(probe) => {
@@ -4824,6 +4926,9 @@ impl WirefinApp {
                     Err(std::sync::mpsc::TryRecvError::Empty) => continue,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = this.update(cx, |app, cx| {
+                            if app.ssh_probe_generation != probe_gen {
+                                return;
+                            }
                             app.ssh_probing = false;
                             cx.notify();
                         });
@@ -21205,6 +21310,7 @@ impl WirefinApp {
                                             mac_switch("ssh-sw-jump", self.ssh_use_jump, pal)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.ssh_use_jump = !this.ssh_use_jump;
+                                                    this.invalidate_ssh_probe_state();
                                                     cx.notify();
                                                 })),
                                         ),
@@ -21367,6 +21473,12 @@ impl WirefinApp {
                                             mac_switch("ssh-sw-ebpf", self.ssh_ebpf_enabled, pal)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.ssh_ebpf_enabled = !this.ssh_ebpf_enabled;
+                                                    if this.ssh_ebpf_enabled
+                                                        && this.ssh_snaplen < 65_535
+                                                    {
+                                                        // Full frames avoid truncating TLS AEAD records during eBPF decryption.
+                                                        this.ssh_snaplen = 65_535;
+                                                    }
                                                     cx.notify();
                                                 })),
                                         ),

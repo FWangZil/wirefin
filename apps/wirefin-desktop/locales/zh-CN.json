@@ -355,7 +355,7 @@
   "ssh.field.pw_ph": "可选，不落盘",
   "ssh.field.iface": "远端网卡",
   "ssh.field.bpf": "BPF 过滤",
-  "ssh.field.bpf_ph": "tcp port 8080 or port 3306",
+  "ssh.field.bpf_ph": "tcp port 443 or port 8080",
   "ssh.field.snaplen": "截断",
   "ssh.snaplen.tip": "256B：省流量（降约 4–5 倍），仅保留协议头，截断响应体\n2KB：保留常规 1500B 完整包，截断大帧 / TSO\n64KB：全包无截断，高负载时回流带宽开销大",
   "ssh.field.priv": "提权",

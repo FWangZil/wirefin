@@ -355,7 +355,7 @@
   "ssh.field.pw_ph": "Optional, memory-only",
   "ssh.field.iface": "Interface",
   "ssh.field.bpf": "BPF Filter",
-  "ssh.field.bpf_ph": "tcp port 8080 or port 3306",
+  "ssh.field.bpf_ph": "tcp port 443 or port 8080",
   "ssh.field.snaplen": "Snaplen",
   "ssh.snaplen.tip": "256B: Cuts traffic ~4–5×; keeps headers only, truncates payload bodies\n2KB: Keeps full 1500B frames; truncates large TSO/GRO bursts\n64KB: Full packets; heavy return bandwidth on busy links",
   "ssh.field.priv": "Privilege",
