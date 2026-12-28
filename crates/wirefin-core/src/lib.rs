@@ -18,8 +18,8 @@ pub use flow::{
     TransportProto,
 };
 pub use model::{
-    ByteRange, ByteSource, DecodedPacket, Direction, FieldSpan, FlowId, HexHit, LayerLevel,
-    LayerNode, LinkType, PacketId, ProcessInfo, RawPacket, StageId,
+    ByteRange, ByteSource, CaptureNodeMeta, DecodedPacket, Direction, FieldSpan, FlowId, HexHit,
+    LayerLevel, LayerNode, LinkType, PacketId, ProcessInfo, RawPacket, StageId,
 };
 pub use store::{
     DEFAULT_PACKET_CAPACITY, FlowFilter, FocusRange, PacketStore, SelectionState, SortOrder,
@@ -43,6 +43,7 @@ mod tests {
             data: Arc::from([0u8; 64]),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 
@@ -81,6 +82,7 @@ mod tests {
             stages: Vec::new(),
             ai_summary: String::new(),
             traces: Vec::new(),
+            capture_node: None,
         }
     }
 
@@ -135,6 +137,7 @@ mod tests {
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from([0u8; 16]),
+            capture_node: None,
         };
 
         let l7_hit = pkt.resolve_hex_offset(9).expect("L7 field should match");
@@ -210,6 +213,7 @@ mod tests {
                 payload_preview: None,
                 curl: None,
                 raw_bytes: Arc::from([0u8; 64]),
+                capture_node: None,
             }],
         });
         let sip_search = FlowFilter {
@@ -218,6 +222,16 @@ mod tests {
         };
         assert!(sip_search.matches(&sip_flow));
         assert!(!sip_search.matches(&f1));
+
+        let mut node_flow = sample_flow(4, "order-svc", "java", AppProto::Http1, Severity::Ok);
+        node_flow.capture_node = Some("order-02".to_string());
+        let mut node_filter = FlowFilter::default();
+        node_filter.only_nodes.insert("order-02".to_string());
+        assert!(node_filter.has_active_chips());
+        assert!(node_filter.matches(&node_flow));
+        assert!(!node_filter.matches(&f1));
+        node_filter.clear_all();
+        assert!(!node_filter.has_active_chips());
     }
 
     #[test]

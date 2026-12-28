@@ -370,6 +370,7 @@ fn eth_tcp(
         data: Arc::from(frame),
         process,
         iface: Some("en0".to_string()),
+        capture_node: None,
     }
 }
 
@@ -436,6 +437,7 @@ fn eth_udp_dns(
         data: Arc::from(frame),
         process,
         iface: Some("en0".to_string()),
+        capture_node: None,
     }
 }
 

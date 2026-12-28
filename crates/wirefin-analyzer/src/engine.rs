@@ -15,23 +15,156 @@ const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
 
 struct AnnouncedMedia {
     sip_flow_id: FlowId,
+    capture_node: Option<String>,
     endpoint: SdpMediaEndpoint,
 }
+
+type FlowBucketKey = (Option<String>, FlowKey);
 
 struct FlowBuilder {
     id: FlowId,
     key: FlowKey,
+    capture_node: Option<String>,
     /// Endpoint that originated the first packet in the flow (treated as local client).
     client: Endpoint,
     packets: Vec<ParsedPacket>,
     process: Option<wirefin_core::ProcessInfo>,
 }
 
+/// Applies a signed nanosecond clock offset to a raw Unix timestamp without underflow.
+pub fn apply_clock_offset_ns(ts_ns: u64, offset_ns: i64) -> u64 {
+    if offset_ns >= 0 {
+        ts_ns.saturating_add(offset_ns as u64)
+    } else {
+        ts_ns.saturating_sub(offset_ns.unsigned_abs())
+    }
+}
+
+/// Estimates relative clock offsets (nanoseconds) across distinct capture nodes by matching
+/// identical TCP 5-tuple handshakes (`SYN` + `SYN-ACK`) observed from two vantage points.
+///
+/// The alphabetically first node acts as the reference anchor (`offset = 0`).
+/// Positive offset means `node`'s clock is behind the reference (`calibrated = raw + offset`).
+pub fn estimate_dual_vantage_clock_offsets(flows: &[FlowChain]) -> HashMap<String, i64> {
+    #[derive(Clone, Copy)]
+    struct SynSample {
+        syn_ns: u64,
+        syn_ack_ns: u64,
+    }
+
+    let mut samples_by_key: HashMap<FlowKey, Vec<(String, SynSample)>> = HashMap::new();
+    let mut nodes: Vec<String> = Vec::new();
+
+    for flow in flows {
+        let Some(ref node) = flow.capture_node else {
+            continue;
+        };
+        if !nodes.contains(node) {
+            nodes.push(node.clone());
+        }
+        if flow.key.proto != TransportProto::Tcp {
+            continue;
+        }
+        let mut syn_ns = None;
+        let mut syn_ack_ns = None;
+        for stage in &flow.stages {
+            for pkt in &stage.packets {
+                if syn_ns.is_none()
+                    && pkt.direction == Direction::Outbound
+                    && pkt.summary.contains("[SYN]")
+                    && !pkt.summary.contains("ACK")
+                {
+                    syn_ns = Some(pkt.timestamp_ns);
+                } else if syn_ack_ns.is_none()
+                    && pkt.direction == Direction::Inbound
+                    && pkt.summary.contains("SYN")
+                    && pkt.summary.contains("ACK")
+                {
+                    syn_ack_ns = Some(pkt.timestamp_ns);
+                }
+            }
+        }
+        if let (Some(syn_ns), Some(syn_ack_ns)) = (syn_ns, syn_ack_ns) {
+            samples_by_key
+                .entry(flow.key.canonical())
+                .or_default()
+                .push((node.clone(), SynSample { syn_ns, syn_ack_ns }));
+        }
+    }
+
+    if nodes.len() < 2 {
+        return HashMap::new();
+    }
+    nodes.sort();
+    let anchor = nodes[0].clone();
+
+    // For a TCP connection observed at both nodes A and B:
+    // midpoint_A = (syn_A + syn_ack_A) / 2, midpoint_B = (syn_B + syn_ack_B) / 2
+    // Under symmetric transit delay, midpoint_A ≈ midpoint_B + skew(A - B).
+    let mut pair_diffs: HashMap<(String, String), Vec<i64>> = HashMap::new();
+    for entries in samples_by_key.values() {
+        if entries.len() < 2 {
+            continue;
+        }
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                let (ref na, sa) = entries[i];
+                let (ref nb, sb) = entries[j];
+                if na == nb {
+                    continue;
+                }
+                let mid_a = ((sa.syn_ns as u128 + sa.syn_ack_ns as u128) / 2) as i128;
+                let mid_b = ((sb.syn_ns as u128 + sb.syn_ack_ns as u128) / 2) as i128;
+                // Offset to bring B into A's clock: raw_b + (mid_a - mid_b) ≈ raw_a
+                let diff_ab = (mid_a - mid_b).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                // Guard against unrelated reused ephemeral ports far apart in time (> 60s).
+                if diff_ab.unsigned_abs() <= 60_000_000_000 {
+                    pair_diffs
+                        .entry((na.clone(), nb.clone()))
+                        .or_default()
+                        .push(diff_ab);
+                    pair_diffs
+                        .entry((nb.clone(), na.clone()))
+                        .or_default()
+                        .push(diff_ab.saturating_neg());
+                }
+            }
+        }
+    }
+
+    let mut offsets: HashMap<String, i64> = HashMap::new();
+    offsets.insert(anchor.clone(), 0);
+    // BFS propagation from anchor across observed node pairs.
+    let mut queue: VecDeque<String> = VecDeque::from([anchor]);
+    while let Some(cur) = queue.pop_front() {
+        let cur_offset = offsets[&cur];
+        for next in &nodes {
+            if offsets.contains_key(next) {
+                continue;
+            }
+            if let Some(diffs) = pair_diffs.get(&(cur.clone(), next.clone()))
+                && !diffs.is_empty()
+            {
+                let mut sorted = diffs.clone();
+                sorted.sort_unstable();
+                let median = sorted[sorted.len() / 2];
+                offsets.insert(next.clone(), cur_offset.saturating_add(median));
+                queue.push_back(next.clone());
+            }
+        }
+    }
+
+    offsets
+}
+
 /// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
 /// TCP derived analysis, L7 RTT linkage, SDP -> RTP correlation, and break-event diagnostics.
+///
+/// Flows are partitioned by `(capture_node, FlowKey)` so dual-vantage multi-node captures of
+/// the same 5-tuple never collide or produce false TCP retransmission/out-of-order alerts.
 pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
-    let mut order: Vec<FlowKey> = Vec::new();
-    let mut builders: HashMap<FlowKey, FlowBuilder> = HashMap::new();
+    let mut order: Vec<FlowBucketKey> = Vec::new();
+    let mut builders: HashMap<FlowBucketKey, FlowBuilder> = HashMap::new();
     let mut next_flow_id = 1u64;
     let mut announced_media: Vec<AnnouncedMedia> = Vec::new();
 
@@ -48,11 +181,12 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             server: dst,
         }
         .canonical();
+        let bucket_key: FlowBucketKey = (raw.capture_node.clone(), canonical);
 
-        let builder = builders.entry(canonical).or_insert_with(|| {
+        let builder = builders.entry(bucket_key.clone()).or_insert_with(|| {
             let id = FlowId(next_flow_id);
             next_flow_id += 1;
-            order.push(canonical);
+            order.push(bucket_key);
             let is_syn_only = parsed.tcp_flags.is_some_and(|f| f.syn() && !f.ack());
             // Mid-stream captures may start on a server reply; prefer explicit SIP roles or lower port as server.
             let (client, server) = if parsed.app_proto == AppProto::Sip {
@@ -77,6 +211,7 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
                     client,
                     server,
                 },
+                capture_node: raw.capture_node.clone(),
                 client,
                 packets: Vec::new(),
                 process: None,
@@ -85,9 +220,11 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
 
         if !parsed.l7_meta.sip_sdp_media.is_empty() {
             let sip_flow_id = builder.id;
+            let sip_node = builder.capture_node.clone();
             for ep in &parsed.l7_meta.sip_sdp_media {
                 announced_media.push(AnnouncedMedia {
                     sip_flow_id,
+                    capture_node: sip_node.clone(),
                     endpoint: ep.clone(),
                 });
             }
@@ -1018,6 +1155,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
         stages,
         ai_summary,
         traces: packet_traces,
+        capture_node: builder.capture_node,
     };
 
     if total_packets > 0
@@ -1167,16 +1305,27 @@ fn find_matching_sdp_media<'a>(
     };
     let c = flow.key.client;
     let s = flow.key.server;
-    // Prefer exact (ip, port, is_tcp) match, then fallback to (port, is_tcp) match.
+    // Prefer same-node exact (ip, port, is_tcp) match, then cross-node exact match, then port-only fallback.
     announced
         .iter()
         .find(|m| {
-            m.endpoint.is_tcp == is_tcp
+            m.capture_node == flow.capture_node
+                && m.endpoint.is_tcp == is_tcp
                 && m.endpoint.port > 0
                 && m.endpoint.ip.is_some_and(|ip| {
                     (ip == c.ip && m.endpoint.port == c.port)
                         || (ip == s.ip && m.endpoint.port == s.port)
                 })
+        })
+        .or_else(|| {
+            announced.iter().find(|m| {
+                m.endpoint.is_tcp == is_tcp
+                    && m.endpoint.port > 0
+                    && m.endpoint.ip.is_some_and(|ip| {
+                        (ip == c.ip && m.endpoint.port == c.port)
+                            || (ip == s.ip && m.endpoint.port == s.port)
+                    })
+            })
         })
         .or_else(|| {
             announced.iter().find(|m| {

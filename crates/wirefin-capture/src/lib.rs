@@ -59,6 +59,7 @@ mod tests {
             data: Arc::from([0u8; 60]),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 

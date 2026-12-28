@@ -587,6 +587,7 @@ mod tests {
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(frame),
+            capture_node: None,
         };
 
         let (seq, range) = extract_tcp_segment_info(&pkt).expect("tcp info");
@@ -633,6 +634,7 @@ mod tests {
                 payload_preview: None,
                 curl: None,
                 raw_bytes: Arc::from(raw),
+                capture_node: None,
             }
         };
 
@@ -672,6 +674,7 @@ mod tests {
             }],
             ai_summary: String::new(),
             traces: Vec::new(),
+            capture_node: None,
         };
 
         let streams = reassemble_tcp_flow(&flow);
@@ -724,6 +727,7 @@ mod tests {
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw_v4),
+            capture_node: None,
         };
         assert_eq!(
             extract_tcp_segment_info(&pkt_v4),
@@ -772,6 +776,7 @@ mod tests {
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw_v6),
+            capture_node: None,
         };
         assert_eq!(
             extract_tcp_segment_info(&pkt_v6),

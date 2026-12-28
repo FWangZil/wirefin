@@ -69,6 +69,16 @@ pub struct ProcessInfo {
     pub exe_path: Option<String>,
 }
 
+/// Metadata describing one capture source node in a multi-node session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureNodeMeta {
+    pub id: String,
+    pub label: String,
+    /// Estimated clock offset in nanoseconds (`calibrated_ns = raw_ns + clock_offset_ns`).
+    pub clock_offset_ns: i64,
+    pub color_index: usize,
+}
+
 /// Zero-copy raw packet container shared across parser, analyzer, UI, and MCP layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawPacket {
@@ -81,6 +91,8 @@ pub struct RawPacket {
     pub data: Arc<[u8]>,
     pub process: Option<ProcessInfo>,
     pub iface: Option<String>,
+    /// Optional capture vantage node label (e.g. `"gw-01"`, `"order-02"`) for multi-node sessions.
+    pub capture_node: Option<String>,
 }
 
 impl RawPacket {
@@ -243,6 +255,8 @@ pub struct DecodedPacket {
     /// Pre-formatted cURL command when this packet carries a complete HTTP request.
     pub curl: Option<String>,
     pub raw_bytes: Arc<[u8]>,
+    /// Optional capture vantage node label propagated from [`RawPacket::capture_node`].
+    pub capture_node: Option<String>,
 }
 
 impl DecodedPacket {

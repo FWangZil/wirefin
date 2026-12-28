@@ -1,0 +1,2195 @@
+//! Service and node call topology aggregation, dual-vantage diagnostics, and layered DAG layout.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
+use wirefin_core::{
+    AppProto, Direction, FlowChain, FlowId, FlowKey, Severity, StageKind, TraceContext, TraceFormat,
+};
+use wirefin_protocol::{
+    ProtocolTransaction, TxSeverity, dissect_protocol_streams, reassemble_flow_streams,
+};
+
+const NODE_W: f32 = 200.0;
+const NODE_H: f32 = 74.0;
+const COL_GAP: f32 = 140.0;
+const ROW_GAP: f32 = 44.0;
+const PAD_X: f32 = 64.0;
+const PAD_Y: f32 = 56.0;
+const GROUP_PAD: f32 = 24.0;
+const GROUP_HEADER_H: f32 = 32.0;
+
+const COLLAPSED_NODE_ID: &str = "__collapsed__";
+
+/// Aggregation granularity for building a [`TopologyGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TopologyGranularity {
+    #[default]
+    Service,
+    Host,
+    Hybrid,
+}
+
+impl TopologyGranularity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Host => "host",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "service" | "svc" => Some(Self::Service),
+            "host" | "ip" | "node" => Some(Self::Host),
+            "hybrid" | "grouped" => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+}
+
+/// Semantic role classification for a node in [`TopologyGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopologyNodeKind {
+    Client,
+    Gateway,
+    Service,
+    Database,
+    Cache,
+    Queue,
+    Dns,
+    External,
+    CollapsedGroup,
+}
+
+impl TopologyNodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Gateway => "gateway",
+            Self::Service => "service",
+            Self::Database => "database",
+            Self::Cache => "cache",
+            Self::Queue => "queue",
+            Self::Dns => "dns",
+            Self::External => "external",
+            Self::CollapsedGroup => "collapsed_group",
+        }
+    }
+}
+
+/// Configuration options for [`build_service_topology`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyOptions {
+    pub granularity: TopologyGranularity,
+    pub include_dns_and_control: bool,
+    pub only_anomalies: bool,
+    pub trace_id: Option<String>,
+    pub max_nodes: usize,
+    pub node_clock_offsets: Option<HashMap<String, i64>>,
+}
+
+impl Default for TopologyOptions {
+    fn default() -> Self {
+        Self {
+            granularity: TopologyGranularity::Service,
+            include_dns_and_control: false,
+            only_anomalies: false,
+            trace_id: None,
+            max_nodes: 24,
+            node_clock_offsets: None,
+        }
+    }
+}
+
+/// A single node (service, host, infra dependency, or collapsed group) in [`TopologyGraph`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyNode {
+    pub id: String,
+    pub label: String,
+    pub subtitle: String,
+    pub kind: TopologyNodeKind,
+    pub capture_node: Option<String>,
+    pub observed_on_nodes: Vec<String>,
+    pub ips: Vec<String>,
+    pub protocols: Vec<String>,
+    pub inbound_flows: usize,
+    pub outbound_flows: usize,
+    pub inbound_requests: usize,
+    pub outbound_requests: usize,
+    pub total_bytes: u64,
+    pub error_count: usize,
+    pub warn_count: usize,
+    pub severity: Severity,
+    pub p95_ms: Option<f64>,
+    pub collapsed_member_count: usize,
+    pub layer: usize,
+    pub order_in_layer: usize,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Aggregated per-endpoint / per-operation statistics along a [`TopologyEdge`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyEndpointStat {
+    pub method_or_op: String,
+    pub target: String,
+    pub protocol: String,
+    pub count: usize,
+    pub error_count: usize,
+    pub p95_ms: Option<f64>,
+    pub max_ms: Option<f64>,
+}
+
+/// Directed call edge between two nodes in [`TopologyGraph`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyEdge {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub protocols: Vec<String>,
+    pub primary_protocol: String,
+    pub flow_ids: Vec<FlowId>,
+    pub flow_count: usize,
+    pub request_count: usize,
+    pub packet_count: usize,
+    pub total_bytes: u64,
+    pub error_count: usize,
+    pub warn_count: usize,
+    pub error_rate_pct: f64,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+    pub avg_ms: Option<f64>,
+    pub tcp_retransmissions: u32,
+    pub tcp_resets: u32,
+    pub tls_handshake_avg_ms: Option<f64>,
+    pub trace_ids: Vec<String>,
+    pub observed_on_nodes: Vec<String>,
+    pub net_transit_ms: Option<f64>,
+    pub packet_drop_suspected: bool,
+    pub severity: Severity,
+    pub top_endpoints: Vec<TopologyEndpointStat>,
+    pub bidirectional: bool,
+}
+
+/// Bounding box grouping member nodes by `capture_node` in [`TopologyGranularity::Hybrid`] mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyGroupBox {
+    pub capture_node: String,
+    pub node_ids: Vec<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Complete computed service/node call topology with layout coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopologyGraph {
+    pub granularity: TopologyGranularity,
+    pub nodes: Vec<TopologyNode>,
+    pub edges: Vec<TopologyEdge>,
+    pub groups: Vec<TopologyGroupBox>,
+    pub total_flows_considered: usize,
+    pub filtered_noise_flows: usize,
+    pub collapsed_node_count: usize,
+    pub distinct_capture_nodes: Vec<String>,
+    pub canvas_width: f32,
+    pub canvas_height: f32,
+}
+
+impl TopologyGraph {
+    /// Renders this topology as a Mermaid `flowchart LR` diagram.
+    pub fn to_mermaid(&self) -> String {
+        let mut out = String::from("flowchart LR\n");
+        let mut id_map: HashMap<&str, String> = HashMap::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            id_map.insert(node.id.as_str(), format!("n{idx}"));
+        }
+
+        let format_node_def = |node: &TopologyNode, mid: &str| -> String {
+            let label = mermaid_escape(&node.label);
+            match node.kind {
+                TopologyNodeKind::Database | TopologyNodeKind::Cache => {
+                    format!("{mid}[(\"{label}\")]")
+                }
+                TopologyNodeKind::Client => format!("{mid}([\"{label}\"])"),
+                TopologyNodeKind::Queue => format!("{mid}[[\"{label}\"]]"),
+                TopologyNodeKind::Gateway => format!("{mid}{{\"{label}\"}}"),
+                TopologyNodeKind::CollapsedGroup => format!("{mid}((\"{label}\"))"),
+                _ => format!("{mid}[\"{label}\"]"),
+            }
+        };
+
+        let grouped_ids: HashSet<&str> = self
+            .groups
+            .iter()
+            .flat_map(|g| g.node_ids.iter().map(String::as_str))
+            .collect();
+
+        if self.granularity == TopologyGranularity::Hybrid && !self.groups.is_empty() {
+            let node_by_id: HashMap<&str, &TopologyNode> =
+                self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            for (gidx, group) in self.groups.iter().enumerate() {
+                let gtitle = mermaid_escape(&group.capture_node);
+                let _ = writeln!(out, "  subgraph g{gidx}[\"{gtitle}\"]");
+                for nid in &group.node_ids {
+                    if let (Some(node), Some(mid)) =
+                        (node_by_id.get(nid.as_str()), id_map.get(nid.as_str()))
+                    {
+                        let _ = writeln!(out, "    {}", format_node_def(node, mid));
+                    }
+                }
+                let _ = writeln!(out, "  end");
+            }
+            for node in &self.nodes {
+                if !grouped_ids.contains(node.id.as_str())
+                    && let Some(mid) = id_map.get(node.id.as_str())
+                {
+                    let _ = writeln!(out, "  {}", format_node_def(node, mid));
+                }
+            }
+        } else {
+            for node in &self.nodes {
+                if let Some(mid) = id_map.get(node.id.as_str()) {
+                    let _ = writeln!(out, "  {}", format_node_def(node, mid));
+                }
+            }
+        }
+
+        for edge in &self.edges {
+            let (Some(src), Some(dst)) = (
+                id_map.get(edge.source.as_str()),
+                id_map.get(edge.target.as_str()),
+            ) else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            parts.push(edge.primary_protocol.clone());
+            if edge.request_count > 0 {
+                parts.push(format!("{} req", edge.request_count));
+            } else {
+                parts.push(format!("{} flows", edge.flow_count));
+            }
+            if let Some(p95) = edge.p95_ms {
+                parts.push(format!("P95 {p95:.0}ms"));
+            }
+            if edge.error_count > 0 {
+                parts.push(format!("err {:.0}%", edge.error_rate_pct));
+            }
+            let lbl = mermaid_escape(&parts.join(" · "));
+            let arrow = if edge.severity == Severity::Error {
+                "==>"
+            } else {
+                "-->"
+            };
+            let _ = writeln!(out, "  {src} {arrow}|\"{lbl}\"| {dst}");
+        }
+
+        out
+    }
+
+    /// Renders a readable ASCII summary table of nodes, edges, latencies, and anomalies.
+    pub fn to_text_report(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Service Topology ({}): {} nodes, {} edges ({} flows considered, {} noise filtered, {} collapsed)",
+            self.granularity.as_str(),
+            self.nodes.len(),
+            self.edges.len(),
+            self.total_flows_considered,
+            self.filtered_noise_flows,
+            self.collapsed_node_count
+        );
+        if !self.distinct_capture_nodes.is_empty() {
+            let _ = writeln!(
+                out,
+                "Capture Nodes: {}",
+                self.distinct_capture_nodes.join(", ")
+            );
+        }
+        if self.nodes.is_empty() {
+            out.push_str("(no topology nodes)\n");
+            return out;
+        }
+
+        out.push_str("\nNodes:\n");
+        let _ = writeln!(
+            out,
+            "  {:<28} {:<10} {:<8} {:>6} {:>6} {:>6} {:>9}",
+            "LABEL", "KIND", "SEV", "IN", "OUT", "ERR", "P95(ms)"
+        );
+        for n in &self.nodes {
+            let p95 = n
+                .p95_ms
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "-".to_string());
+            let node_tag = n
+                .capture_node
+                .as_deref()
+                .map(|cn| format!(" [{cn}]"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {:<28} {:<10} {:<8} {:>6} {:>6} {:>6} {:>9}",
+                truncate_chars(&format!("{}{node_tag}", n.label), 28),
+                n.kind.as_str(),
+                severity_str(n.severity),
+                n.inbound_flows,
+                n.outbound_flows,
+                n.error_count,
+                p95
+            );
+        }
+
+        out.push_str("\nEdges:\n");
+        if self.edges.is_empty() {
+            out.push_str("  (no edges)\n");
+            return out;
+        }
+        let label_by_id: HashMap<&str, &str> = self
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .collect();
+        for e in &self.edges {
+            let src = label_by_id
+                .get(e.source.as_str())
+                .copied()
+                .unwrap_or(&e.source);
+            let dst = label_by_id
+                .get(e.target.as_str())
+                .copied()
+                .unwrap_or(&e.target);
+            let p95 = e
+                .p95_ms
+                .map(|v| format!("p95={v:.1}ms"))
+                .unwrap_or_else(|| "p95=-".to_string());
+            let mut flags = Vec::new();
+            if e.error_count > 0 {
+                flags.push(format!("err={}({:.1}%)", e.error_count, e.error_rate_pct));
+            }
+            if e.tcp_retransmissions > 0 {
+                flags.push(format!("retrans={}", e.tcp_retransmissions));
+            }
+            if e.tcp_resets > 0 {
+                flags.push(format!("rst={}", e.tcp_resets));
+            }
+            if let Some(transit) = e.net_transit_ms {
+                flags.push(format!("transit={transit:.1}ms"));
+            }
+            if e.packet_drop_suspected {
+                flags.push("DROP_SUSPECTED".to_string());
+            }
+            if e.bidirectional {
+                flags.push("bidir".to_string());
+            }
+            let extra = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join(", "))
+            };
+            let arrow = if e.bidirectional { "<->" } else { "->" };
+            let _ = writeln!(
+                out,
+                "  {} {} {} | {} | flows={} req={} {} | {}{}",
+                src,
+                arrow,
+                dst,
+                e.primary_protocol,
+                e.flow_count,
+                e.request_count,
+                p95,
+                severity_str(e.severity),
+                extra
+            );
+        }
+        out
+    }
+}
+
+/// Builds a service/node call topology graph from analyzed [`FlowChain`]s.
+pub fn build_service_topology(
+    flows: &[FlowChain],
+    extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+    options: &TopologyOptions,
+) -> TopologyGraph {
+    let trace_filter = options
+        .trace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut distinct_capture_nodes_set: BTreeSet<String> = BTreeSet::new();
+    for f in flows {
+        if let Some(ref cn) = f.capture_node
+            && !cn.trim().is_empty()
+        {
+            distinct_capture_nodes_set.insert(cn.clone());
+        }
+    }
+    let distinct_capture_nodes: Vec<String> = distinct_capture_nodes_set.into_iter().collect();
+
+    let dir = TopoServiceDir::learn(flows, extra_txs);
+
+    let mut filtered_noise_flows = 0usize;
+    let mut considered_flows: Vec<&FlowChain> = Vec::new();
+    for flow in flows {
+        if !options.include_dns_and_control && is_noise_proto(flow.app_proto) {
+            filtered_noise_flows += 1;
+            continue;
+        }
+        if let Some(ref tf) = trace_filter
+            && !flow_matches_trace(flow, extra_txs.get(&flow.id), tf)
+        {
+            continue;
+        }
+        considered_flows.push(flow);
+    }
+    let total_flows_considered = considered_flows.len();
+
+    // Dual-vantage tracking by canonical FlowKey.
+    #[derive(Default)]
+    struct VantageObs {
+        node: String,
+        first_ts_cal: u64,
+        syn_only: bool,
+        has_reply: bool,
+        retrans: u32,
+        rst: u32,
+    }
+    let mut key_vantages: HashMap<FlowKey, Vec<VantageObs>> = HashMap::new();
+
+    #[derive(Default)]
+    struct NodeAcc {
+        id: String,
+        label: String,
+        ips: BTreeSet<String>,
+        protocols: BTreeSet<String>,
+        observed_on_nodes: BTreeSet<String>,
+        capture_node_counts: HashMap<String, usize>,
+        kind_hint: Option<TopologyNodeKind>,
+        inbound_flows: usize,
+        outbound_flows: usize,
+        inbound_requests: usize,
+        outbound_requests: usize,
+        total_bytes: u64,
+        error_count: usize,
+        warn_count: usize,
+        latencies_ms: Vec<f64>,
+        collapsed_member_count: usize,
+    }
+
+    #[derive(Default)]
+    struct EndpointAcc {
+        method_or_op: String,
+        target: String,
+        protocol: String,
+        count: usize,
+        error_count: usize,
+        latencies_ms: Vec<f64>,
+    }
+
+    #[derive(Default)]
+    struct EdgeAcc {
+        protocol_counts: HashMap<String, usize>,
+        flow_ids: BTreeSet<FlowId>,
+        flow_keys: HashSet<FlowKey>,
+        request_count: usize,
+        packet_count: usize,
+        total_bytes: u64,
+        error_count: usize,
+        warn_count: usize,
+        latencies_ms: Vec<f64>,
+        tcp_retransmissions: u32,
+        tcp_resets: u32,
+        tls_handshakes_ms: Vec<f64>,
+        trace_ids: BTreeSet<String>,
+        observed_on_nodes: BTreeSet<String>,
+        endpoints: HashMap<(String, String, String), EndpointAcc>,
+    }
+
+    let mut nodes_map: BTreeMap<String, NodeAcc> = BTreeMap::new();
+    let mut edges_map: BTreeMap<(String, String), EdgeAcc> = BTreeMap::new();
+
+    for flow in &considered_flows {
+        let client_ip = flow.key.client.ip.to_string();
+        let server_ip = flow.key.server.ip.to_string();
+        let server_port = flow.key.server.port;
+
+        let flow_txs = resolve_txs_for_flow(flow, extra_txs);
+        let first_trace = flow
+            .traces
+            .first()
+            .or_else(|| flow_txs.iter().find_map(|t| t.traces.first()));
+
+        let (src_id, src_label, src_kind_hint) = match options.granularity {
+            TopologyGranularity::Host => (client_ip.clone(), client_ip.clone(), None),
+            TopologyGranularity::Service | TopologyGranularity::Hybrid => {
+                resolve_caller_node(flow, first_trace, &dir)
+            }
+        };
+        let (dst_id, dst_label, dst_kind_hint) = match options.granularity {
+            TopologyGranularity::Host => (server_ip.clone(), server_ip.clone(), None),
+            TopologyGranularity::Service | TopologyGranularity::Hybrid => {
+                resolve_callee_node(flow, first_trace, &dir, server_port)
+            }
+        };
+
+        // Avoid degenerate self-loops unless both sides are identical in host mode.
+        let proto_label = flow.app_proto.label().to_string();
+        let (pkt_count, byte_count, retrans, resets, tls_ms, first_ts_raw, syn_only, has_reply) =
+            scan_flow_metrics(flow);
+
+        let first_ts_cal = calibrate_ts(
+            flow.capture_node.as_deref(),
+            first_ts_raw,
+            options.node_clock_offsets.as_ref(),
+        );
+        if let Some(ref cn) = flow.capture_node {
+            key_vantages
+                .entry(flow.key.canonical())
+                .or_default()
+                .push(VantageObs {
+                    node: cn.clone(),
+                    first_ts_cal,
+                    syn_only,
+                    has_reply,
+                    retrans,
+                    rst: resets,
+                });
+        }
+
+        let mut req_count = 0usize;
+        let mut flow_errs = 0usize;
+        let mut flow_warns = 0usize;
+        let mut flow_latencies: Vec<f64> = Vec::new();
+        let mut flow_traces: BTreeSet<String> = BTreeSet::new();
+        for t in &flow.traces {
+            if !t.trace_id.is_empty() {
+                flow_traces.insert(t.trace_id.clone());
+            }
+        }
+
+        let edge_entry = edges_map
+            .entry((src_id.clone(), dst_id.clone()))
+            .or_default();
+
+        if !flow_txs.is_empty() {
+            for tx in &flow_txs {
+                req_count += 1;
+                let tx_proto = tx.kind.label().to_string();
+                *edge_entry
+                    .protocol_counts
+                    .entry(tx_proto.clone())
+                    .or_insert(0) += 1;
+                let is_err = tx.severity == TxSeverity::Error;
+                let is_warn = tx.severity == TxSeverity::Warn;
+                if is_err {
+                    flow_errs += 1;
+                } else if is_warn {
+                    flow_warns += 1;
+                }
+                let dur_ms = tx
+                    .duration_ns
+                    .map(|ns| ns as f64 / 1_000_000.0)
+                    .filter(|v| *v >= 0.0 && v.is_finite());
+                if let Some(ms) = dur_ms {
+                    flow_latencies.push(ms);
+                    edge_entry.latencies_ms.push(ms);
+                }
+                for t in &tx.traces {
+                    if !t.trace_id.is_empty() {
+                        flow_traces.insert(t.trace_id.clone());
+                    }
+                }
+                let ep_key = (
+                    tx.operation.clone(),
+                    truncate_chars(&tx.target, 96),
+                    tx_proto.clone(),
+                );
+                let ep = edge_entry
+                    .endpoints
+                    .entry(ep_key.clone())
+                    .or_insert_with(|| EndpointAcc {
+                        method_or_op: ep_key.0,
+                        target: ep_key.1,
+                        protocol: ep_key.2,
+                        ..Default::default()
+                    });
+                ep.count += 1;
+                if is_err {
+                    ep.error_count += 1;
+                }
+                if let Some(ms) = dur_ms {
+                    ep.latencies_ms.push(ms);
+                }
+            }
+        } else {
+            *edge_entry
+                .protocol_counts
+                .entry(proto_label.clone())
+                .or_insert(0) += 1;
+            let dur_ms = flow.duration_ms();
+            if dur_ms > 0.0 && dur_ms.is_finite() {
+                flow_latencies.push(dur_ms);
+                edge_entry.latencies_ms.push(dur_ms);
+            }
+            if flow.severity == Severity::Error {
+                flow_errs += 1;
+            } else if flow.severity == Severity::Warn {
+                flow_warns += 1;
+            }
+        }
+
+        edge_entry.flow_ids.insert(flow.id);
+        edge_entry.flow_keys.insert(flow.key.canonical());
+        edge_entry.request_count += req_count;
+        edge_entry.packet_count += pkt_count;
+        edge_entry.total_bytes += byte_count;
+        edge_entry.error_count += flow_errs;
+        edge_entry.warn_count += flow_warns;
+        edge_entry.tcp_retransmissions += retrans;
+        edge_entry.tcp_resets += resets;
+        if let Some(ms) = tls_ms {
+            edge_entry.tls_handshakes_ms.push(ms);
+        }
+        edge_entry.trace_ids.extend(flow_traces);
+        if let Some(ref cn) = flow.capture_node {
+            edge_entry.observed_on_nodes.insert(cn.clone());
+        }
+
+        // Update source node accumulator.
+        {
+            let snode = nodes_map.entry(src_id.clone()).or_insert_with(|| NodeAcc {
+                id: src_id.clone(),
+                label: src_label.clone(),
+                ..Default::default()
+            });
+            snode.ips.insert(client_ip.clone());
+            snode.protocols.insert(proto_label.clone());
+            snode.outbound_flows += 1;
+            snode.outbound_requests += req_count;
+            snode.total_bytes += byte_count;
+            if snode.kind_hint.is_none() {
+                snode.kind_hint = src_kind_hint;
+            }
+            if let Some(ref cn) = flow.capture_node {
+                snode.observed_on_nodes.insert(cn.clone());
+                *snode.capture_node_counts.entry(cn.clone()).or_insert(0) += 1;
+            }
+        }
+
+        // Update target node accumulator.
+        {
+            let dnode = nodes_map.entry(dst_id.clone()).or_insert_with(|| NodeAcc {
+                id: dst_id.clone(),
+                label: dst_label.clone(),
+                ..Default::default()
+            });
+            dnode.ips.insert(server_ip.clone());
+            dnode.protocols.insert(proto_label);
+            dnode.inbound_flows += 1;
+            dnode.inbound_requests += req_count;
+            dnode.total_bytes += byte_count;
+            dnode.error_count += flow_errs;
+            dnode.warn_count += flow_warns;
+            dnode.latencies_ms.extend(flow_latencies);
+            if let Some(kh) = dst_kind_hint {
+                // Strong infra hints overwrite weaker hints.
+                if matches!(
+                    kh,
+                    TopologyNodeKind::Database
+                        | TopologyNodeKind::Cache
+                        | TopologyNodeKind::Queue
+                        | TopologyNodeKind::Dns
+                        | TopologyNodeKind::Gateway
+                ) || dnode.kind_hint.is_none()
+                {
+                    dnode.kind_hint = Some(kh);
+                }
+            }
+            if let Some(ref cn) = flow.capture_node {
+                dnode.observed_on_nodes.insert(cn.clone());
+                *dnode.capture_node_counts.entry(cn.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Materialize initial edges with metrics & dual-vantage analysis.
+    let edge_keys: HashSet<(String, String)> = edges_map.keys().cloned().collect();
+    let mut edges: Vec<TopologyEdge> = Vec::with_capacity(edges_map.len());
+    for ((src, dst), acc) in edges_map {
+        let mut proto_list: Vec<(String, usize)> = acc.protocol_counts.into_iter().collect();
+        proto_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let primary_protocol = proto_list
+            .first()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| "TCP".to_string());
+        let protocols: Vec<String> = proto_list.into_iter().map(|(p, _)| p).collect();
+
+        let flow_count = acc.flow_ids.len();
+        let denom = if acc.request_count > 0 {
+            acc.request_count
+        } else {
+            flow_count.max(1)
+        };
+        let error_rate_pct = (acc.error_count as f64 / denom as f64) * 100.0;
+
+        let mut lats = acc.latencies_ms;
+        lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50_ms = percentile(&lats, 0.50);
+        let p95_ms = percentile(&lats, 0.95);
+        let p99_ms = percentile(&lats, 0.99);
+        let avg_ms = (!lats.is_empty()).then(|| lats.iter().sum::<f64>() / lats.len() as f64);
+
+        let tls_handshake_avg_ms = (!acc.tls_handshakes_ms.is_empty()).then(|| {
+            acc.tls_handshakes_ms.iter().sum::<f64>() / acc.tls_handshakes_ms.len() as f64
+        });
+
+        // Dual-vantage transit & packet drop check.
+        let mut transit_deltas: Vec<f64> = Vec::new();
+        let mut packet_drop_suspected = false;
+        for fk in &acc.flow_keys {
+            if let Some(obs_list) = key_vantages.get(fk) {
+                let mut distinct_nodes: HashSet<&str> = HashSet::new();
+                for o in obs_list {
+                    distinct_nodes.insert(o.node.as_str());
+                }
+                if distinct_nodes.len() >= 2 {
+                    let min_ts = obs_list.iter().map(|o| o.first_ts_cal).min().unwrap_or(0);
+                    let max_ts = obs_list.iter().map(|o| o.first_ts_cal).max().unwrap_or(0);
+                    let delta_ms = max_ts.saturating_sub(min_ts) as f64 / 1_000_000.0;
+                    if (0.0..=5000.0).contains(&delta_ms) {
+                        transit_deltas.push(delta_ms);
+                    }
+                    let any_retrans_or_rst = obs_list.iter().any(|o| o.retrans > 0 || o.rst > 0);
+                    let any_syn_no_reply = obs_list.iter().any(|o| o.syn_only && !o.has_reply);
+                    let any_has_reply = obs_list.iter().any(|o| o.has_reply);
+                    if (any_syn_no_reply && any_has_reply)
+                        || (any_retrans_or_rst && obs_list.iter().any(|o| o.retrans == 0))
+                    {
+                        packet_drop_suspected = true;
+                    }
+                }
+            }
+        }
+        let net_transit_ms = (!transit_deltas.is_empty())
+            .then(|| transit_deltas.iter().sum::<f64>() / transit_deltas.len() as f64);
+
+        let severity = if acc.error_count > 0
+            || acc.tcp_resets > 0
+            || p95_ms.is_some_and(|p| p >= 500.0)
+            || packet_drop_suspected
+        {
+            Severity::Error
+        } else if acc.warn_count > 0
+            || acc.tcp_retransmissions > 0
+            || p95_ms.is_some_and(|p| p >= 100.0)
+        {
+            Severity::Warn
+        } else {
+            Severity::Ok
+        };
+
+        let mut top_endpoints: Vec<TopologyEndpointStat> = acc
+            .endpoints
+            .into_values()
+            .map(|mut ep| {
+                ep.latencies_ms
+                    .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let ep_p95 = percentile(&ep.latencies_ms, 0.95);
+                let ep_max = ep.latencies_ms.last().copied();
+                TopologyEndpointStat {
+                    method_or_op: ep.method_or_op,
+                    target: ep.target,
+                    protocol: ep.protocol,
+                    count: ep.count,
+                    error_count: ep.error_count,
+                    p95_ms: ep_p95,
+                    max_ms: ep_max,
+                }
+            })
+            .collect();
+        top_endpoints.sort_by(|a, b| {
+            b.error_count
+                .cmp(&a.error_count)
+                .then_with(|| {
+                    b.p95_ms
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a.p95_ms.unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.count.cmp(&a.count))
+        });
+        top_endpoints.truncate(8);
+
+        let bidirectional = src != dst && edge_keys.contains(&(dst.clone(), src.clone()));
+        let edge_id = format!("{src}->{dst}");
+
+        edges.push(TopologyEdge {
+            id: edge_id,
+            source: src,
+            target: dst,
+            protocols,
+            primary_protocol,
+            flow_ids: acc.flow_ids.into_iter().collect(),
+            flow_count,
+            request_count: acc.request_count,
+            packet_count: acc.packet_count,
+            total_bytes: acc.total_bytes,
+            error_count: acc.error_count,
+            warn_count: acc.warn_count,
+            error_rate_pct,
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            avg_ms,
+            tcp_retransmissions: acc.tcp_retransmissions,
+            tcp_resets: acc.tcp_resets,
+            tls_handshake_avg_ms,
+            trace_ids: acc.trace_ids.into_iter().collect(),
+            observed_on_nodes: acc.observed_on_nodes.into_iter().collect(),
+            net_transit_ms,
+            packet_drop_suspected,
+            severity,
+            top_endpoints,
+            bidirectional,
+        });
+    }
+
+    // Apply `only_anomalies` filter before node materialization.
+    if options.only_anomalies {
+        edges.retain(|e| {
+            e.severity != Severity::Ok
+                || e.error_count > 0
+                || e.tcp_retransmissions > 0
+                || e.tcp_resets > 0
+                || e.p95_ms.is_some_and(|p| p >= 100.0)
+        });
+        let active_nodes: HashSet<&str> = edges
+            .iter()
+            .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+            .collect();
+        nodes_map.retain(|id, _| active_nodes.contains(id.as_str()));
+    }
+
+    // Materialize nodes.
+    let mut nodes: Vec<TopologyNode> = nodes_map
+        .into_values()
+        .map(|mut acc| {
+            acc.latencies_ms
+                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p95_ms = percentile(&acc.latencies_ms, 0.95);
+            let severity = if acc.error_count > 0 || p95_ms.is_some_and(|p| p >= 500.0) {
+                Severity::Error
+            } else if acc.warn_count > 0 || p95_ms.is_some_and(|p| p >= 100.0) {
+                Severity::Warn
+            } else {
+                Severity::Ok
+            };
+
+            let ips: Vec<String> = acc.ips.into_iter().collect();
+            let protocols: Vec<String> = acc.protocols.into_iter().collect();
+            let observed_on_nodes: Vec<String> = acc.observed_on_nodes.into_iter().collect();
+
+            let capture_node = if options.granularity == TopologyGranularity::Hybrid
+                && distinct_capture_nodes.len() >= 2
+            {
+                acc.capture_node_counts
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|(n, _)| n)
+            } else {
+                None
+            };
+
+            let kind = classify_node_kind(
+                acc.kind_hint,
+                &acc.label,
+                &ips,
+                acc.inbound_flows,
+                acc.outbound_flows,
+            );
+
+            let subtitle = if !ips.is_empty() && ips.len() == 1 && acc.label != ips[0] {
+                ips[0].clone()
+            } else if !protocols.is_empty() {
+                protocols
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            } else {
+                kind.as_str().to_string()
+            };
+
+            TopologyNode {
+                id: acc.id,
+                label: acc.label,
+                subtitle,
+                kind,
+                capture_node,
+                observed_on_nodes,
+                ips,
+                protocols,
+                inbound_flows: acc.inbound_flows,
+                outbound_flows: acc.outbound_flows,
+                inbound_requests: acc.inbound_requests,
+                outbound_requests: acc.outbound_requests,
+                total_bytes: acc.total_bytes,
+                error_count: acc.error_count,
+                warn_count: acc.warn_count,
+                severity,
+                p95_ms,
+                collapsed_member_count: acc.collapsed_member_count,
+                layer: 0,
+                order_in_layer: 0,
+                x: 0.0,
+                y: 0.0,
+            }
+        })
+        .collect();
+
+    // Anti-hairball node folding.
+    let max_nodes = options.max_nodes.max(4);
+    let mut collapsed_node_count = 0usize;
+    if nodes.len() > max_nodes {
+        let mut ranked: Vec<(usize, bool, usize)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| {
+                let is_important = n.error_count > 0 || n.warn_count > 0;
+                let total_reqs = n.inbound_requests + n.outbound_requests;
+                let total_flows = n.inbound_flows + n.outbound_flows;
+                let score = total_reqs + total_flows * 2 + n.error_count * 10;
+                (idx, is_important, score)
+            })
+            .collect();
+        // Keep all error/warn nodes first, then highest traffic score; leave 1 slot for __collapsed__.
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| nodes[a.0].id.cmp(&nodes[b.0].id))
+        });
+        let keep_limit = max_nodes.saturating_sub(1).max(1);
+        let mut keep_ids: HashSet<String> = HashSet::new();
+        for (idx, _, _) in ranked.iter().take(keep_limit) {
+            keep_ids.insert(nodes[*idx].id.clone());
+        }
+        let fold_ids: HashSet<String> = nodes
+            .iter()
+            .filter(|n| !keep_ids.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        if !fold_ids.is_empty() {
+            collapsed_node_count = fold_ids.len();
+            let folded_nodes: Vec<TopologyNode> = nodes
+                .iter()
+                .filter(|n| fold_ids.contains(&n.id))
+                .cloned()
+                .collect();
+            nodes.retain(|n| keep_ids.contains(&n.id));
+
+            let mut collapsed_node = TopologyNode {
+                id: COLLAPSED_NODE_ID.to_string(),
+                label: format!("Other Nodes ({collapsed_node_count})"),
+                subtitle: format!("{collapsed_node_count} folded"),
+                kind: TopologyNodeKind::CollapsedGroup,
+                capture_node: None,
+                observed_on_nodes: folded_nodes
+                    .iter()
+                    .flat_map(|n| n.observed_on_nodes.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                ips: Vec::new(),
+                protocols: folded_nodes
+                    .iter()
+                    .flat_map(|n| n.protocols.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                inbound_flows: folded_nodes.iter().map(|n| n.inbound_flows).sum(),
+                outbound_flows: folded_nodes.iter().map(|n| n.outbound_flows).sum(),
+                inbound_requests: folded_nodes.iter().map(|n| n.inbound_requests).sum(),
+                outbound_requests: folded_nodes.iter().map(|n| n.outbound_requests).sum(),
+                total_bytes: folded_nodes.iter().map(|n| n.total_bytes).sum(),
+                error_count: folded_nodes.iter().map(|n| n.error_count).sum(),
+                warn_count: folded_nodes.iter().map(|n| n.warn_count).sum(),
+                severity: folded_nodes
+                    .iter()
+                    .map(|n| n.severity)
+                    .max_by_key(|s| severity_rank(*s))
+                    .unwrap_or(Severity::Ok),
+                p95_ms: folded_nodes
+                    .iter()
+                    .filter_map(|n| n.p95_ms)
+                    .fold(None, |acc: Option<f64>, v| {
+                        Some(acc.map_or(v, |a| a.max(v)))
+                    }),
+                collapsed_member_count: collapsed_node_count,
+                layer: 0,
+                order_in_layer: 0,
+                x: 0.0,
+                y: 0.0,
+            };
+            if folded_nodes.len() == 1 {
+                collapsed_node.label = format!("Other Nodes (1)");
+            }
+            nodes.push(collapsed_node);
+
+            // Re-route & merge edges pointing to/from folded nodes.
+            let mut merged_edges: BTreeMap<(String, String), TopologyEdge> = BTreeMap::new();
+            for mut e in edges {
+                if fold_ids.contains(&e.source) {
+                    e.source = COLLAPSED_NODE_ID.to_string();
+                }
+                if fold_ids.contains(&e.target) {
+                    e.target = COLLAPSED_NODE_ID.to_string();
+                }
+                if e.source == e.target && e.source == COLLAPSED_NODE_ID {
+                    continue;
+                }
+                let key = (e.source.clone(), e.target.clone());
+                if let Some(existing) = merged_edges.get_mut(&key) {
+                    merge_edge_into(existing, e);
+                } else {
+                    e.id = format!("{}->{}", e.source, e.target);
+                    merged_edges.insert(key, e);
+                }
+            }
+            let new_keys: HashSet<(String, String)> = merged_edges.keys().cloned().collect();
+            edges = merged_edges.into_values().collect();
+            for e in &mut edges {
+                e.bidirectional = e.source != e.target
+                    && new_keys.contains(&(e.target.clone(), e.source.clone()));
+            }
+        }
+    }
+
+    // Deterministic Sugiyama-lite layered DAG layout.
+    let (canvas_width, canvas_height) = assign_layered_layout(&mut nodes, &edges);
+
+    // Build Hybrid capture-node group boxes.
+    let groups = if options.granularity == TopologyGranularity::Hybrid
+        && distinct_capture_nodes.len() >= 2
+    {
+        build_group_boxes(&nodes, &distinct_capture_nodes)
+    } else {
+        Vec::new()
+    };
+
+    TopologyGraph {
+        granularity: options.granularity,
+        nodes,
+        edges,
+        groups,
+        total_flows_considered,
+        filtered_noise_flows,
+        collapsed_node_count,
+        distinct_capture_nodes,
+        canvas_width,
+        canvas_height,
+    }
+}
+
+fn merge_edge_into(dst: &mut TopologyEdge, src: TopologyEdge) {
+    let mut proto_set: BTreeSet<String> = dst.protocols.iter().cloned().collect();
+    proto_set.extend(src.protocols);
+    dst.protocols = proto_set.into_iter().collect();
+
+    let mut fid_set: BTreeSet<FlowId> = dst.flow_ids.iter().copied().collect();
+    fid_set.extend(src.flow_ids);
+    dst.flow_ids = fid_set.into_iter().collect();
+    dst.flow_count = dst.flow_ids.len();
+
+    dst.request_count += src.request_count;
+    dst.packet_count += src.packet_count;
+    dst.total_bytes += src.total_bytes;
+    dst.error_count += src.error_count;
+    dst.warn_count += src.warn_count;
+    let denom = if dst.request_count > 0 {
+        dst.request_count
+    } else {
+        dst.flow_count.max(1)
+    };
+    dst.error_rate_pct = (dst.error_count as f64 / denom as f64) * 100.0;
+    dst.tcp_retransmissions += src.tcp_retransmissions;
+    dst.tcp_resets += src.tcp_resets;
+    dst.packet_drop_suspected |= src.packet_drop_suspected;
+    if severity_rank(src.severity) > severity_rank(dst.severity) {
+        dst.severity = src.severity;
+    }
+    dst.p95_ms = match (dst.p95_ms, src.p95_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    dst.p99_ms = match (dst.p99_ms, src.p99_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    dst.p50_ms = match (dst.p50_ms, src.p50_ms) {
+        (Some(a), Some(b)) => Some((a + b) * 0.5),
+        (a, b) => a.or(b),
+    };
+    dst.avg_ms = match (dst.avg_ms, src.avg_ms) {
+        (Some(a), Some(b)) => Some((a + b) * 0.5),
+        (a, b) => a.or(b),
+    };
+    let mut tids: BTreeSet<String> = dst.trace_ids.iter().cloned().collect();
+    tids.extend(src.trace_ids);
+    dst.trace_ids = tids.into_iter().collect();
+
+    let mut obs: BTreeSet<String> = dst.observed_on_nodes.iter().cloned().collect();
+    obs.extend(src.observed_on_nodes);
+    dst.observed_on_nodes = obs.into_iter().collect();
+}
+
+fn assign_layered_layout(nodes: &mut [TopologyNode], edges: &[TopologyEdge]) -> (f32, f32) {
+    if nodes.is_empty() {
+        return (PAD_X * 2.0 + NODE_W, PAD_Y * 2.0 + NODE_H);
+    }
+
+    let id_to_idx: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+
+    let n = nodes.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<usize> = vec![0; n];
+
+    for e in edges {
+        let (Some(&u), Some(&v)) = (
+            id_to_idx.get(e.source.as_str()),
+            id_to_idx.get(e.target.as_str()),
+        ) else {
+            continue;
+        };
+        if u == v || adj[u].contains(&v) {
+            continue;
+        }
+        adj[u].push(v);
+        rev_adj[v].push(u);
+        in_deg[v] += 1;
+    }
+
+    // Kahn-style topological pass with cycle breaking.
+    let mut layer: Vec<usize> = vec![0; n];
+    let mut visited: Vec<bool> = vec![false; n];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut rem_in = in_deg.clone();
+
+    let mut seeds: Vec<usize> = (0..n).filter(|&i| rem_in[i] == 0).collect();
+    seeds.sort_by(|&a, &b| {
+        let ka = matches!(nodes[a].kind, TopologyNodeKind::Client);
+        let kb = matches!(nodes[b].kind, TopologyNodeKind::Client);
+        kb.cmp(&ka).then_with(|| nodes[a].id.cmp(&nodes[b].id))
+    });
+    for s in seeds {
+        queue.push_back(s);
+    }
+
+    let mut processed = 0usize;
+    while processed < n {
+        let u = if let Some(u) = queue.pop_front() {
+            if visited[u] {
+                continue;
+            }
+            u
+        } else {
+            // Cycle detected: pick unvisited node with smallest remaining in-degree, highest out-degree.
+            let next = (0..n).filter(|&i| !visited[i]).min_by(|&a, &b| {
+                rem_in[a]
+                    .cmp(&rem_in[b])
+                    .then_with(|| adj[b].len().cmp(&adj[a].len()))
+                    .then_with(|| nodes[a].id.cmp(&nodes[b].id))
+            });
+            match next {
+                Some(idx) => idx,
+                None => break,
+            }
+        };
+        visited[u] = true;
+        processed += 1;
+        for &v in &adj[u] {
+            if !visited[v] {
+                layer[v] = layer[v].max(layer[u] + 1);
+                rem_in[v] = rem_in[v].saturating_sub(1);
+                if rem_in[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    let mut max_layer = layer.iter().copied().max().unwrap_or(0);
+    // Push sink infra nodes (Database / Cache / Queue) to the rightmost layer when max_layer >= 1.
+    if max_layer >= 1 {
+        for i in 0..n {
+            if adj[i].is_empty()
+                && matches!(
+                    nodes[i].kind,
+                    TopologyNodeKind::Database | TopologyNodeKind::Cache | TopologyNodeKind::Queue
+                )
+            {
+                layer[i] = max_layer;
+            }
+        }
+    } else if n > 1 && edges.iter().any(|e| e.source != e.target) {
+        max_layer = 1;
+    }
+
+    let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];
+    for (i, &l) in layer.iter().enumerate() {
+        nodes[i].layer = l;
+        layers[l].push(i);
+    }
+
+    // Initial deterministic order inside each layer.
+    for bucket in &mut layers {
+        bucket.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
+        for (pos, &idx) in bucket.iter().enumerate() {
+            nodes[idx].order_in_layer = pos;
+        }
+    }
+
+    // 2 passes of barycenter crossing minimization.
+    for _ in 0..2 {
+        // Forward sweep (by predecessors in earlier layers).
+        for l in 1..=max_layer {
+            let mut scored: Vec<(usize, f64)> = layers[l]
+                .iter()
+                .map(|&idx| {
+                    let preds: Vec<f64> = rev_adj[idx]
+                        .iter()
+                        .filter(|&&p| nodes[p].layer < l)
+                        .map(|&p| nodes[p].order_in_layer as f64)
+                        .collect();
+                    let bc = if preds.is_empty() {
+                        nodes[idx].order_in_layer as f64
+                    } else {
+                        preds.iter().sum::<f64>() / preds.len() as f64
+                    };
+                    (idx, bc)
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| nodes[a.0].id.cmp(&nodes[b.0].id))
+            });
+            layers[l] = scored.into_iter().map(|(i, _)| i).collect();
+            for (pos, &idx) in layers[l].iter().enumerate() {
+                nodes[idx].order_in_layer = pos;
+            }
+        }
+        // Backward sweep (by successors in later layers).
+        for l in (0..max_layer).rev() {
+            let mut scored: Vec<(usize, f64)> = layers[l]
+                .iter()
+                .map(|&idx| {
+                    let succs: Vec<f64> = adj[idx]
+                        .iter()
+                        .filter(|&&s| nodes[s].layer > l)
+                        .map(|&s| nodes[s].order_in_layer as f64)
+                        .collect();
+                    let bc = if succs.is_empty() {
+                        nodes[idx].order_in_layer as f64
+                    } else {
+                        succs.iter().sum::<f64>() / succs.len() as f64
+                    };
+                    (idx, bc)
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| nodes[a.0].id.cmp(&nodes[b.0].id))
+            });
+            layers[l] = scored.into_iter().map(|(i, _)| i).collect();
+            for (pos, &idx) in layers[l].iter().enumerate() {
+                nodes[idx].order_in_layer = pos;
+            }
+        }
+    }
+
+    let max_col_len = layers.iter().map(Vec::len).max().unwrap_or(1);
+    let total_col_h =
+        (max_col_len as f32) * NODE_H + ((max_col_len.saturating_sub(1)) as f32) * ROW_GAP;
+
+    for (l, bucket) in layers.iter().enumerate() {
+        let col_h =
+            (bucket.len() as f32) * NODE_H + ((bucket.len().saturating_sub(1)) as f32) * ROW_GAP;
+        let y_offset = (total_col_h - col_h) * 0.5;
+        let x = PAD_X + (l as f32) * (NODE_W + COL_GAP);
+        for (pos, &idx) in bucket.iter().enumerate() {
+            nodes[idx].x = x;
+            nodes[idx].y = PAD_Y + y_offset + (pos as f32) * (NODE_H + ROW_GAP);
+        }
+    }
+
+    let num_cols = max_layer + 1;
+    let canvas_width =
+        PAD_X * 2.0 + (num_cols as f32) * NODE_W + ((num_cols.saturating_sub(1)) as f32) * COL_GAP;
+    let canvas_height = PAD_Y * 2.0 + total_col_h;
+    (canvas_width, canvas_height)
+}
+
+fn build_group_boxes(
+    nodes: &[TopologyNode],
+    distinct_capture_nodes: &[String],
+) -> Vec<TopologyGroupBox> {
+    let mut boxes = Vec::new();
+    for cn in distinct_capture_nodes {
+        let members: Vec<&TopologyNode> = nodes
+            .iter()
+            .filter(|n| n.capture_node.as_deref() == Some(cn.as_str()))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let min_x = members.iter().map(|n| n.x).fold(f32::INFINITY, f32::min);
+        let min_y = members.iter().map(|n| n.y).fold(f32::INFINITY, f32::min);
+        let max_x = members
+            .iter()
+            .map(|n| n.x + NODE_W)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = members
+            .iter()
+            .map(|n| n.y + NODE_H)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        boxes.push(TopologyGroupBox {
+            capture_node: cn.clone(),
+            node_ids: members.iter().map(|n| n.id.clone()).collect(),
+            x: (min_x - GROUP_PAD).max(8.0),
+            y: (min_y - GROUP_HEADER_H - GROUP_PAD * 0.5).max(8.0),
+            width: (max_x - min_x) + GROUP_PAD * 2.0,
+            height: (max_y - min_y) + GROUP_HEADER_H + GROUP_PAD * 1.5,
+        });
+    }
+    boxes
+}
+
+fn is_noise_proto(proto: AppProto) -> bool {
+    matches!(
+        proto,
+        AppProto::Dns
+            | AppProto::Arp
+            | AppProto::Icmp
+            | AppProto::Icmpv6
+            | AppProto::Igmp
+            | AppProto::Lldp
+            | AppProto::Stp
+            | AppProto::Ospf
+            | AppProto::Bgp
+            | AppProto::Isis
+            | AppProto::Bfd
+            | AppProto::Vrrp
+            | AppProto::Eigrp
+            | AppProto::Pim
+    )
+}
+
+fn flow_matches_trace(
+    flow: &FlowChain,
+    extra: Option<&Vec<ProtocolTransaction>>,
+    trace_lower: &str,
+) -> bool {
+    if flow
+        .traces
+        .iter()
+        .any(|t| t.trace_id.to_ascii_lowercase().contains(trace_lower))
+    {
+        return true;
+    }
+    if let Some(txs) = extra {
+        for tx in txs {
+            if tx
+                .traces
+                .iter()
+                .any(|t| t.trace_id.to_ascii_lowercase().contains(trace_lower))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_txs_for_flow(
+    flow: &FlowChain,
+    extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+) -> Vec<ProtocolTransaction> {
+    if let Some(txs) = extra_txs.get(&flow.id) {
+        return txs.clone();
+    }
+    if !matches!(
+        flow.app_proto,
+        AppProto::Http1
+            | AppProto::Https
+            | AppProto::Grpc
+            | AppProto::WebSocket
+            | AppProto::Redis
+            | AppProto::MySql
+            | AppProto::Postgres
+            | AppProto::Kafka
+            | AppProto::Oracle
+            | AppProto::Sip
+    ) {
+        return Vec::new();
+    }
+    let streams = reassemble_flow_streams(flow);
+    let scheme = match flow.app_proto {
+        AppProto::Https => "https",
+        AppProto::Sip => "sip",
+        _ => "http",
+    };
+    let hint_h2 = matches!(flow.app_proto, AppProto::Grpc);
+    dissect_protocol_streams(&streams.outbound, &streams.inbound, scheme, hint_h2).transactions
+}
+
+fn scan_flow_metrics(flow: &FlowChain) -> (usize, u64, u32, u32, Option<f64>, u64, bool, bool) {
+    let mut pkt_count = 0usize;
+    let mut byte_count = 0u64;
+    let mut retrans = 0u32;
+    let mut resets = 0u32;
+    let mut tls_ms: Option<f64> = None;
+    let mut first_ts = flow.start_ns;
+    let mut saw_ts = false;
+    let mut saw_syn = false;
+    let mut saw_inbound = false;
+
+    for stage in &flow.stages {
+        if matches!(stage.kind, StageKind::TlsHandshake) {
+            let ms = stage.duration_ms();
+            tls_ms = Some(tls_ms.map_or(ms, |p| p + ms));
+        }
+        for pkt in &stage.packets {
+            pkt_count += 1;
+            byte_count += u64::from(pkt.wire_len);
+            if !saw_ts {
+                first_ts = pkt.timestamp_ns;
+                saw_ts = true;
+            }
+            if pkt.direction == Direction::Outbound && pkt.summary.contains("[SYN]") {
+                saw_syn = true;
+            }
+            if pkt.direction == Direction::Inbound {
+                saw_inbound = true;
+            }
+            let has_retrans_field = pkt.layers.iter().any(|l| {
+                l.fields.iter().any(|f| {
+                    f.name == "TCP Analysis"
+                        && f.value.to_ascii_lowercase().contains("retransmission")
+                })
+            });
+            if pkt.direction == Direction::Retransmission
+                || pkt.summary.contains("Retrans")
+                || pkt.summary.contains("[RETRANS]")
+                || has_retrans_field
+            {
+                retrans += 1;
+            }
+            if pkt.summary.contains("RST") {
+                resets += 1;
+            }
+        }
+    }
+    (
+        pkt_count,
+        byte_count,
+        retrans,
+        resets,
+        tls_ms,
+        first_ts,
+        saw_syn,
+        saw_inbound,
+    )
+}
+
+fn calibrate_ts(
+    capture_node: Option<&str>,
+    ts_ns: u64,
+    offsets: Option<&HashMap<String, i64>>,
+) -> u64 {
+    let (Some(offsets), Some(node)) = (offsets, capture_node) else {
+        return ts_ns;
+    };
+    let Some(&offset_ns) = offsets.get(node) else {
+        return ts_ns;
+    };
+    crate::engine::apply_clock_offset_ns(ts_ns, offset_ns)
+}
+
+#[derive(Default)]
+struct TopoServiceDir {
+    endpoint_to_service: HashMap<String, String>,
+    ip_to_services: HashMap<String, BTreeSet<String>>,
+}
+
+impl TopoServiceDir {
+    fn learn(flows: &[FlowChain], extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>) -> Self {
+        let mut dir = Self::default();
+        for flow in flows {
+            let server_ep = flow.key.server.to_string();
+            let client_ip = flow.key.client.ip.to_string();
+
+            if is_meaningful_name(&flow.service_name) {
+                dir.endpoint_to_service
+                    .entry(server_ep.clone())
+                    .or_insert_with(|| strip_port(&flow.service_name).to_string());
+            }
+
+            let all_traces = flow.traces.iter().chain(
+                extra_txs
+                    .get(&flow.id)
+                    .into_iter()
+                    .flat_map(|txs| txs.iter().flat_map(|tx| tx.traces.iter())),
+            );
+            for trace in all_traces {
+                if let Some(ref psvc) = trace.parent_service
+                    && is_meaningful_name(psvc)
+                {
+                    dir.ip_to_services
+                        .entry(client_ip.clone())
+                        .or_default()
+                        .insert(psvc.clone());
+                }
+                if let Some(target_svc) = parse_sw8_target(trace) {
+                    dir.endpoint_to_service
+                        .entry(server_ep.clone())
+                        .or_insert(target_svc);
+                }
+            }
+        }
+        dir
+    }
+
+    fn single_service_for_ip(&self, ip: &str) -> Option<String> {
+        let svcs = self.ip_to_services.get(ip)?;
+        if svcs.len() == 1 {
+            svcs.iter().next().cloned()
+        } else {
+            None
+        }
+    }
+}
+
+fn resolve_caller_node(
+    flow: &FlowChain,
+    trace: Option<&TraceContext>,
+    dir: &TopoServiceDir,
+) -> (String, String, Option<TopologyNodeKind>) {
+    if let Some(tr) = trace
+        && let Some(ref psvc) = tr.parent_service
+        && is_meaningful_name(psvc)
+    {
+        return (format!("svc:{psvc}"), psvc.clone(), gateway_hint(psvc));
+    }
+    let client_ip = flow.key.client.ip.to_string();
+    if let Some(svc) = dir.single_service_for_ip(&client_ip) {
+        return (format!("svc:{svc}"), svc.clone(), gateway_hint(&svc));
+    }
+    if let Some(ref proc) = flow.process
+        && !proc.name.trim().is_empty()
+    {
+        let pname = proc.name.trim();
+        return (
+            format!("proc:{pname}"),
+            pname.to_string(),
+            gateway_hint(pname),
+        );
+    }
+    (client_ip.clone(), client_ip, None)
+}
+
+fn resolve_callee_node(
+    flow: &FlowChain,
+    trace: Option<&TraceContext>,
+    dir: &TopoServiceDir,
+    server_port: u16,
+) -> (String, String, Option<TopologyNodeKind>) {
+    let server_ep = flow.key.server.to_string();
+    let server_ip = flow.key.server.ip.to_string();
+
+    if let Some(tr) = trace
+        && let Some(svc) = parse_sw8_target(tr)
+    {
+        let hint = infra_kind_for_proto(flow.app_proto).or_else(|| gateway_hint(&svc));
+        return (format!("svc:{svc}"), svc, hint);
+    }
+    if let Some(svc) = dir.endpoint_to_service.get(&server_ep) {
+        let hint = infra_kind_for_proto(flow.app_proto).or_else(|| gateway_hint(svc));
+        return (format!("svc:{svc}"), svc.clone(), hint);
+    }
+    if is_meaningful_name(&flow.service_name) {
+        let svc = strip_port(&flow.service_name).to_string();
+        let hint = infra_kind_for_proto(flow.app_proto).or_else(|| gateway_hint(&svc));
+        return (format!("svc:{svc}"), svc, hint);
+    }
+    if let Some(infra) = infra_kind_for_proto(flow.app_proto) {
+        let label = format!("{} ({server_ip}:{server_port})", flow.app_proto.label());
+        return (
+            format!("infra:{server_ip}:{server_port}"),
+            label,
+            Some(infra),
+        );
+    }
+    let label = if server_port > 0 {
+        format!("{server_ip}:{server_port}")
+    } else {
+        server_ip.clone()
+    };
+    (label.clone(), label, None)
+}
+
+fn infra_kind_for_proto(proto: AppProto) -> Option<TopologyNodeKind> {
+    match proto {
+        AppProto::MySql | AppProto::Postgres | AppProto::Oracle => Some(TopologyNodeKind::Database),
+        AppProto::Redis => Some(TopologyNodeKind::Cache),
+        AppProto::Kafka => Some(TopologyNodeKind::Queue),
+        AppProto::Dns => Some(TopologyNodeKind::Dns),
+        _ => None,
+    }
+}
+
+fn gateway_hint(name: &str) -> Option<TopologyNodeKind> {
+    let lower = name.to_ascii_lowercase();
+    if [
+        "gateway", "nginx", "envoy", "ingress", "proxy", "traefik", "haproxy",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        Some(TopologyNodeKind::Gateway)
+    } else {
+        None
+    }
+}
+
+fn classify_node_kind(
+    hint: Option<TopologyNodeKind>,
+    label: &str,
+    ips: &[String],
+    inbound_flows: usize,
+    outbound_flows: usize,
+) -> TopologyNodeKind {
+    if let Some(h) = hint {
+        return h;
+    }
+    if let Some(gw) = gateway_hint(label) {
+        return gw;
+    }
+    if inbound_flows == 0 && outbound_flows > 0 {
+        return TopologyNodeKind::Client;
+    }
+    if !ips.is_empty() && !is_meaningful_name(label) && ips.iter().all(|ip| is_public_ip_str(ip)) {
+        return TopologyNodeKind::External;
+    }
+    TopologyNodeKind::Service
+}
+
+fn is_public_ip_str(s: &str) -> bool {
+    let Ok(ip) = s.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast())
+        }
+        IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()),
+    }
+}
+
+fn strip_port(addr: &str) -> &str {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((v6, _)) = rest.split_once(']')
+    {
+        return v6;
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return host;
+    }
+    trimmed
+}
+
+fn is_meaningful_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return false;
+    }
+    let host = strip_port(trimmed);
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "localhost"
+            | "unknown"
+            | "tcp"
+            | "udp"
+            | "http"
+            | "http/1.1"
+            | "http/2"
+            | "https"
+            | "tls"
+            | "other"
+            | "-"
+    )
+}
+
+fn parse_sw8_target(trace: &TraceContext) -> Option<String> {
+    if trace.format != TraceFormat::SkyWalkingSw8 {
+        return None;
+    }
+    let parts: Vec<&str> = trace.raw_value.trim().split('-').collect();
+    if parts.len() != 8 {
+        return None;
+    }
+    let decoded = decode_b64_utf8(parts[7])?;
+    let host = strip_port(decoded.trim());
+    is_meaningful_name(host).then(|| host.to_string())
+}
+
+fn decode_b64_utf8(input: &str) -> Option<String> {
+    let cleaned = input.trim().trim_end_matches('=');
+    if cleaned.is_empty() {
+        return Some(String::new());
+    }
+    let mut bytes = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in cleaned.bytes() {
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn percentile(sorted: &[f64], q: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if sorted.len() == 1 {
+        return Some(sorted[0]);
+    }
+    let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+    sorted.get(idx.min(sorted.len() - 1)).copied()
+}
+
+fn severity_rank(s: Severity) -> u8 {
+    match s {
+        Severity::Error => 2,
+        Severity::Warn => 1,
+        Severity::Ok => 0,
+    }
+}
+
+fn severity_str(s: Severity) -> &'static str {
+    match s {
+        Severity::Error => "error",
+        Severity::Warn => "warn",
+        Severity::Ok => "ok",
+    }
+}
+
+fn mermaid_escape(s: &str) -> String {
+    s.replace('"', "'").replace('\n', " ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use wirefin_core::{
+        DecodedPacket, Endpoint, FlowStage, LinkType, PacketId, ProcessInfo, StageId,
+        TransportProto,
+    };
+
+    fn make_flow(
+        id: u64,
+        client_ip: [u8; 4],
+        client_port: u16,
+        server_ip: [u8; 4],
+        server_port: u16,
+        proto: AppProto,
+        service_name: &str,
+        start_ns: u64,
+        dur_ns: u64,
+        severity: Severity,
+        capture_node: Option<&str>,
+    ) -> FlowChain {
+        let end_ns = start_ns + dur_ns;
+        let pkt_out = DecodedPacket {
+            id: PacketId(id * 10 + 1),
+            frame_no: id * 10 + 1,
+            timestamp_ns: start_ns,
+            link_type: LinkType::Ethernet,
+            rel_ns: 0,
+            delta_prev_ns: 0,
+            wire_len: 120,
+            direction: Direction::Outbound,
+            summary: "[SYN]".to_string(),
+            pair_id: None,
+            layers: Vec::new(),
+            payload_preview: None,
+            curl: None,
+            raw_bytes: Arc::from([]),
+            capture_node: capture_node.map(str::to_string),
+        };
+        let pkt_in = DecodedPacket {
+            id: PacketId(id * 10 + 2),
+            frame_no: id * 10 + 2,
+            timestamp_ns: end_ns,
+            link_type: LinkType::Ethernet,
+            rel_ns: dur_ns,
+            delta_prev_ns: dur_ns,
+            wire_len: 240,
+            direction: Direction::Inbound,
+            summary: if severity == Severity::Error {
+                "HTTP 500 [RST]".to_string()
+            } else {
+                "OK".to_string()
+            },
+            pair_id: None,
+            layers: Vec::new(),
+            payload_preview: None,
+            curl: None,
+            raw_bytes: Arc::from([]),
+            capture_node: capture_node.map(str::to_string),
+        };
+        FlowChain {
+            id: FlowId(id),
+            key: FlowKey {
+                proto: if proto == AppProto::Dns {
+                    TransportProto::Udp
+                } else {
+                    TransportProto::Tcp
+                },
+                client: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::from(client_ip)),
+                    port: client_port,
+                },
+                server: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::from(server_ip)),
+                    port: server_port,
+                },
+            },
+            app_proto: proto,
+            service_name: service_name.to_string(),
+            title: format!("{} {}", proto.label(), service_name),
+            start_ns,
+            end_ns,
+            severity,
+            flag_text: None,
+            process: None,
+            stages: vec![FlowStage {
+                id: StageId(1),
+                kind: StageKind::DataTransfer,
+                title: "Exchange".to_string(),
+                start_ns,
+                end_ns,
+                packets: vec![pkt_out, pkt_in],
+                break_event: None,
+            }],
+            ai_summary: String::new(),
+            traces: Vec::new(),
+            capture_node: capture_node.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn service_topology_builds_layers_and_kinds() {
+        let mut f_gw_order = make_flow(
+            1,
+            [10, 0, 0, 1],
+            50001,
+            [10, 0, 0, 2],
+            8080,
+            AppProto::Http1,
+            "order-service",
+            1_000_000,
+            20_000_000,
+            Severity::Ok,
+            None,
+        );
+        f_gw_order.process = Some(ProcessInfo {
+            pid: 100,
+            name: "api-gateway".to_string(),
+            exe_path: None,
+        });
+        f_gw_order.traces.push(TraceContext {
+            trace_id: "trace-abc".to_string(),
+            span_id: Some("s1".to_string()),
+            parent_span_id: None,
+            sampled: Some(true),
+            format: TraceFormat::W3c,
+            trace_state: None,
+            parent_service: Some("api-gateway".to_string()),
+            parent_endpoint: None,
+            source_header: "traceparent".to_string(),
+            raw_value: String::new(),
+        });
+
+        let mut f_order_db = make_flow(
+            2,
+            [10, 0, 0, 2],
+            50002,
+            [10, 0, 0, 10],
+            3306,
+            AppProto::MySql,
+            "10.0.0.10",
+            5_000_000,
+            120_000_000,
+            Severity::Warn,
+            None,
+        );
+        f_order_db.process = Some(ProcessInfo {
+            pid: 200,
+            name: "order-service".to_string(),
+            exe_path: None,
+        });
+        f_order_db.traces.push(TraceContext {
+            trace_id: "trace-abc".to_string(),
+            span_id: Some("s2".to_string()),
+            parent_span_id: Some("s1".to_string()),
+            sampled: Some(true),
+            format: TraceFormat::W3c,
+            trace_state: None,
+            parent_service: Some("order-service".to_string()),
+            parent_endpoint: None,
+            source_header: "traceparent".to_string(),
+            raw_value: String::new(),
+        });
+
+        let f_dns = make_flow(
+            3,
+            [10, 0, 0, 1],
+            53001,
+            [8, 8, 8, 8],
+            53,
+            AppProto::Dns,
+            "8.8.8.8",
+            0,
+            10_000_000,
+            Severity::Ok,
+            None,
+        );
+
+        let graph = build_service_topology(
+            &[f_gw_order, f_order_db, f_dns],
+            &HashMap::new(),
+            &TopologyOptions::default(),
+        );
+        assert_eq!(graph.filtered_noise_flows, 1);
+        assert_eq!(graph.total_flows_considered, 2);
+        assert_eq!(graph.nodes.len(), 3);
+        assert_eq!(graph.edges.len(), 2);
+
+        let gw = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "api-gateway")
+            .unwrap();
+        assert_eq!(gw.kind, TopologyNodeKind::Gateway);
+        assert_eq!(gw.layer, 0);
+
+        let db = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == TopologyNodeKind::Database)
+            .unwrap();
+        assert!(db.label.contains("MySQL"));
+        assert!(db.layer >= 2);
+        assert!(graph.to_mermaid().contains("flowchart LR"));
+        assert!(graph.to_text_report().contains("api-gateway"));
+    }
+
+    #[test]
+    fn hybrid_mode_emits_group_boxes_and_dual_vantage_transit() {
+        let f1 = make_flow(
+            1,
+            [10, 0, 0, 1],
+            51000,
+            [10, 0, 0, 2],
+            8080,
+            AppProto::Http1,
+            "order-svc",
+            1_000_000,
+            10_000_000,
+            Severity::Ok,
+            Some("gw-01"),
+        );
+        let f2 = make_flow(
+            2,
+            [10, 0, 0, 1],
+            51000,
+            [10, 0, 0, 2],
+            8080,
+            AppProto::Http1,
+            "order-svc",
+            4_000_000, // 3ms transit delta
+            10_000_000,
+            Severity::Ok,
+            Some("order-02"),
+        );
+
+        let opts = TopologyOptions {
+            granularity: TopologyGranularity::Hybrid,
+            ..Default::default()
+        };
+        let graph = build_service_topology(&[f1, f2], &HashMap::new(), &opts);
+        assert_eq!(graph.distinct_capture_nodes, vec!["gw-01", "order-02"]);
+        assert!(!graph.groups.is_empty());
+        assert_eq!(graph.edges.len(), 1);
+        let transit = graph.edges[0].net_transit_ms.expect("transit ms");
+        assert!((transit - 3.0).abs() < 0.01);
+        assert!(graph.to_mermaid().contains("subgraph"));
+    }
+
+    #[test]
+    fn anti_hairball_collapses_excess_nodes_and_only_anomalies_filters() {
+        let mut flows = Vec::new();
+        for i in 1..=10u64 {
+            flows.push(make_flow(
+                i,
+                [10, 0, 0, i as u8],
+                50000 + i as u16,
+                [10, 0, 1, 1],
+                8080,
+                AppProto::Http1,
+                "core-api",
+                i * 1_000_000,
+                if i == 1 { 600_000_000 } else { 5_000_000 },
+                if i == 1 {
+                    Severity::Error
+                } else {
+                    Severity::Ok
+                },
+                None,
+            ));
+        }
+
+        let folded = build_service_topology(
+            &flows,
+            &HashMap::new(),
+            &TopologyOptions {
+                max_nodes: 5,
+                ..Default::default()
+            },
+        );
+        assert!(folded.nodes.len() <= 5);
+        assert!(folded.collapsed_node_count >= 1);
+        assert!(folded.nodes.iter().any(|n| n.id == COLLAPSED_NODE_ID));
+
+        let anom = build_service_topology(
+            &flows,
+            &HashMap::new(),
+            &TopologyOptions {
+                only_anomalies: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(anom.edges.len(), 1);
+        assert_eq!(anom.nodes.len(), 2);
+        assert_eq!(anom.edges[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn host_mode_and_trace_filter_work() {
+        let mut f1 = make_flow(
+            1,
+            [10, 0, 0, 1],
+            50001,
+            [10, 0, 0, 2],
+            80,
+            AppProto::Http1,
+            "web.local",
+            0,
+            5_000_000,
+            Severity::Ok,
+            None,
+        );
+        f1.traces.push(TraceContext {
+            trace_id: "tid-match".to_string(),
+            span_id: None,
+            parent_span_id: None,
+            sampled: None,
+            format: TraceFormat::RequestId,
+            trace_state: None,
+            parent_service: None,
+            parent_endpoint: None,
+            source_header: "x-request-id".to_string(),
+            raw_value: String::new(),
+        });
+        let f2 = make_flow(
+            2,
+            [10, 0, 0, 3],
+            50002,
+            [10, 0, 0, 4],
+            80,
+            AppProto::Http1,
+            "other.local",
+            0,
+            5_000_000,
+            Severity::Ok,
+            None,
+        );
+
+        let graph = build_service_topology(
+            &[f1, f2],
+            &HashMap::new(),
+            &TopologyOptions {
+                granularity: TopologyGranularity::Host,
+                trace_id: Some("tid-match".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(graph.total_flows_considered, 1);
+        assert!(graph.nodes.iter().any(|n| n.label == "10.0.0.1"));
+        assert!(graph.nodes.iter().any(|n| n.label == "10.0.0.2"));
+    }
+}

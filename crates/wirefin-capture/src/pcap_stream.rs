@@ -138,6 +138,7 @@ pub struct StreamingPcapReader<R: Read> {
     reader: R,
     next_id: u64,
     iface_label: Option<String>,
+    capture_node: Option<String>,
     format: StreamFormat,
     pending_keylogs: Vec<String>,
 }
@@ -149,9 +150,16 @@ impl<R: Read> StreamingPcapReader<R> {
             reader,
             next_id: start_packet_id,
             iface_label,
+            capture_node: None,
             format: StreamFormat::Uninitialized,
             pending_keylogs: Vec::new(),
         }
+    }
+
+    /// Tags every emitted [`RawPacket`] with the given multi-node capture vantage label.
+    pub fn with_capture_node(mut self, capture_node: Option<String>) -> Self {
+        self.capture_node = capture_node;
+        self
     }
 
     /// Drains any TLS keylog lines extracted from PCAPNG Decryption Secrets Blocks (DSB).
@@ -305,6 +313,7 @@ impl<R: Read> StreamingPcapReader<R> {
             data: Arc::from(payload),
             process: None,
             iface: self.iface_label.clone(),
+            capture_node: self.capture_node.clone(),
         }))
     }
 
@@ -464,6 +473,7 @@ impl<R: Read> StreamingPcapReader<R> {
                         data: payload,
                         process: None,
                         iface: self.iface_label.clone(),
+                        capture_node: self.capture_node.clone(),
                     }));
                 }
                 BLOCK_TYPE_SPB => {
@@ -505,6 +515,7 @@ impl<R: Read> StreamingPcapReader<R> {
                         data: payload,
                         process: None,
                         iface: self.iface_label.clone(),
+                        capture_node: self.capture_node.clone(),
                     }));
                 }
                 BLOCK_TYPE_DSB => {

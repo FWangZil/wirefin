@@ -9,7 +9,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wirefin_core::{CoreError, RawPacket};
 
@@ -242,6 +242,11 @@ pub struct RemoteProbeResult {
     pub can_sudo_nopasswd: bool,
     pub interfaces: Vec<InterfaceInfo>,
     pub ebpf: RemoteEbpfCapability,
+    /// Remote Unix wall-clock timestamp in milliseconds captured during probe (if available).
+    pub remote_epoch_ms: Option<i64>,
+    /// Estimated clock offset in milliseconds (`local_mid_ms - remote_epoch_ms`).
+    /// Add `clock_offset_ms * 1_000_000` to remote raw timestamps to align onto local wall-clock.
+    pub clock_offset_ms: Option<i64>,
 }
 
 /// Active streaming handle returned by [`RemoteExecTransport::spawn_capture_stream`].
@@ -328,6 +333,7 @@ pub fn validate_remote_iface(iface: &str) -> Result<&str, CoreError> {
 pub fn build_remote_probe_command() -> String {
     [
         "printf 'WF_HOST:%s\\n' \"$(hostname 2>/dev/null || uname -n)\"",
+        "WF_MS=$(date +%s%3N 2>/dev/null); case \"$WF_MS\" in *[!0-9]*|\"\") WF_MS=\"$(date +%s 2>/dev/null)000\" ;; esac; printf 'WF_EPOCH_MS:%s\\n' \"$WF_MS\"",
         "printf 'WF_OS:%s %s\\n' \"$(uname -s 2>/dev/null)\" \"$(uname -r 2>/dev/null)\"",
         "printf 'WF_ARCH:%s\\n' \"$(uname -m 2>/dev/null)\"",
         "printf 'WF_KERNEL:%s\\n' \"$(uname -r 2>/dev/null)\"",
@@ -362,6 +368,7 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
     let mut tcpdump_path = String::new();
     let mut dumpcap_path = String::new();
     let mut can_sudo_nopasswd = false;
+    let mut remote_epoch_ms: Option<i64> = None;
 
     let mut section: Option<&str> = None;
     let mut ip_link_lines = Vec::new();
@@ -408,6 +415,8 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
 
         if let Some(val) = trimmed.strip_prefix("WF_HOST:") {
             hostname = val.trim().to_string();
+        } else if let Some(val) = trimmed.strip_prefix("WF_EPOCH_MS:") {
+            remote_epoch_ms = val.trim().parse::<i64>().ok();
         } else if let Some(val) = trimmed.strip_prefix("WF_OS:") {
             os_hint = val.trim().to_string();
         } else if let Some(val) = trimmed.strip_prefix("WF_ARCH:") {
@@ -633,7 +642,16 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
         can_sudo_nopasswd,
         interfaces,
         ebpf,
+        remote_epoch_ms,
+        clock_offset_ms: None,
     }
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Probes a remote host over the provided transport.
@@ -643,8 +661,17 @@ pub fn probe_remote_host(
     auth: &SshRuntimeAuth,
 ) -> Result<RemoteProbeResult, CoreError> {
     let cmd = build_remote_probe_command();
+    let local_before_ms = current_epoch_ms();
     let (code, stdout, stderr) = transport.exec_once(target, auth, &cmd, PROBE_TIMEOUT)?;
-    let result = parse_remote_probe_output(&stdout);
+    let local_after_ms = current_epoch_ms();
+    let mut result = parse_remote_probe_output(&stdout);
+    if let Some(remote_ms) = result.remote_epoch_ms
+        && local_before_ms > 0
+        && local_after_ms >= local_before_ms
+    {
+        let local_mid_ms = local_before_ms + (local_after_ms - local_before_ms) / 2;
+        result.clock_offset_ms = Some(local_mid_ms - remote_ms);
+    }
     if code != 0 && result.hostname.is_empty() && result.interfaces.is_empty() {
         let msg = if stderr.trim().is_empty() {
             format!("remote probe exited with status {code}")
@@ -762,6 +789,7 @@ impl Read for CountingReader {
 /// Live `PacketSource` backed by a streaming remote SSH capture command.
 pub struct RemotePacketSource {
     name: String,
+    node_label: Option<String>,
     transport: Arc<dyn RemoteExecTransport>,
     config: RemoteCaptureConfig,
     auth: SshRuntimeAuth,
@@ -783,9 +811,11 @@ impl RemotePacketSource {
         config: RemoteCaptureConfig,
         auth: SshRuntimeAuth,
     ) -> Self {
-        let name = format!("ssh:{}:{}", config.target.effective_label(), config.iface);
+        let effective = config.target.effective_label();
+        let name = format!("ssh:{effective}:{}", config.iface);
         Self {
             name,
+            node_label: (!effective.is_empty()).then_some(effective),
             transport,
             config,
             auth,
@@ -800,6 +830,17 @@ impl RemotePacketSource {
             stop_fn: None,
             reader_thread: None,
         }
+    }
+
+    /// Overrides the multi-node capture vantage label stamped on every emitted packet.
+    pub fn with_node_label(mut self, node_label: Option<String>) -> Self {
+        self.node_label = node_label;
+        self
+    }
+
+    /// Returns the multi-node capture vantage label stamped on packets from this source.
+    pub fn node_label(&self) -> Option<&str> {
+        self.node_label.as_deref()
     }
 
     /// Returns exact cumulative bytes received over the remote SSH capture stream.
@@ -976,6 +1017,7 @@ impl PacketSource for RemotePacketSource {
             self.config.target.effective_label(),
             self.config.iface
         ));
+        let capture_node = self.node_label.clone();
         let stderr_tail = stream.stderr_tail;
         self.bytes_received.store(0, Ordering::Relaxed);
         let bytes_counter = Arc::clone(&self.bytes_received);
@@ -993,7 +1035,8 @@ impl PacketSource for RemotePacketSource {
         let handle = thread::Builder::new()
             .name("wirefin-ssh-capture".to_string())
             .spawn(move || {
-                let mut pcap = StreamingPcapReader::new(reader, 1, iface_label);
+                let mut pcap = StreamingPcapReader::new(reader, 1, iface_label)
+                    .with_capture_node(capture_node);
                 let mut count: u64 = 0;
 
                 let drain_dsb_keylogs = |pcap: &mut StreamingPcapReader<Box<dyn Read + Send>>| {

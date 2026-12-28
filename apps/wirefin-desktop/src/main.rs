@@ -17,6 +17,7 @@ mod sslkeylog;
 mod stats;
 mod tcp_trend;
 mod tls_decrypt;
+mod topology_view;
 mod ui_kit;
 mod ui_tokens;
 mod updater;

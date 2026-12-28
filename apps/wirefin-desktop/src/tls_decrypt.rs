@@ -1481,6 +1481,7 @@ mod tests {
             raw_bytes: Arc::from(raw),
             payload_preview: None,
             curl: None,
+            capture_node: None,
         };
 
         let flow = FlowChain {
@@ -1520,6 +1521,7 @@ mod tests {
             }],
             ai_summary: String::new(),
             traces: Vec::new(),
+            capture_node: None,
         };
 
         let res = decrypt_flow_tlcp_with_sm2_keys(&flow, &[("*:443".to_string(), &sm2_key)])

@@ -16,6 +16,20 @@ const DSB_SECRETS_TYPE_TLS_KEYLOG: u32 = 0x544C_534B;
 const PCAPNG_BLOCK_WIREFIN_PROC: u32 = 0x4000_0BAD;
 /// Private Enterprise Number placeholder used to tag Wirefin's custom block payload.
 const WIREFIN_PEN_MAGIC: u32 = 0x5746_494E; // "WFIN"
+/// Private Enterprise Number tag for Wirefin capture node attribution custom block.
+const WIREFIN_NODE_PEN_MAGIC: u32 = 0x5746_4E44; // "WFND"
+
+/// Stamps every packet in `packets` with `capture_node = Some(node)` (useful when merging
+/// multiple offline `.pcap` / `.pcapng` files as distinct capture nodes).
+pub fn tag_packets_with_node(packets: &mut [RawPacket], node: impl Into<String>) {
+    let label = node.into();
+    if label.trim().is_empty() {
+        return;
+    }
+    for pkt in packets {
+        pkt.capture_node = Some(label.clone());
+    }
+}
 
 /// Parsed capture payload containing raw packets plus any embedded TLS/TLCP KeyLog secrets
 /// extracted from PCAPNG Decryption Secrets Blocks (`0x0000000A`).
@@ -132,6 +146,7 @@ fn read_pcap(bytes: &[u8], le: bool, nanos: bool) -> Result<Vec<RawPacket>, Core
             data: Arc::from(&bytes[pos..pos + incl_len]),
             process: None,
             iface: None,
+            capture_node: None,
         });
         next_id += 1;
         pos += incl_len;
@@ -145,6 +160,7 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
     let mut le = true;
     let mut interfaces: Vec<(LinkType, u64, u64, i64)> = Vec::new(); // (link_type, ts_num_ns, ts_den, ts_offset_s)
     let mut pending_proc: Option<ProcessInfo> = None;
+    let mut pending_node: Option<String> = None;
     let mut out = Vec::new();
     let mut tls_keylog_secrets = Vec::new();
     let mut next_id = 1u64;
@@ -190,7 +206,11 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                 }
             }
             PCAPNG_BLOCK_WIREFIN_PROC => {
-                pending_proc = parse_wirefin_proc_block(body);
+                if let Some(proc) = parse_wirefin_proc_block(body) {
+                    pending_proc = Some(proc);
+                } else if let Some(node) = parse_wirefin_node_block(body) {
+                    pending_node = Some(node);
+                }
             }
             PCAPNG_BLOCK_DSB => {
                 if body.len() >= 8 {
@@ -224,6 +244,7 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                     data: Arc::from(&body[4..4 + cap_len]),
                     process: pending_proc.take(),
                     iface: None,
+                    capture_node: pending_node.take(),
                 });
                 next_id += 1;
             }
@@ -266,6 +287,7 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                     data: Arc::from(&body[20..20 + cap_len]),
                     process: pending_proc.take(),
                     iface: None,
+                    capture_node: pending_node.take(),
                 });
                 next_id += 1;
             }
@@ -353,6 +375,22 @@ fn parse_wirefin_proc_block(body: &[u8]) -> Option<ProcessInfo> {
     })
 }
 
+fn parse_wirefin_node_block(body: &[u8]) -> Option<String> {
+    // Layout: [PEN magic "WFND" u32 LE][name_len u16 LE][name UTF-8 bytes]
+    if body.len() < 6 {
+        return None;
+    }
+    let pen = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    if pen != WIREFIN_NODE_PEN_MAGIC {
+        return None;
+    }
+    let name_len = u16::from_le_bytes([body[4], body[5]]) as usize;
+    if 6 + name_len > body.len() || name_len == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&body[6..6 + name_len]).into_owned())
+}
+
 /// Writes packets into standard `.pcapng` (nanosecond resolution) while embedding
 /// Wirefin `ProcessInfo` custom blocks so Wireshark remains compatible and Wirefin
 /// preserves process attribution on reload.
@@ -428,6 +466,19 @@ pub fn write_pcapng_with_dsb(packets: &[RawPacket], tls_keylog: Option<&str>) ->
             pbody.extend_from_slice(&name_bytes[..name_len]);
             pad_to_4(&mut pbody);
             push_block(&mut buf, PCAPNG_BLOCK_WIREFIN_PROC, &pbody);
+        }
+
+        if let Some(ref node) = pkt.capture_node
+            && !node.is_empty()
+        {
+            let name_bytes = node.as_bytes();
+            let name_len = name_bytes.len().min(u16::MAX as usize);
+            let mut nbody = Vec::with_capacity(6 + name_len);
+            nbody.extend_from_slice(&WIREFIN_NODE_PEN_MAGIC.to_le_bytes());
+            nbody.extend_from_slice(&(name_len as u16).to_le_bytes());
+            nbody.extend_from_slice(&name_bytes[..name_len]);
+            pad_to_4(&mut nbody);
+            push_block(&mut buf, PCAPNG_BLOCK_WIREFIN_PROC, &nbody);
         }
 
         let mut epb_body = Vec::with_capacity(20 + pkt.data.len() + 4);

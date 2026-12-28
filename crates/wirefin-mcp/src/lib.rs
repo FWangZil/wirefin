@@ -69,6 +69,7 @@ mod tests {
             data: Arc::from(frame),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 
@@ -119,9 +120,9 @@ mod tests {
         let list = srv
             .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list replies");
-        assert_eq!(READONLY_TOOL_NAMES.len(), 14);
+        assert_eq!(READONLY_TOOL_NAMES.len(), 15);
         assert_eq!(LIVE_CAPTURE_TOOL_NAMES.len(), 4);
-        assert_eq!(TOOL_NAMES.len(), 18);
+        assert_eq!(TOOL_NAMES.len(), 19);
         for name in TOOL_NAMES {
             assert!(list.contains(name), "missing tool {name}");
         }
@@ -908,6 +909,7 @@ mod tests {
                     data: Arc::from(frame),
                     process: None,
                     iface: None,
+                    capture_node: None,
                 }
             };
 
@@ -1059,6 +1061,7 @@ mod tests {
             link_type: wirefin_core::LinkType::Ethernet,
             iface: None,
             process: None,
+            capture_node: None,
         };
         let flows = wirefin_analyzer::analyze_packets(&[
             mk_raw(1, ospf_frame, 1_000_000),
@@ -1327,5 +1330,84 @@ mod tests {
             .unwrap();
         assert!(!hex_raw_reasm.contains("[redacted]"));
         assert!(hex_ascii(&hex_raw_reasm).contains("super-secret-token"));
+    }
+
+    #[test]
+    fn service_topology_tool_json_mermaid_and_list_flows_node_filter() {
+        let base_ts = 1_700_000_000_000_000_000u64;
+        let mut p1 = make_eth_ipv4_tcp(
+            1,
+            base_ts,
+            [10, 0, 0, 1],
+            [10, 0, 1, 10],
+            50001,
+            80,
+            1,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            b"GET /api/orders?token=secret-tok-1 HTTP/1.1\r\nHost: orders.internal\r\n\r\n",
+        );
+        p1.capture_node = Some("gw-01".to_string());
+        let mut p2 = make_eth_ipv4_tcp(
+            2,
+            base_ts + 25_000_000,
+            [10, 0, 1, 10],
+            [10, 0, 0, 1],
+            80,
+            50001,
+            1,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        p2.capture_node = Some("gw-01".to_string());
+        let mut p3 = make_eth_ipv4_tcp(
+            3,
+            base_ts + 1_000_000,
+            [10, 0, 0, 2],
+            [10, 0, 1, 20],
+            50002,
+            80,
+            1,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            b"GET /health HTTP/1.1\r\nHost: billing.internal\r\n\r\n",
+        );
+        p3.capture_node = Some("bill-02".to_string());
+
+        let mut srv = McpServer::new();
+        srv.load_packets("multi", &[p1, p2, p3]);
+
+        // list_flows node filter
+        let filtered = srv
+            .call_tool_direct("list_flows", r#"{"node":"gw-01"}"#)
+            .unwrap();
+        assert!(filtered.contains("orders.internal"));
+        assert!(filtered.contains("node=gw-01"));
+        assert!(!filtered.contains("billing.internal"));
+
+        // get_service_topology JSON format
+        let topo_json = srv
+            .call_tool_direct(
+                "get_service_topology",
+                r#"{"granularity":"hybrid","format":"json"}"#,
+            )
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&topo_json).unwrap();
+        assert_eq!(val["granularity"], "hybrid");
+        assert!(!val["nodes"].as_array().unwrap().is_empty());
+        assert!(!val["edges"].as_array().unwrap().is_empty());
+        assert!(!topo_json.contains("secret-tok-1"));
+
+        // get_service_topology Mermaid format
+        let topo_mmd = srv
+            .call_tool_direct(
+                "get_service_topology",
+                r#"{"granularity":"service","format":"mermaid"}"#,
+            )
+            .unwrap();
+        assert!(topo_mmd.contains("flowchart LR"));
+        assert!(topo_mmd.contains("orders.internal"));
+        assert!(!topo_mmd.contains("secret-tok-1"));
     }
 }

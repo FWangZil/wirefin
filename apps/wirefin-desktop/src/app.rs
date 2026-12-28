@@ -38,8 +38,9 @@ use wirefin_ai::{
 };
 use wirefin_analyzer::{
     TraceSpanCorrelation, TraceSummary, TraceWaterfall, analyze_packets,
-    build_trace_waterfall_with_options, format_short_span_id, list_all_traces,
-    read_capture_with_secrets, write_pcapng,
+    build_trace_waterfall_with_clock_offsets, estimate_dual_vantage_clock_offsets,
+    format_short_span_id, list_all_traces, read_capture_with_secrets, tag_packets_with_node,
+    write_pcapng,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, CaptureStatus, DEFAULT_MAX_BATCH_SIZE, PacketSource};
@@ -67,12 +68,12 @@ use wirefin_protocol::{
 };
 
 use crate::app_menus::{
-    AppMenuState, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
+    AppMenuState, AppendCaptureFile, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
     ExportFilteredFlows, FocusSearch, OpenAbout, OpenCaptureFile, OpenCheckUpdate, OpenExpertInfo,
     OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenRemoteSshCapture, OpenSettings,
-    OpenShortcuts, OpenStats, OpenTcpTrend, OpenTlsKeylog, OpenTraceWaterfall, ROOT_CONTEXT,
-    ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages, ToggleLiveCapture, TogglePinSelected,
-    ToggleTheme, sync_app_menus,
+    OpenShortcuts, OpenStats, OpenTcpTrend, OpenTlsKeylog, OpenTopology, OpenTraceWaterfall,
+    ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages, ToggleLiveCapture,
+    TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::brand::{brand_icon, brand_lockup};
 use crate::display_filter::{
@@ -102,6 +103,7 @@ use crate::tcp_trend::compute_tcp_trend;
 use crate::tls_decrypt::{
     TlsDecryptResult, decrypt_flow_tlcp_with_sm2_keys, decrypt_flow_tls13, format_decrypted_text,
 };
+use crate::topology_view::TopologyViewState;
 use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot, wf_help_tooltip};
 use crate::ui_kit::button::{
     action_btn_ghost, action_btn_primary, action_btn_secondary, mac_switch, segmented_item,
@@ -120,8 +122,8 @@ use crate::ui_kit::modal::{
 use crate::ui_kit::panel::pane_header;
 use crate::ui_kit::platform_shortcut;
 use crate::ui_tokens::{
-    UiPalette, apply_wirefin_theme, layer_badge_colors, modal_backdrop, proto_badge_colors, tokens,
-    ui_palette,
+    UiPalette, apply_wirefin_theme, layer_badge_colors, modal_backdrop, node_badge_colors,
+    node_color_index, proto_badge_colors, tokens, ui_palette,
 };
 use crate::updater::{
     AUTO_UPDATE_CHECK_INTERVAL, UpdatePhase, UpdateReleaseInfo, check_for_update_blocking,
@@ -715,7 +717,15 @@ impl Render for WirefinShell {
                 this.external_file_drag = None;
                 if let Some(first) = paths.paths().first() {
                     let path_str = first.to_string_lossy().into_owned();
-                    this.open_capture_path(&path_str, cx);
+                    let has_existing = this.app.read(cx).has_loaded_flows();
+                    if has_existing {
+                        this.app.update(cx, |app, cx| {
+                            app.pending_drop_path = Some(path_str);
+                            cx.notify();
+                        });
+                    } else {
+                        this.open_capture_path(&path_str, cx);
+                    }
                 }
             }))
             .child(AnyView::from(self.app.clone()).cached(StyleRefinement::default().size_full()))
@@ -808,7 +818,15 @@ impl Render for WirefinShell {
                                     if let Some(first) = paths.first() {
                                         let path_str = first.to_string_lossy().into_owned();
                                         shell.update(cx, |this, cx| {
-                                            this.open_capture_path(&path_str, cx);
+                                            let has_existing = this.app.read(cx).has_loaded_flows();
+                                            if has_existing {
+                                                this.app.update(cx, |app, cx| {
+                                                    app.pending_drop_path = Some(path_str);
+                                                    cx.notify();
+                                                });
+                                            } else {
+                                                this.open_capture_path(&path_str, cx);
+                                            }
                                         });
                                     }
                                     cx.stop_active_drag(window);
@@ -993,12 +1011,29 @@ struct TraceCtxMenu {
     in_waterfall: bool,
 }
 
+struct LiveNodeWorker {
+    label: String,
+    iface: String,
+    ebpf_enabled: bool,
+    stop_flag: Arc<AtomicBool>,
+    packets_count: Arc<AtomicU64>,
+    bytes_counter: Arc<AtomicU64>,
+    ebpf_keys_count: Arc<AtomicU64>,
+    ebpf_status: Arc<Mutex<Option<String>>>,
+    error: Arc<Mutex<Option<String>>>,
+    stopped: Arc<AtomicBool>,
+    rate_samples: VecDeque<(Instant, u64)>,
+    bytes_per_sec: f64,
+    total_bytes: u64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
-    search_input: Entity<InputState>,
+    pub(crate) search_input: Entity<InputState>,
     source_label: String,
-    flows: Vec<FlowChain>,
-    filter: FlowFilter,
+    pub(crate) flows: Vec<FlowChain>,
+    pub(crate) filter: FlowFilter,
     sort_order: SortOrder,
     time_mode: TimeDisplayMode,
     pinned_flows: BTreeSet<FlowId>,
@@ -1007,9 +1042,9 @@ pub(crate) struct WirefinApp {
     toggled_layers: BTreeSet<LayerLevel>,
     toggled_layer_fields: BTreeSet<LayerLevel>,
     selection: SelectionState,
-    ai_open: bool,
+    pub(crate) ai_open: bool,
     ai_settings: AiSettings,
-    ai_prompt_input: Entity<TextareaState>,
+    pub(crate) ai_prompt_input: Entity<TextareaState>,
     ai_attachments: Vec<AiAttachment>,
     ai_active_target: Option<DefaultAiTarget>,
     ai_picker_filter: &'static str,
@@ -1051,7 +1086,7 @@ pub(crate) struct WirefinApp {
     ai_prov_modal_status: Option<(bool, String)>,
     ai_prov_modal_tested_models: Option<Vec<String>>,
     settings_status: Option<String>,
-    update_status: String,
+    pub(crate) update_status: String,
     update_phase: UpdatePhase,
     update_shared: Arc<Mutex<UpdatePhase>>,
     update_cancel: Arc<AtomicBool>,
@@ -1073,6 +1108,13 @@ pub(crate) struct WirefinApp {
     capture_ebpf_status: Arc<Mutex<Option<String>>>,
     capture_error: Arc<Mutex<Option<String>>>,
     capture_thread: Option<std::thread::JoinHandle<()>>,
+    live_node_workers: Vec<LiveNodeWorker>,
+    capture_nodes_popover_open: bool,
+    loaded_raw_packets: Vec<RawPacket>,
+    primary_capture_node_hint: Option<String>,
+    pending_drop_path: Option<String>,
+    node_clock_offsets: HashMap<String, i64>,
+    ssh_multi_selected: BTreeSet<String>,
     last_capture_flush: Instant,
     last_captured_len: usize,
     app_settings: AppSettings,
@@ -1103,16 +1145,28 @@ pub(crate) struct WirefinApp {
     active_col_resize: Option<ColResizeDrag>,
     selected_tx_index: Option<usize>,
     payload_side_override: Option<bool>,
-    decrypt_cache_epoch: u64,
+    pub(crate) decrypt_cache_epoch: u64,
     cached_deep_flow: Option<(FlowId, usize, u64, FlowDeepAnalysis)>,
     expert_info_open: bool,
     expert_info_filter: Option<ExpertSeverity>,
     trace_waterfall_open: bool,
     trace_waterfall_id: Option<String>,
     trace_waterfall_show_inferred: bool,
+    trace_waterfall_calibrate_clocks: bool,
     trace_ctx_menu: Option<TraceCtxMenu>,
     cached_trace_list: Option<(u64, usize, usize, Vec<TraceSummary>)>,
-    cached_trace_waterfall: Option<(u64, usize, usize, String, bool, Option<TraceWaterfall>)>,
+    cached_trace_waterfall: Option<(
+        u64,
+        usize,
+        usize,
+        String,
+        bool,
+        bool,
+        Option<TraceWaterfall>,
+    )>,
+    pub(crate) topology_open: bool,
+    pub(crate) topology_trace_id: Option<String>,
+    pub(crate) topology_state: TopologyViewState,
     stats_open: bool,
     stats_show_endpoints: bool,
     expert_info_scope: AnalysisScope,
@@ -1172,11 +1226,11 @@ pub(crate) struct WirefinApp {
     flow_ctx_pos: Option<Point<Pixels>>,
     last_menu_state: Option<AppMenuState>,
     df_sug_index: usize,
-    df_sug_dismissed: bool,
-    df_sug_navigated: bool,
-    search_draft: String,
-    filter_chips: Vec<FilterChip>,
-    applied_filter_chips: Vec<FilterChip>,
+    pub(crate) df_sug_dismissed: bool,
+    pub(crate) df_sug_navigated: bool,
+    pub(crate) search_draft: String,
+    pub(crate) filter_chips: Vec<FilterChip>,
+    pub(crate) applied_filter_chips: Vec<FilterChip>,
     _search_keystroke_sub: Subscription,
     layout_tree: LayoutNode,
     layout_version: u64,
@@ -1795,6 +1849,13 @@ impl WirefinApp {
             capture_ebpf_status: Arc::new(Mutex::new(None)),
             capture_error: Arc::new(Mutex::new(None)),
             capture_thread: None,
+            live_node_workers: Vec::new(),
+            capture_nodes_popover_open: false,
+            loaded_raw_packets: Vec::new(),
+            primary_capture_node_hint: None,
+            pending_drop_path: None,
+            node_clock_offsets: HashMap::new(),
+            ssh_multi_selected: BTreeSet::new(),
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
             app_settings: initial_settings,
@@ -1832,9 +1893,13 @@ impl WirefinApp {
             trace_waterfall_open: false,
             trace_waterfall_id: None,
             trace_waterfall_show_inferred: true,
+            trace_waterfall_calibrate_clocks: true,
             trace_ctx_menu: None,
             cached_trace_list: None,
             cached_trace_waterfall: None,
+            topology_open: false,
+            topology_trace_id: None,
+            topology_state: TopologyViewState::default(),
             stats_open: false,
             stats_show_endpoints: false,
             expert_info_scope: AnalysisScope::All,
@@ -1935,6 +2000,7 @@ impl WirefinApp {
         self.cached_deep_flow = None;
         self.cached_trace_list = None;
         self.cached_trace_waterfall = None;
+        self.topology_state.invalidate_cache();
         self.sync_live_mcp_snapshot();
     }
 
@@ -2209,21 +2275,29 @@ impl WirefinApp {
 
         if let Some(tid) = self.trace_waterfall_id.clone() {
             let show_inf = self.trace_waterfall_show_inferred;
-            let hit =
-                self.cached_trace_waterfall
-                    .as_ref()
-                    .is_some_and(|(ce, cf, cp, ctid, cinf, _)| {
-                        *ce == epoch
-                            && *cf == flow_count
-                            && *cp == pkt_count
-                            && *ctid == tid
-                            && *cinf == show_inf
-                    });
+            let cal_clocks = self.trace_waterfall_calibrate_clocks;
+            let hit = self.cached_trace_waterfall.as_ref().is_some_and(
+                |(ce, cf, cp, ctid, cinf, ccal, _)| {
+                    *ce == epoch
+                        && *cf == flow_count
+                        && *cp == pkt_count
+                        && *ctid == tid
+                        && *cinf == show_inf
+                        && *ccal == cal_clocks
+                },
+            );
             if !hit {
                 let extra = extra_txs.get_or_insert_with(|| self.decrypted_txs_for_traces());
-                let wf = build_trace_waterfall_with_options(&self.flows, &tid, extra, show_inf);
+                let offsets = cal_clocks.then(|| self.effective_node_clock_offsets());
+                let wf = build_trace_waterfall_with_clock_offsets(
+                    &self.flows,
+                    &tid,
+                    extra,
+                    show_inf,
+                    offsets.as_ref().filter(|m| !m.is_empty()),
+                );
                 self.cached_trace_waterfall =
-                    Some((epoch, flow_count, pkt_count, tid, show_inf, wf));
+                    Some((epoch, flow_count, pkt_count, tid, show_inf, cal_clocks, wf));
             }
         }
 
@@ -2231,7 +2305,7 @@ impl WirefinApp {
             || self
                 .cached_trace_waterfall
                 .as_ref()
-                .is_none_or(|(_, _, _, _, _, wf)| wf.is_none());
+                .is_none_or(|(_, _, _, _, _, _, wf)| wf.is_none());
         if need_list {
             let hit = self
                 .cached_trace_list
@@ -4312,7 +4386,7 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn compute_visible_flows(&self) -> (Vec<&FlowChain>, DisplayFilterStatus) {
+    pub(crate) fn compute_visible_flows(&self) -> (Vec<&FlowChain>, DisplayFilterStatus) {
         match evaluate_combined_filter(&self.applied_filter_chips, &self.filter.search_text) {
             CombinedFilterPlan::Expr {
                 expr,
@@ -4430,6 +4504,15 @@ impl WirefinApp {
             guard.clear();
         }
         self.last_captured_len = 0;
+        self.loaded_raw_packets.clear();
+        self.primary_capture_node_hint = None;
+        self.pending_drop_path = None;
+        self.node_clock_offsets.clear();
+        self.capture_nodes_popover_open = false;
+        self.live_node_workers.clear();
+        if self.flow_group_mode == "node" {
+            self.flow_group_mode = "flat";
+        }
         self.reset_capture_traffic_metrics();
         self.embedded_keylog = None;
         self.flow_sslkeylogs.clear();
@@ -4439,6 +4522,99 @@ impl WirefinApp {
         cx.notify();
     }
 
+    pub(crate) fn has_loaded_flows(&self) -> bool {
+        !self.flows.is_empty()
+    }
+
+    fn distinct_capture_nodes(&self) -> Vec<(String, usize)> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for flow in &self.flows {
+            if let Some(ref node) = flow.capture_node
+                && !node.trim().is_empty()
+            {
+                *counts.entry(node.clone()).or_insert(0) += 1;
+            }
+        }
+        for w in &self.live_node_workers {
+            counts.entry(w.label.clone()).or_insert(0);
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    pub(crate) fn is_multi_node_session(&self) -> bool {
+        self.live_node_workers.len() >= 2 || self.distinct_capture_nodes().len() >= 2
+    }
+
+    pub(crate) fn effective_node_clock_offsets(&self) -> HashMap<String, i64> {
+        let mut merged = estimate_dual_vantage_clock_offsets(&self.flows);
+        for (node, &off) in &self.node_clock_offsets {
+            merged.entry(node.clone()).or_insert(off);
+        }
+        merged
+    }
+
+    fn infer_node_label_from_path(path: &str) -> String {
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("node");
+        let cleaned: String = stem
+            .chars()
+            .take(28)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim_matches('-');
+        if trimmed.is_empty() {
+            "node".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn hydrate_loaded_raw_packets_if_empty(&mut self) {
+        if !self.loaded_raw_packets.is_empty() {
+            return;
+        }
+        if let Ok(guard) = self.capture_packets.lock()
+            && !guard.is_empty()
+        {
+            self.loaded_raw_packets = guard.clone();
+            return;
+        }
+        let mut rebuilt = Vec::new();
+        for flow in &self.flows {
+            for stage in &flow.stages {
+                for pkt in &stage.packets {
+                    rebuilt.push(RawPacket {
+                        id: pkt.id,
+                        timestamp_ns: pkt.timestamp_ns,
+                        link_type: pkt.link_type,
+                        wire_len: pkt.wire_len,
+                        data: Arc::clone(&pkt.raw_bytes),
+                        process: flow.process.clone(),
+                        iface: Some(self.selected_iface.clone()),
+                        capture_node: pkt
+                            .capture_node
+                            .clone()
+                            .or_else(|| flow.capture_node.clone()),
+                    });
+                }
+            }
+        }
+        rebuilt.sort_by_key(|p| p.timestamp_ns);
+        self.loaded_raw_packets = rebuilt;
+    }
+
     fn load_capture_path(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.capture_running {
             self.stop_live_capture(cx);
@@ -4446,6 +4622,10 @@ impl WirefinApp {
         self.capture_generation = self.capture_generation.wrapping_add(1);
         self.capture_rollback = None;
         self.active_capture_label = None;
+        self.pending_drop_path = None;
+        self.live_node_workers.clear();
+        self.capture_nodes_popover_open = false;
+        self.node_clock_offsets.clear();
         self.reset_capture_traffic_metrics();
         self.open_menu = None;
         self.ai_model_picker_open = false;
@@ -4458,7 +4638,15 @@ impl WirefinApp {
             .and_then(|bytes| read_capture_with_secrets(&bytes).map_err(|e| e.to_string()))
         {
             Ok(capture) => {
-                self.flows = analyze_packets(&capture.packets);
+                let stem = Self::infer_node_label_from_path(path);
+                self.primary_capture_node_hint = Some(stem);
+                self.loaded_raw_packets = capture.packets;
+                self.flows = analyze_packets(&self.loaded_raw_packets);
+                self.node_clock_offsets = estimate_dual_vantage_clock_offsets(&self.flows);
+                if !self.is_multi_node_session() && self.flow_group_mode == "node" {
+                    self.flow_group_mode = "flat";
+                }
+                self.filter.only_nodes.clear();
                 self.pinned_flows.clear();
                 self.flow_sslkeylogs.clear();
                 let mut dsb_log: Option<SslKeyLog> = None;
@@ -4509,6 +4697,129 @@ impl WirefinApp {
             Err(err) => {
                 self.source_label =
                     crate::tr_fmt!("打开失败 · {path} ({err})", "Open failed · {path} ({err})");
+            }
+        }
+        cx.notify();
+    }
+
+    fn append_capture_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.pending_drop_path = None;
+        if self.flows.is_empty() {
+            self.load_capture_path(path, cx);
+            return;
+        }
+        if self.capture_running {
+            self.stop_live_capture(cx);
+        }
+        self.open_menu = None;
+        self.hydrate_loaded_raw_packets_if_empty();
+
+        // Ensure existing untagged packets receive a readable node label before merging.
+        let existing_default = self
+            .primary_capture_node_hint
+            .clone()
+            .unwrap_or_else(|| "node-1".to_string());
+        for pkt in &mut self.loaded_raw_packets {
+            if pkt.capture_node.is_none() {
+                pkt.capture_node = Some(existing_default.clone());
+            }
+        }
+        // Re-sync distinct_capture_nodes check after tagging existing packets.
+        let mut used_nodes: BTreeSet<String> = self
+            .loaded_raw_packets
+            .iter()
+            .filter_map(|p| p.capture_node.clone())
+            .collect();
+
+        match fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| read_capture_with_secrets(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(mut capture) => {
+                let base = Self::infer_node_label_from_path(path);
+                let new_label = if !used_nodes.contains(&base) {
+                    base
+                } else {
+                    let mut chosen = format!("{base}-2");
+                    for idx in 2..=99 {
+                        let cand = format!("{base}-{idx}");
+                        if !used_nodes.contains(&cand) {
+                            chosen = cand;
+                            break;
+                        }
+                    }
+                    chosen
+                };
+                used_nodes.insert(new_label.clone());
+
+                // Only override incoming packets that don't already carry an embedded multi-node tag.
+                let has_embedded_nodes = capture.packets.iter().any(|p| p.capture_node.is_some());
+                if !has_embedded_nodes {
+                    tag_packets_with_node(&mut capture.packets, new_label.clone());
+                } else {
+                    for pkt in &mut capture.packets {
+                        if pkt.capture_node.is_none() {
+                            pkt.capture_node = Some(new_label.clone());
+                        }
+                    }
+                }
+
+                // Merge DSB TLS keylogs if present.
+                for secret_text in &capture.tls_keylog_secrets {
+                    let parsed = parse_sslkeylog_text(secret_text, path);
+                    if parsed.entry_count > 0 {
+                        match &mut self.embedded_keylog {
+                            Some(acc) => acc.merge_from(&parsed),
+                            None => self.embedded_keylog = Some(parsed),
+                        }
+                    }
+                }
+
+                let added_pkts = capture.packets.len();
+                self.loaded_raw_packets.extend(capture.packets);
+                self.loaded_raw_packets.sort_by_key(|p| p.timestamp_ns);
+                for (idx, pkt) in self.loaded_raw_packets.iter_mut().enumerate() {
+                    pkt.id = PacketId((idx + 1) as u64);
+                }
+
+                self.flows = analyze_packets(&self.loaded_raw_packets);
+                let auto_offsets = estimate_dual_vantage_clock_offsets(&self.flows);
+                for (k, v) in auto_offsets {
+                    self.node_clock_offsets.insert(k, v);
+                }
+                let node_count = self.distinct_capture_nodes().len();
+                self.source_label = crate::tr_fmt!(
+                    "多节点合并 · {} 个节点 ({} flows)",
+                    "Multi-node merge · {} nodes ({} flows)",
+                    node_count,
+                    self.flows.len()
+                );
+                self.update_status = crate::tr_fmt!(
+                    "已追加节点 {}（+{} pkts，共 {} 个节点）",
+                    "Appended node {} (+{} pkts, {} nodes total)",
+                    new_label,
+                    added_pkts,
+                    node_count
+                );
+                if self.selection.selected_flow.is_none() {
+                    self.selection.selected_flow = self.flows.first().map(|f| f.id);
+                }
+                self.refresh_expert_counts();
+                self.invalidate_deep_flow_cache();
+                audit_event(
+                    "capture.file.append",
+                    LogLevel::Info,
+                    &format!("Appended capture file as node {new_label} (+{added_pkts} pkts)"),
+                    &[
+                        ("node", &new_label),
+                        ("added_packets", &added_pkts.to_string()),
+                        ("total_nodes", &node_count.to_string()),
+                    ],
+                );
+            }
+            Err(err) => {
+                self.update_status =
+                    crate::tr_fmt!("追加文件失败：{err}", "Append file failed: {err}");
             }
         }
         cx.notify();
@@ -5086,6 +5397,16 @@ impl WirefinApp {
                             app.ssh_probing = false;
                             match result {
                                 Ok(probe) => {
+                                    if let Some(off_ms) = probe.clock_offset_ms {
+                                        let node_key = app
+                                            .build_ssh_target_from_inputs(cx)
+                                            .map(|t| t.effective_label())
+                                            .unwrap_or_else(|_| probe.hostname.clone());
+                                        if !node_key.is_empty() {
+                                            app.node_clock_offsets
+                                                .insert(node_key, off_ms.saturating_mul(1_000_000));
+                                        }
+                                    }
                                     audit_event(
                                         "capture.ssh.probe",
                                         LogLevel::Info,
@@ -5133,6 +5454,387 @@ impl WirefinApp {
             }
         })
         .detach();
+    }
+
+    fn saved_host_to_ssh_target(saved: &SavedSshHost) -> SshTargetConfig {
+        let resolved_jump = if !saved.jump_host.trim().is_empty() {
+            Some(SshJumpConfig {
+                host: saved.jump_host.clone(),
+                port: saved.jump_port,
+                username: (!saved.jump_username.trim().is_empty())
+                    .then(|| saved.jump_username.clone()),
+                identity_file: (!saved.jump_identity_file.trim().is_empty())
+                    .then(|| saved.jump_identity_file.clone()),
+            })
+        } else {
+            SshJumpConfig::from_spec(&saved.proxy_jump)
+        };
+        SshTargetConfig {
+            host: saved.host.clone(),
+            port: saved.port,
+            username: (!saved.username.trim().is_empty()).then(|| saved.username.clone()),
+            identity_file: (!saved.identity_file.trim().is_empty())
+                .then(|| saved.identity_file.clone()),
+            proxy_jump: resolved_jump.as_ref().map(|j| j.to_jump_spec()),
+            jump: resolved_jump,
+            use_ssh_config: saved.use_ssh_config,
+            label: (!saved.label.trim().is_empty()).then(|| saved.label.clone()),
+        }
+    }
+
+    fn start_multi_remote_ssh_capture(&mut self, cx: &mut Context<Self>) {
+        let selected_hosts: Vec<SavedSshHost> = self
+            .app_settings
+            .saved_ssh_hosts
+            .iter()
+            .filter(|h| self.ssh_multi_selected.contains(&h.label))
+            .cloned()
+            .collect();
+        if selected_hosts.len() < 2 {
+            self.start_remote_ssh_capture(None, cx);
+            return;
+        }
+        if self.capture_running {
+            self.stop_live_capture(cx);
+        }
+
+        let shared_bpf = self.ssh_bpf_input.read(cx).value().trim().to_string();
+        let shared_auth = self.build_ssh_runtime_auth_from_inputs(cx);
+        let shared_snaplen = self.ssh_snaplen;
+        let shared_exclude = self.ssh_exclude_self;
+        let shared_ebpf_enabled = self.ssh_ebpf_enabled;
+        let shared_ebpf_target = if shared_ebpf_enabled {
+            self.ssh_ebpf_target_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let shared_ebpf_stack = self.ssh_ebpf_stack;
+        let shared_ebpf_timeout = self.ssh_ebpf_timeout_secs;
+        let shared_ebpf_auto_inject = self.ssh_ebpf_auto_inject;
+
+        if let Ok(mut buf) = self.capture_packets.lock() {
+            buf.clear();
+        }
+        if let Ok(mut kl) = self.capture_keylogs.lock() {
+            kl.clear();
+        }
+        if let Ok(mut st) = self.capture_ebpf_status.lock() {
+            *st = None;
+        }
+        if let Ok(mut err) = self.capture_error.lock() {
+            *err = None;
+        }
+        self.capture_stop.store(false, Ordering::Relaxed);
+        self.reset_capture_traffic_metrics();
+        self.live_node_workers.clear();
+        self.loaded_raw_packets.clear();
+        self.node_clock_offsets.clear();
+
+        let host_count = selected_hosts.len();
+        let mut host_names = Vec::with_capacity(host_count);
+        let mut workers = Vec::with_capacity(host_count);
+
+        for saved in selected_hosts {
+            let target = Self::saved_host_to_ssh_target(&saved);
+            let node_label = target.effective_label();
+            host_names.push(node_label.clone());
+            let iface = if saved.last_iface.trim().is_empty() {
+                "any".to_string()
+            } else {
+                saved.last_iface.clone()
+            };
+            let priv_mode = match saved.privilege_mode.as_str() {
+                "direct" => RemotePrivilegeMode::Direct,
+                "sudo" => RemotePrivilegeMode::Sudo,
+                _ => self.ssh_priv_mode,
+            };
+            let ebpf_cfg = if shared_ebpf_enabled {
+                RemoteEbpfConfig {
+                    enabled: true,
+                    target_proc: if !shared_ebpf_target.is_empty() {
+                        shared_ebpf_target.clone()
+                    } else {
+                        saved.ebpf_target_proc.clone()
+                    },
+                    stack: shared_ebpf_stack,
+                    timeout_secs: shared_ebpf_timeout,
+                    auto_inject: shared_ebpf_auto_inject,
+                    local_probe_override: None,
+                    cached_capability: None,
+                }
+            } else {
+                RemoteEbpfConfig::default()
+            };
+            let cfg = RemoteCaptureConfig {
+                target: target.clone(),
+                iface: iface.clone(),
+                bpf_filter: shared_bpf.clone(),
+                snaplen: shared_snaplen,
+                max_packets: None,
+                privilege_mode: priv_mode,
+                exclude_ssh_session: shared_exclude,
+                ebpf_tls: ebpf_cfg,
+            };
+
+            let node_stop = Arc::new(AtomicBool::new(false));
+            let global_stop = Arc::clone(&self.capture_stop);
+            let node_pkts = Arc::new(AtomicU64::new(0));
+            let node_bytes = Arc::new(AtomicU64::new(0));
+            let node_keys = Arc::new(AtomicU64::new(0));
+            let node_ebpf_st: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let node_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let node_stopped = Arc::new(AtomicBool::new(false));
+
+            let t_stop = Arc::clone(&node_stop);
+            let t_pkts = Arc::clone(&node_pkts);
+            let t_bytes = Arc::clone(&node_bytes);
+            let t_keys = Arc::clone(&node_keys);
+            let t_ebpf_st = Arc::clone(&node_ebpf_st);
+            let t_err = Arc::clone(&node_err);
+            let t_stopped = Arc::clone(&node_stopped);
+            let shared_packets = Arc::clone(&self.capture_packets);
+            let shared_keylogs = Arc::clone(&self.capture_keylogs);
+            let worker_auth = shared_auth.clone();
+            let worker_label = node_label.clone();
+
+            let handle = std::thread::spawn(move || {
+                let transport = Arc::new(OpenSshCliTransport::new());
+                let mut src = RemotePacketSource::new(transport, cfg, worker_auth)
+                    .with_node_label(Some(worker_label));
+                if let Err(err) = src.start() {
+                    if let Ok(mut slot) = t_err.lock() {
+                        *slot = Some(err.to_string());
+                    }
+                    t_stopped.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if let Some(engine) = src.active_ebpf_engine()
+                    && let Ok(mut st) = t_ebpf_st.lock()
+                {
+                    *st = Some(format!("engine:{}", engine.label()));
+                }
+                while !global_stop.load(Ordering::Relaxed) && !t_stop.load(Ordering::Relaxed) {
+                    let batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
+                    t_bytes.store(src.bytes_received(), Ordering::Relaxed);
+                    if !batch.is_empty() {
+                        t_pkts.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        if let Ok(mut buf) = shared_packets.lock() {
+                            buf.extend(batch);
+                        }
+                    }
+                    let new_keys = src.poll_keylog_lines();
+                    if !new_keys.is_empty() {
+                        t_keys.fetch_add(new_keys.len() as u64, Ordering::Relaxed);
+                        if let Ok(mut kl) = shared_keylogs.lock() {
+                            kl.extend(new_keys);
+                        }
+                    }
+                    if let Some(status_txt) = src.ebpf_status()
+                        && let Ok(mut st) = t_ebpf_st.lock()
+                    {
+                        *st = Some(status_txt);
+                    }
+                    match src.status() {
+                        CaptureStatus::Running | CaptureStatus::Paused => {}
+                        CaptureStatus::Error(msg) => {
+                            if let Ok(mut slot) = t_err.lock() {
+                                *slot = Some(msg.clone());
+                            }
+                            break;
+                        }
+                        CaptureStatus::PermissionRequired { hint } => {
+                            if let Ok(mut slot) = t_err.lock() {
+                                *slot = Some(hint.clone());
+                            }
+                            break;
+                        }
+                        CaptureStatus::Stopped | CaptureStatus::Idle => break,
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                t_bytes.store(src.bytes_received(), Ordering::Relaxed);
+                let trailing_keys = src.poll_keylog_lines();
+                if !trailing_keys.is_empty() {
+                    t_keys.fetch_add(trailing_keys.len() as u64, Ordering::Relaxed);
+                    if let Ok(mut kl) = shared_keylogs.lock() {
+                        kl.extend(trailing_keys);
+                    }
+                }
+                src.stop();
+                t_stopped.store(true, Ordering::Relaxed);
+            });
+
+            workers.push(LiveNodeWorker {
+                label: node_label,
+                iface,
+                ebpf_enabled: shared_ebpf_enabled,
+                stop_flag: node_stop,
+                packets_count: node_pkts,
+                bytes_counter: node_bytes,
+                ebpf_keys_count: node_keys,
+                ebpf_status: node_ebpf_st,
+                error: node_err,
+                stopped: node_stopped,
+                rate_samples: VecDeque::new(),
+                bytes_per_sec: 0.0,
+                total_bytes: 0,
+                thread: Some(handle),
+            });
+        }
+
+        let cap_label = if shared_ebpf_enabled {
+            format!("SSH+eBPF · {} nodes", host_count)
+        } else {
+            format!("SSH · {} nodes", host_count)
+        };
+        audit_event(
+            "capture.ssh.multi_start",
+            LogLevel::Info,
+            &format!(
+                "Started multi-node SSH capture across {host_count} hosts: {}",
+                host_names.join(", ")
+            ),
+            &[
+                ("node_count", &host_count.to_string()),
+                ("nodes", &host_names.join(",")),
+                (
+                    "ebpf_tls",
+                    if shared_ebpf_enabled { "true" } else { "false" },
+                ),
+            ],
+        );
+
+        self.snapshot_capture_for_rollback();
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        let cap_gen = self.capture_generation;
+        self.iface_picker_open = false;
+        self.ssh_probe_error = None;
+        self.active_ebpf_enabled = shared_ebpf_enabled;
+        self.active_ebpf_key_count = 0;
+        self.active_ebpf_status = None;
+        self.live_node_workers = workers;
+        self.flows.clear();
+        self.embedded_keylog = None;
+        self.flow_sslkeylogs.clear();
+        self.pinned_flows.clear();
+        self.flows_render_limit = 120;
+        self.collapsed_stages.clear();
+        self.toggled_layers.clear();
+        self.search_draft.clear();
+        self.filter_chips.clear();
+        self.applied_filter_chips.clear();
+        self.filter.clear_all();
+        self.selection = SelectionState::new();
+        self.active_capture_label = Some(cap_label.clone());
+        self.source_label = crate::tr_fmt!(
+            "多机实时抓包 · {} 台节点 (等待报文…)",
+            "Multi-node live capture · {} nodes (waiting…)",
+            host_count
+        );
+        self.refresh_expert_counts();
+        self.invalidate_deep_flow_cache();
+        self.capture_running = true;
+        self.last_capture_flush = Instant::now();
+        self.last_captured_len = 0;
+        self.update_status = crate::tr_fmt!(
+            "正在 {} 台主机上联合抓包…",
+            "Capturing live across {} hosts…",
+            host_count
+        );
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.capture_generation != cap_gen || !app.capture_running {
+                            return false;
+                        }
+                        let keys_updated = app.drain_live_ebpf_keylogs();
+                        let pkts_updated = app.flush_captured_packets_live();
+                        let rate_updated = app.update_live_capture_throughput();
+                        let any_running = app
+                            .live_node_workers
+                            .iter()
+                            .any(|w| !w.stopped.load(Ordering::Relaxed));
+                        if pkts_updated || keys_updated || rate_updated {
+                            if pkts_updated || keys_updated {
+                                app.last_capture_flush = Instant::now();
+                            }
+                            cx.notify();
+                        }
+                        if !any_running {
+                            for w in &mut app.live_node_workers {
+                                if let Some(h) = w.thread.take() {
+                                    let _ = h.join();
+                                }
+                            }
+                            let _ = app.drain_live_ebpf_keylogs();
+                            app.flush_captured_packets();
+                            app.capture_running = false;
+                            app.finalize_capture_traffic_metrics();
+                            app.active_ebpf_enabled = false;
+                            app.active_ebpf_status = None;
+                            if app.flows.is_empty() {
+                                let first_err = app.live_node_workers.iter().find_map(|w| {
+                                    w.error.lock().ok().and_then(|e| {
+                                        e.as_ref().map(|m| format!("{}: {m}", w.label))
+                                    })
+                                });
+                                if let Some(msg) = first_err {
+                                    if !app.restore_capture_rollback() {
+                                        app.source_label = crate::tr_fmt!(
+                                            "多机抓包失败 · {msg}",
+                                            "Multi-node capture failed · {msg}"
+                                        );
+                                    }
+                                    app.ssh_probe_error = Some(msg);
+                                    app.iface_picker_tab = "ssh";
+                                    app.iface_picker_open = true;
+                                } else {
+                                    let _ = app.restore_capture_rollback();
+                                }
+                            }
+                            app.update_status = crate::i18n::tr("实时抓包已停止").to_string();
+                            cx.notify();
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn stop_single_node_worker(&mut self, label: &str, cx: &mut Context<Self>) {
+        if let Some(worker) = self.live_node_workers.iter_mut().find(|w| w.label == label) {
+            worker.stop_flag.store(true, Ordering::Relaxed);
+            worker.stopped.store(true, Ordering::Relaxed);
+            if let Some(h) = worker.thread.take() {
+                let _ = h.join();
+            }
+            worker.bytes_per_sec = 0.0;
+        }
+        let any_running = self
+            .live_node_workers
+            .iter()
+            .any(|w| !w.stopped.load(Ordering::Relaxed));
+        if !any_running && self.capture_running {
+            self.stop_live_capture(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn start_remote_ssh_capture(&mut self, override_iface: Option<String>, cx: &mut Context<Self>) {
@@ -5523,6 +6225,16 @@ impl WirefinApp {
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
         }
+        for w in &mut self.live_node_workers {
+            w.stop_flag.store(true, Ordering::Relaxed);
+        }
+        for w in &mut self.live_node_workers {
+            if let Some(handle) = w.thread.take() {
+                let _ = handle.join();
+            }
+            w.stopped.store(true, Ordering::Relaxed);
+            w.bytes_per_sec = 0.0;
+        }
         self.capture_running = false;
         let err_msg = self
             .capture_error
@@ -5646,12 +6358,46 @@ impl WirefinApp {
 
     fn update_live_capture_throughput(&mut self) -> bool {
         let now = Instant::now();
-        let total = self.capture_bytes_counter.load(Ordering::Relaxed);
+        let window = Duration::from_secs(2);
+        let total = if !self.live_node_workers.is_empty() {
+            let mut sum_total = 0u64;
+            for w in &mut self.live_node_workers {
+                let wt = w.bytes_counter.load(Ordering::Relaxed);
+                w.total_bytes = wt;
+                sum_total = sum_total.saturating_add(wt);
+                if w.stopped.load(Ordering::Relaxed) {
+                    w.bytes_per_sec = 0.0;
+                    continue;
+                }
+                w.rate_samples.push_back((now, wt));
+                while w.rate_samples.len() > 2
+                    && w.rate_samples
+                        .get(1)
+                        .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= window)
+                {
+                    w.rate_samples.pop_front();
+                }
+                w.bytes_per_sec = if let Some(&(ot, ob)) = w.rate_samples.front() {
+                    let dt = now.saturating_duration_since(ot).as_secs_f64();
+                    if dt >= 0.05 && wt >= ob {
+                        (wt - ob) as f64 / dt
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+            }
+            self.capture_bytes_counter
+                .store(sum_total, Ordering::Relaxed);
+            sum_total
+        } else {
+            self.capture_bytes_counter.load(Ordering::Relaxed)
+        };
         let prev_total = self.capture_total_bytes;
         let prev_rate_label = format_traffic_rate(self.capture_bytes_per_sec);
 
         self.capture_rate_samples.push_back((now, total));
-        let window = Duration::from_secs(2);
         while self.capture_rate_samples.len() > 2
             && self
                 .capture_rate_samples
@@ -5723,6 +6469,24 @@ impl WirefinApp {
         let iface_disp = self.selected_iface_display();
         if self.capture_running {
             let count = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
+            if self.live_node_workers.len() >= 2 {
+                let total_nodes = self.live_node_workers.len();
+                let active_nodes = self
+                    .live_node_workers
+                    .iter()
+                    .filter(|w| !w.stopped.load(Ordering::Relaxed))
+                    .count();
+                let ebpf_suffix = if self.active_ebpf_enabled {
+                    format!(" · eBPF {} keys", self.active_ebpf_key_count)
+                } else {
+                    String::new()
+                };
+                return format!(
+                    "{}{} ({active_nodes}/{total_nodes} · {count} pkts{ebpf_suffix})",
+                    prefix,
+                    self.t("status.multi_node_running")
+                );
+            }
             let active_disp = self
                 .active_capture_label
                 .as_deref()
@@ -5802,7 +6566,7 @@ impl WirefinApp {
         self.current_flow()?.find_packet(pkt_id)
     }
 
-    fn select_flow(&mut self, id: FlowId, cx: &mut Context<Self>) {
+    pub(crate) fn select_flow(&mut self, id: FlowId, cx: &mut Context<Self>) {
         if self.selection.selected_flow != Some(id) {
             self.selection.selected_flow = Some(id);
             self.selection.selected_packet = None;
@@ -5864,6 +6628,10 @@ impl WirefinApp {
                     data: Arc::clone(&pkt.raw_bytes),
                     process: flow.process.clone(),
                     iface: Some(self.selected_iface.clone()),
+                    capture_node: pkt
+                        .capture_node
+                        .clone()
+                        .or_else(|| flow.capture_node.clone()),
                 });
             }
         }
@@ -5907,6 +6675,10 @@ impl WirefinApp {
                         data: Arc::clone(&pkt.raw_bytes),
                         process: flow.process.clone(),
                         iface: Some(self.selected_iface.clone()),
+                        capture_node: pkt
+                            .capture_node
+                            .clone()
+                            .or_else(|| flow.capture_node.clone()),
                     });
                 }
             }
@@ -6012,6 +6784,35 @@ impl WirefinApp {
                     if let Some(path) = paths.into_iter().next() {
                         let path_str = path.to_string_lossy().into_owned();
                         app.load_capture_path(&path_str, cx);
+                    }
+                }
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(err)) => {
+                    app.update_status =
+                        crate::tr_fmt!("打开文件对话框失败：{err}", "File dialog failed: {err}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn append_capture_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(crate::i18n::tr(
+                "选择要作为新节点追加合并的 .pcap / .pcapng 文件",
+            ))),
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |app, cx| match outcome {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        let path_str = path.to_string_lossy().into_owned();
+                        app.append_capture_path(&path_str, cx);
                     }
                 }
                 Ok(Ok(None)) | Err(_) => {}
@@ -6249,7 +7050,7 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn reconcile_selection(&mut self) {
+    pub(crate) fn reconcile_selection(&mut self) {
         let visible_ids: Vec<FlowId> = self
             .compute_visible_flows()
             .0
@@ -6271,7 +7072,7 @@ impl WirefinApp {
         })
     }
 
-    fn t(&self, key: &'static str) -> &'static str {
+    pub(crate) fn t(&self, key: &'static str) -> &'static str {
         i18n::t(self.lang(), key)
     }
 
@@ -6563,6 +7364,14 @@ impl WirefinApp {
             self.ai_float_dragging = false;
             self.float_overlay.update(cx, |ov, cx| ov.cancel(cx));
             cx.notify();
+        } else if self.pending_drop_path.take().is_some() {
+            cx.notify();
+        } else if self.capture_nodes_popover_open {
+            self.capture_nodes_popover_open = false;
+            cx.notify();
+        } else if self.topology_open {
+            self.topology_open = false;
+            cx.notify();
         } else if self.trace_ctx_menu.take().is_some() {
             cx.notify();
         } else if self.open_menu.take().is_some() {
@@ -6630,6 +7439,19 @@ impl WirefinApp {
         cx: &mut Context<Self>,
     ) {
         self.open_capture_file_dialog(cx);
+    }
+
+    fn on_append_capture_file(
+        &mut self,
+        _: &AppendCaptureFile,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.append_capture_file_dialog(cx);
+    }
+
+    fn on_open_topology(&mut self, _: &OpenTopology, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_topology_modal(None, cx);
     }
 
     fn on_close_capture(&mut self, _: &CloseCapture, _window: &mut Window, cx: &mut Context<Self>) {
@@ -6734,7 +7556,7 @@ impl WirefinApp {
         })
     }
 
-    fn decrypted_txs_for_traces(&self) -> HashMap<FlowId, Vec<ProtocolTransaction>> {
+    pub(crate) fn decrypted_txs_for_traces(&self) -> HashMap<FlowId, Vec<ProtocolTransaction>> {
         let mut map = HashMap::new();
         let has_any_keys = self.sslkeylog.is_some()
             || self.tlcp_keylog.is_some()
@@ -6771,7 +7593,11 @@ impl WirefinApp {
         map
     }
 
-    fn open_trace_waterfall(&mut self, trace_id: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn open_trace_waterfall(
+        &mut self,
+        trace_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.trace_waterfall_id = trace_id;
         self.trace_waterfall_open = true;
         cx.notify();
@@ -9518,7 +10344,7 @@ impl WirefinApp {
                                         }),
                                     )),
                             )
-                            // Collapsible 18 tools catalog
+                            // Collapsible 19 tools catalog
                             .child(
                                 v_flex()
                                     .border_t_1()
@@ -9539,7 +10365,7 @@ impl WirefinApp {
                                                     .text_size(tokens::FONT_COMPACT)
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.fg)
-                                                    .child(crate::i18n::tr("已暴露工具（18）")),
+                                                    .child(crate::i18n::tr("已暴露工具（19）")),
                                             )
                                             .child(wf_icon_colored(
                                                 if self.mcp_tools_expanded {
@@ -9562,7 +10388,7 @@ impl WirefinApp {
                                                 .text_color(pal.muted)
                                                 .child(crate::i18n::tr("• open_capture          打开并分析 .pcap / .pcapng（含 DSB 密钥）"))
                                                 .child(crate::i18n::tr("• get_capture_summary   全局抓包总览、协议分布与最慢/异常流"))
-                                                .child(crate::i18n::tr("• list_flows            按协议/异常/关键词筛选与排序会话链"))
+                                                .child(crate::i18n::tr("• list_flows            按协议/节点/异常/关键词筛选与排序会话链"))
                                                 .child(crate::i18n::tr("• get_flow_timeline     获取阶段时序、延迟热点、断口与 DNS 关联"))
                                                 .child(crate::i18n::tr("• get_flow_transactions 提取 9 大协议解码事务（JSON/SQL/Protobuf/报错）"))
                                                 .child(crate::i18n::tr("• search_payloads       全抓包深度搜索 URL/SQL/Redis/Kafka/ORA/JSON"))
@@ -9574,6 +10400,7 @@ impl WirefinApp {
                                                 .child(crate::i18n::tr("• compare_flows         对比两条会话延迟、重传与事务差异"))
                                                 .child(crate::i18n::tr("• list_traces           列出全抓包分布式 Trace ID（W3C/B3/SW8/ReqID/Kafka/SQL/SIP）"))
                                                 .child(crate::i18n::tr("• get_trace_waterfall   还原指定 Trace ID 跨流调用瀑布与 TCP/TLS 网络诊断"))
+                                                .child(crate::i18n::tr("• get_service_topology  生成服务/节点调用拓扑图（JSON / Mermaid，含延迟与错误率）"))
                                                 .child(crate::i18n::tr("• list_interfaces       列出本机网卡与 BPF 抓包权限状态"))
                                                 .child(crate::i18n::tr("• capture_live          定向定时/定包无头实时抓包并立即分析"))
                                                 .child(crate::i18n::tr("• start_capture         后台非阻塞开始抓包（边复现边抓）"))
@@ -9696,6 +10523,11 @@ impl WirefinApp {
             "Ctrl+Q",
         );
 
+        #[cfg(target_os = "macos")]
+        let (k_append, k_topo) = ("⌘⇧O", "⌘⇧N");
+        #[cfg(not(target_os = "macos"))]
+        let (k_append, k_topo) = ("Ctrl+Shift+O", "Ctrl+Shift+N");
+
         let group_card = |title: &'static str, rows: Vec<(&'static str, &'static str)>| {
             let mut card = v_flex()
                 .p(tokens::SPACE_3)
@@ -9733,6 +10565,7 @@ impl WirefinApp {
                 crate::i18n::tr("文件与捕获"),
                 vec![
                     (k_open, crate::i18n::tr("打开抓包文件 (.pcap / .pcapng)")),
+                    (k_append, crate::i18n::tr("追加合并抓包文件为新节点")),
                     (k_cap, crate::i18n::tr("开始 / 停止实时抓包")),
                     (k_iface, crate::i18n::tr("选择网卡与 BPF 过滤")),
                     (k_ssh_cap, crate::i18n::tr("远程 SSH 抓包")),
@@ -9757,6 +10590,7 @@ impl WirefinApp {
                 vec![
                     (k_follow, crate::i18n::tr("追踪流 (Follow Stream)")),
                     (k_trace, crate::i18n::tr("跨流 Trace 瀑布")),
+                    (k_topo, crate::i18n::tr("服务/节点调用拓扑图")),
                     (k_expert, crate::i18n::tr("专家异常信息")),
                     (k_stats, crate::i18n::tr("协议与端点统计")),
                     (k_trend, crate::i18n::tr("TCP 趋势图")),
@@ -9917,6 +10751,12 @@ impl WirefinApp {
                 None
             };
 
+            let is_multi_node = self.is_multi_node_session();
+            let node_badge = is_multi_node.then(|| flow.capture_node.clone()).flatten();
+            let node_colors = node_badge
+                .as_deref()
+                .map(|n| node_badge_colors(node_color_index(n), dark));
+
             let row_tint = if selected {
                 active_bg
             } else if is_linked {
@@ -9983,6 +10823,16 @@ impl WirefinApp {
                         cx.notify();
                     }),
                 )
+                .when_some(node_colors, |el, (nfg, _, _)| {
+                    el.child(
+                        div()
+                            .w(px(2.))
+                            .h(px(28.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(nfg),
+                    )
+                })
                 .child(div().size(px(7.)).rounded_full().bg(dot_color))
                 .child(
                     v_flex()
@@ -10056,6 +10906,12 @@ impl WirefinApp {
                                         .flex_shrink_0()
                                         .items_center()
                                         .gap_1()
+                                        .when_some(
+                                            node_badge.zip(node_colors),
+                                            |el, (node_lbl, (nfg, nbg, nbd))| {
+                                                el.child(pill_badge(node_lbl, nfg, nbg, nbd))
+                                            },
+                                        )
                                         .when_some(link_badge, |el, lbl| {
                                             el.child(pill_badge(
                                                 lbl,
@@ -10257,8 +11113,14 @@ impl WirefinApp {
             let mut group_order: Vec<String> = Vec::new();
             let mut group_map: HashMap<String, Vec<&FlowChain>> = HashMap::new();
             let unknown_proc = self.t("flows.unknown_proc");
+            let unknown_node = self.t("flows.unknown_node");
             for flow in &flows {
-                let key = if self.flow_group_mode == "process" {
+                let key = if self.flow_group_mode == "node" {
+                    flow.capture_node
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| unknown_node.to_string())
+                } else if self.flow_group_mode == "process" {
                     flow.process
                         .as_ref()
                         .map(|p| p.name.clone())
@@ -10724,7 +11586,26 @@ impl WirefinApp {
                                         cx.notify();
                                     },
                                 )),
-                            ),
+                            )
+                            .when(self.is_multi_node_session(), |track| {
+                                track.child(
+                                    segmented_item(
+                                        "flow-grp-node",
+                                        self.t("flows.group.node"),
+                                        self.flow_group_mode == "node",
+                                        pal,
+                                    )
+                                    .flex_1()
+                                    .flex()
+                                    .justify_center()
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.flow_group_mode = "node";
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
                     )
                     .when(
                         self.filter.has_active_chips() || !self.applied_filter_chips.is_empty(),
@@ -12656,6 +13537,16 @@ impl WirefinApp {
                                 tokens::ICON_XS,
                                 muted,
                             ))
+                            .when_some(
+                                self.is_multi_node_session()
+                                    .then(|| flow.capture_node.clone())
+                                    .flatten(),
+                                |el, node_lbl| {
+                                    let (nfg, nbg, nbd) =
+                                        node_badge_colors(node_color_index(&node_lbl), dark);
+                                    el.child(pill_badge(node_lbl, nfg, nbg, nbd))
+                                },
+                            )
                             .when(show_distinct_service, |el| {
                                 el.child(
                                     div()
@@ -21463,31 +22354,69 @@ impl WirefinApp {
         if is_ssh_tab {
             let saved_hosts = self.app_settings.saved_ssh_hosts.clone();
             if !saved_hosts.is_empty() {
+                let multi_sel_count = saved_hosts
+                    .iter()
+                    .filter(|h| self.ssh_multi_selected.contains(&h.label))
+                    .count();
+                let saved_hdr_label = if multi_sel_count >= 2 {
+                    self.t("ssh.saved_hosts_multi")
+                        .replace("{n}", &multi_sel_count.to_string())
+                } else {
+                    self.t("ssh.saved_hosts").to_string()
+                };
                 ssh_body = ssh_body.child(
                     v_flex()
                         .gap_1()
                         .child(
-                            div()
-                                .text_size(tokens::FONT_CAPTION)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(muted)
-                                .child(self.t("ssh.saved_hosts")),
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if multi_sel_count >= 2 {
+                                            pal.primary
+                                        } else {
+                                            muted
+                                        })
+                                        .child(SharedString::from(saved_hdr_label)),
+                                )
+                                .when(multi_sel_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .id("ssh-multi-clear")
+                                            .px(tokens::SPACE_1)
+                                            .rounded(tokens::RADIUS_XS)
+                                            .cursor_pointer()
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(muted)
+                                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ssh_multi_selected.clear();
+                                                cx.notify();
+                                            }))
+                                            .child(self.t("ssh.multi_clear")),
+                                    )
+                                }),
                         )
                         .child(h_flex().gap_1().flex_wrap().children(
                             saved_hosts.into_iter().enumerate().map(|(si, sh)| {
                                 let lbl = sh.label.clone();
+                                let lbl_toggle = lbl.clone();
                                 let lbl_del = lbl.clone();
+                                let is_checked = self.ssh_multi_selected.contains(&lbl);
                                 h_flex()
                                     .id(("ssh-saved-chip", si))
                                     .h(px(24.))
-                                    .pl(px(8.))
+                                    .pl(px(5.))
                                     .pr(px(4.))
                                     .gap(tokens::SPACE_1)
                                     .items_center()
                                     .rounded(tokens::RADIUS_SM)
                                     .border_1()
-                                    .border_color(border)
-                                    .bg(card_bg)
+                                    .border_color(if is_checked { pal.primary_bd } else { border })
+                                    .bg(if is_checked { pal.primary_bg } else { card_bg })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .on_mouse_down(
@@ -21499,9 +22428,50 @@ impl WirefinApp {
                                     )
                                     .child(
                                         div()
+                                            .id(("ssh-saved-chk", si))
+                                            .w(px(14.))
+                                            .h(px(14.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(tokens::RADIUS_XS)
+                                            .border_1()
+                                            .border_color(if is_checked {
+                                                pal.primary
+                                            } else {
+                                                pal.border_strong
+                                            })
+                                            .bg(if is_checked { pal.primary } else { pal.surface })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this.ssh_multi_selected.remove(&lbl_toggle)
+                                                    {
+                                                        this.ssh_multi_selected
+                                                            .insert(lbl_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .when(is_checked, |box_el| {
+                                                box_el.child(wf_icon_colored(
+                                                    IconName::Check,
+                                                    px(10.),
+                                                    pal.primary_fg,
+                                                ))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
                                             .font_family(mono.clone())
                                             .text_size(tokens::FONT_CAPTION)
-                                            .text_color(pal.fg)
+                                            .text_color(if is_checked {
+                                                pal.primary
+                                            } else {
+                                                pal.fg
+                                            })
                                             .child(SharedString::from(lbl)),
                                     )
                                     .child(
@@ -21514,6 +22484,7 @@ impl WirefinApp {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _window, cx| {
                                                     cx.stop_propagation();
+                                                    this.ssh_multi_selected.remove(&lbl_del);
                                                     this.app_settings
                                                         .saved_ssh_hosts
                                                         .retain(|h| h.label != lbl_del);
@@ -22560,12 +23531,31 @@ impl WirefinApp {
                             }))
                         }),
                     )
-                    .child(
-                        action_btn_primary("ssh-start-btn", self.t("ssh.btn.start"), false, pal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_remote_ssh_capture(None, cx);
-                            })),
-                    ),
+                    .child({
+                        let multi_n = self
+                            .app_settings
+                            .saved_ssh_hosts
+                            .iter()
+                            .filter(|h| self.ssh_multi_selected.contains(&h.label))
+                            .count();
+                        let start_lbl: SharedString = if multi_n >= 2 {
+                            SharedString::from(
+                                self.t("ssh.btn.start_multi")
+                                    .replace("{n}", &multi_n.to_string()),
+                            )
+                        } else {
+                            SharedString::from(self.t("ssh.btn.start"))
+                        };
+                        action_btn_primary("ssh-start-btn", start_lbl, false, pal).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if multi_n >= 2 {
+                                    this.start_multi_remote_ssh_capture(cx);
+                                } else {
+                                    this.start_remote_ssh_capture(None, cx);
+                                }
+                            }),
+                        )
+                    }),
             );
 
         // Keep identical Compact dimensions across Local and Remote SSH tabs so switching
@@ -23185,11 +24175,14 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
+        let is_multi_node = self.is_multi_node_session();
         let active_wf = self.trace_waterfall_id.as_deref().and_then(|tid| {
             self.cached_trace_waterfall
                 .as_ref()
-                .and_then(|(_, _, _, ctid, cinf, wf)| {
-                    (*ctid == tid && *cinf == self.trace_waterfall_show_inferred)
+                .and_then(|(_, _, _, ctid, cinf, ccal, wf)| {
+                    (*ctid == tid
+                        && *cinf == self.trace_waterfall_show_inferred
+                        && *ccal == self.trace_waterfall_calibrate_clocks)
                         .then_some(wf.as_ref())
                         .flatten()
                 })
@@ -23562,6 +24555,18 @@ impl WirefinApp {
                                                     .child("└"),
                                             )
                                         })
+                                        .when_some(
+                                            is_multi_node
+                                                .then(|| span.capture_node.clone())
+                                                .flatten(),
+                                            |row, node_lbl| {
+                                                let (nfg, nbg, nbd) = node_badge_colors(
+                                                    node_color_index(&node_lbl),
+                                                    dark,
+                                                );
+                                                row.child(pill_badge(node_lbl, nfg, nbg, nbd))
+                                            },
+                                        )
                                         .child(pill_badge(
                                             span.protocol.clone(),
                                             if is_inferred { pal.blue } else { pal.violet },
@@ -23830,17 +24835,31 @@ impl WirefinApp {
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_MICRO)
-                                        .text_color(pal.muted)
-                                        .child(SharedString::from(format!(
-                                            "{} flows · {} spans · {}",
-                                            summary.flow_ids.len(),
-                                            summary.span_count,
-                                            protos_str
-                                        ))),
+                                    h_flex()
+                                        .items_center()
+                                        .gap(tokens::SPACE_1_5)
+                                        .min_w_0()
+                                        .when(summary.nodes.len() >= 2, |row| {
+                                            row.child(pill_badge(
+                                                format!("{} nodes", summary.nodes.len()),
+                                                pal.blue,
+                                                pal.blue_bg,
+                                                pal.blue_bd,
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(format!(
+                                                    "{} flows · {} spans · {}",
+                                                    summary.flow_ids.len(),
+                                                    summary.span_count,
+                                                    protos_str
+                                                ))),
+                                        ),
                                 ),
                         )
                         .child(
@@ -23915,6 +24934,9 @@ impl WirefinApp {
         let inferred_tip = self.t("trace.inferred_tip");
         let inferred_toggle_lbl = self.t("trace.inferred_toggle");
         let show_inferred = self.trace_waterfall_show_inferred;
+        let cal_clocks = self.trace_waterfall_calibrate_clocks;
+        let cal_clocks_lbl = self.t("trace.clock_calibrate");
+        let cal_clocks_tip = self.t("trace.clock_calibrate_tip");
 
         modal_overlay("trace-wf-backdrop", dark)
             .on_mouse_down(
@@ -24014,7 +25036,49 @@ impl WirefinApp {
                             } else {
                                 inferred_toggle_lbl.to_string()
                             };
-                            bar.child(
+                            bar.when(is_multi_node, |b| {
+                                b.child(
+                                    h_flex()
+                                        .id("trace-wf-clock-cal-toggle")
+                                        .flex_shrink_0()
+                                        .h(tokens::CONTROL_H_SM)
+                                        .px(tokens::SPACE_2)
+                                        .gap(tokens::SPACE_1_5)
+                                        .items_center()
+                                        .rounded(tokens::RADIUS_MD)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(pal.surface_hover))
+                                        .tooltip(move |window, cx| {
+                                            wf_help_tooltip(cal_clocks_tip, pal, window, cx)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.trace_waterfall_calibrate_clocks =
+                                                    !this.trace_waterfall_calibrate_clocks;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(tokens::FONT_CAPTION)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if cal_clocks {
+                                                    pal.fg
+                                                } else {
+                                                    pal.muted
+                                                })
+                                                .child(cal_clocks_lbl),
+                                        )
+                                        .child(mac_switch(
+                                            "trace-wf-clock-cal-switch",
+                                            cal_clocks,
+                                            pal,
+                                        )),
+                                )
+                            })
+                            .child(
                                 h_flex()
                                     .id("trace-wf-inferred-toggle")
                                     .flex_shrink_0()
@@ -24125,9 +25189,9 @@ impl WirefinApp {
         };
 
         let item_count = if menu.in_waterfall {
-            3 + usize::from(menu.span_flow_id.is_some()) + usize::from(menu.span_id.is_some())
+            4 + usize::from(menu.span_flow_id.is_some()) + usize::from(menu.span_id.is_some())
         } else {
-            3
+            4
         };
         let sep_count = if menu.in_waterfall {
             1 + usize::from(menu.span_flow_id.is_some())
@@ -24142,6 +25206,7 @@ impl WirefinApp {
         let tid_open = menu.trace_id.clone();
         let tid_copy = menu.trace_id.clone();
         let tid_filter = menu.trace_id.clone();
+        let tid_topo = menu.trace_id.clone();
         let span_fid = menu.span_flow_id;
         let span_tx = menu.span_tx_index;
         let span_id = menu.span_id.clone();
@@ -24251,24 +25316,45 @@ impl WirefinApp {
             );
         }
 
-        panel = panel.child(
-            menu_item_shell(
-                "tctx-filter",
-                "tctx-grp-filter",
-                self.t("trace.filter_by"),
-                None,
-                mono.clone(),
-                icon_style(IconName::Funnel),
-                pal,
+        panel = panel
+            .child(
+                menu_item_shell(
+                    "tctx-filter",
+                    "tctx-grp-filter",
+                    self.t("trace.filter_by"),
+                    None,
+                    mono.clone(),
+                    icon_style(IconName::Funnel),
+                    pal,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.filter_by_trace_id(&tid_filter, window, cx);
+                    }),
+                ),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.filter_by_trace_id(&tid_filter, window, cx);
-                }),
-            ),
-        );
+            .child(
+                menu_item_shell(
+                    "tctx-topology",
+                    "tctx-grp-topology",
+                    self.t("trace.ctx.open_topology"),
+                    None,
+                    mono.clone(),
+                    icon_style(IconName::Globe),
+                    pal,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.trace_ctx_menu = None;
+                        this.trace_waterfall_open = false;
+                        this.open_topology_modal(Some(tid_topo.clone()), cx);
+                    }),
+                ),
+            );
 
         if menu.in_waterfall {
             panel = panel.child(self.menu_sep(cx)).child(
@@ -26423,10 +27509,23 @@ impl WirefinApp {
                             .active_ebpf_status
                             .as_deref()
                             .is_some_and(|st| st.starts_with("ERROR:") || st == "no-targets");
+                        let has_multi_workers = self.live_node_workers.len() >= 2;
                         h_flex()
                             .id("status-capture-indicator")
+                            .h(px(18.))
+                            .px(tokens::SPACE_1)
                             .gap(tokens::SPACE_1)
                             .items_center()
+                            .rounded(tokens::RADIUS_SM)
+                            .when(has_multi_workers, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.capture_nodes_popover_open =
+                                            !this.capture_nodes_popover_open;
+                                        cx.notify();
+                                    }))
+                            })
                             .when_some(ebpf_tip_text, |el, tip| {
                                 el.tooltip(move |window, cx| {
                                     wf_help_tooltip(tip.clone(), pal, window, cx)
@@ -26591,6 +27690,29 @@ impl WirefinApp {
                                     .child(SharedString::from(label)),
                             )
                     })
+                    .when(!self.flows.is_empty(), |row| {
+                        row.child(div().w(px(1.)).h(px(12.)).bg(border)).child(
+                            h_flex()
+                                .id("status-topology-btn")
+                                .h(px(18.))
+                                .gap(tokens::SPACE_1)
+                                .items_center()
+                                .px(tokens::SPACE_1_5)
+                                .rounded(tokens::RADIUS_SM)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.surface_hover))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.open_topology_modal(None, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(muted)
+                                        .child(self.t("status.topology")),
+                                ),
+                        )
+                    })
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         h_flex()
@@ -26621,6 +27743,492 @@ impl WirefinApp {
                             .text_size(tokens::FONT_CAPTION)
                             .text_color(muted)
                             .child(SharedString::from(self.update_status.clone())),
+                    ),
+            )
+    }
+
+    fn render_node_filter_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let nodes = self.distinct_capture_nodes();
+        let all_active = self.filter.only_nodes.is_empty();
+        let total_nodes = nodes.len();
+        let offsets = self.effective_node_clock_offsets();
+        let has_skew = offsets.values().any(|&v| v.unsigned_abs() >= 1_000_000);
+
+        h_flex()
+            .id("node-filter-strip")
+            .h(px(30.))
+            .px(tokens::SPACE_3)
+            .gap(tokens::SPACE_1_5)
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(pal.border)
+            .bg(pal.shell)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap(tokens::SPACE_1_5)
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(self.t("nodes.strip.label")),
+                    )
+                    .child(
+                        h_flex()
+                            .id("node-chip-all")
+                            .h(px(20.))
+                            .px(tokens::SPACE_2)
+                            .items_center()
+                            .rounded(tokens::RADIUS_SM)
+                            .border_1()
+                            .border_color(if all_active {
+                                pal.primary_bd
+                            } else {
+                                pal.border
+                            })
+                            .bg(if all_active {
+                                pal.primary_bg
+                            } else {
+                                pal.surface
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.surface_hover))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.filter.only_nodes.clear();
+                                this.reconcile_selection();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_MICRO)
+                                    .font_weight(if all_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if all_active { pal.primary } else { pal.muted })
+                                    .child(SharedString::from(format!(
+                                        "{} ({total_nodes})",
+                                        self.t("nodes.strip.all")
+                                    ))),
+                            ),
+                    )
+                    .children(nodes.into_iter().enumerate().map(|(ni, (node, count))| {
+                        let (nfg, nbg, nbd) = node_badge_colors(node_color_index(&node), dark);
+                        let is_selected = self.filter.only_nodes.contains(&node);
+                        let dimmed = !all_active && !is_selected;
+                        let node_click = node.clone();
+                        let live_worker = self.live_node_workers.iter().find(|w| w.label == node);
+                        let has_err = live_worker
+                            .and_then(|w| w.error.lock().ok().and_then(|e| e.clone()))
+                            .is_some();
+                        let label_text = format!("{node}  {count}");
+                        h_flex()
+                            .id(("node-chip", ni))
+                            .h(px(20.))
+                            .px(tokens::SPACE_2)
+                            .gap(tokens::SPACE_1)
+                            .items_center()
+                            .flex_shrink_0()
+                            .rounded(tokens::RADIUS_SM)
+                            .border_1()
+                            .border_color(if is_selected { nfg } else { nbd })
+                            .bg(if is_selected { nbg } else { pal.surface })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(nbg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    let multi = ev.modifiers.platform
+                                        || ev.modifiers.control
+                                        || ev.modifiers.shift;
+                                    if multi {
+                                        if !this.filter.only_nodes.remove(&node_click) {
+                                            this.filter.only_nodes.insert(node_click.clone());
+                                        }
+                                    } else if this.filter.only_nodes.len() == 1
+                                        && this.filter.only_nodes.contains(&node_click)
+                                    {
+                                        this.filter.only_nodes.clear();
+                                    } else {
+                                        this.filter.only_nodes.clear();
+                                        this.filter.only_nodes.insert(node_click.clone());
+                                    }
+                                    this.reconcile_selection();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().size(px(6.)).rounded_full().bg(if has_err {
+                                pal.red
+                            } else {
+                                nfg
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_MICRO)
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if dimmed { pal.faint } else { nfg })
+                                    .child(SharedString::from(label_text)),
+                            )
+                    })),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap(tokens::SPACE_2)
+                    .items_center()
+                    .when(has_skew, |el| {
+                        el.child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.muted)
+                                .child(self.t("nodes.strip.clock_synced")),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .id("node-strip-open-topo")
+                            .h(px(20.))
+                            .px(tokens::SPACE_2)
+                            .gap(tokens::SPACE_1)
+                            .items_center()
+                            .rounded(tokens::RADIUS_SM)
+                            .border_1()
+                            .border_color(pal.primary_bd)
+                            .bg(pal.primary_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(pal.primary))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.open_topology_modal(None, cx);
+                            }))
+                            .child(wf_icon_colored(IconName::Globe, px(11.), pal.primary))
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_MICRO)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.primary)
+                                    .child(self.t("nodes.strip.open_topology")),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_capture_nodes_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+
+        let mut rows = v_flex().w_full().gap(tokens::SPACE_1_5);
+        for (idx, w) in self.live_node_workers.iter().enumerate() {
+            let (nfg, nbg, nbd) = node_badge_colors(node_color_index(&w.label), dark);
+            let stopped = w.stopped.load(Ordering::Relaxed);
+            let pkts = w.packets_count.load(Ordering::Relaxed);
+            let keys = w.ebpf_keys_count.load(Ordering::Relaxed);
+            let err_msg = w.error.lock().ok().and_then(|e| e.clone());
+            let ebpf_st = w.ebpf_status.lock().ok().and_then(|s| s.clone());
+            let rate_str = format_traffic_rate(w.bytes_per_sec);
+            let total_str = format_bytes(w.total_bytes);
+            let dot_col = if err_msg.is_some() {
+                pal.red
+            } else if stopped {
+                pal.placeholder
+            } else {
+                pal.green
+            };
+            let lbl_stop = w.label.clone();
+            let detail_line = if let Some(ref err) = err_msg {
+                err.clone()
+            } else if w.ebpf_enabled {
+                let st_part = ebpf_st
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("ready hooks="))
+                    .map(|h| format!(" · eBPF {h} hooks"))
+                    .unwrap_or_default();
+                format!(
+                    "{} · {pkts} pkts · {keys} keys{st_part} · {rate_str} ({total_str})",
+                    w.iface
+                )
+            } else {
+                format!("{} · {pkts} pkts · {rate_str} ({total_str})", w.iface)
+            };
+
+            rows = rows.child(
+                h_flex()
+                    .id(("live-node-row", idx))
+                    .w_full()
+                    .px(tokens::SPACE_2)
+                    .py(tokens::SPACE_2)
+                    .gap(tokens::SPACE_2)
+                    .items_center()
+                    .justify_between()
+                    .rounded(tokens::RADIUS_MD)
+                    .border_1()
+                    .border_color(if err_msg.is_some() {
+                        pal.red_bd
+                    } else {
+                        pal.border
+                    })
+                    .bg(if err_msg.is_some() {
+                        pal.red_bg
+                    } else {
+                        pal.workspace
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(tokens::SPACE_0_5)
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .child(status_dot(dot_col))
+                                    .child(pill_badge(w.label.clone(), nfg, nbg, nbd))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(if stopped {
+                                                pal.placeholder
+                                            } else {
+                                                pal.green
+                                            })
+                                            .child(if err_msg.is_some() {
+                                                self.t("nodes.popover.status_error")
+                                            } else if stopped {
+                                                self.t("nodes.popover.status_stopped")
+                                            } else {
+                                                self.t("nodes.popover.status_running")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(if err_msg.is_some() {
+                                        pal.red
+                                    } else {
+                                        pal.muted
+                                    })
+                                    .child(SharedString::from(detail_line)),
+                            ),
+                    )
+                    .when(!stopped, |row| {
+                        row.child(
+                            action_btn_ghost(
+                                ("live-node-stop", idx),
+                                self.t("nodes.popover.stop_one"),
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _window, cx| {
+                                    this.stop_single_node_worker(&lbl_stop, cx);
+                                },
+                            )),
+                        )
+                    }),
+            );
+        }
+
+        deferred(
+            div()
+                .id("capture-nodes-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.capture_nodes_popover_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("capture-nodes-popover-card")
+                        .occlude()
+                        .absolute()
+                        .left(tokens::SPACE_3)
+                        .bottom(px(34.))
+                        .w(px(440.))
+                        .max_h(px(360.))
+                        .rounded(tokens::RADIUS_POPOVER)
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .bg(pal.surface)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            h_flex()
+                                .px(tokens::SPACE_3)
+                                .py(tokens::SPACE_2)
+                                .justify_between()
+                                .items_center()
+                                .rounded_t(tokens::RADIUS_LG)
+                                .border_b_1()
+                                .border_color(pal.border)
+                                .bg(pal.shell)
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child(self.t("nodes.popover.title")),
+                                )
+                                .child(
+                                    action_btn_secondary(
+                                        "live-nodes-stop-all",
+                                        self.t("nodes.popover.stop_all"),
+                                        !self.capture_running,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.capture_nodes_popover_open = false;
+                                            this.stop_live_capture(cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("capture-nodes-popover-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(tokens::SPACE_2)
+                                .child(rows),
+                        ),
+                ),
+        )
+        .with_priority(45)
+    }
+
+    fn render_pending_drop_modal(&self, path: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let fname = std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path)
+            .to_string();
+        let node_preview = Self::infer_node_label_from_path(path);
+        let path_replace = path.to_string();
+        let path_append = path.to_string();
+
+        modal_overlay("pending-drop-overlay", dark)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    cx.stop_propagation();
+                    this.pending_drop_path = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                modal_card_auto("pending-drop-card", ModalTier::Compact, pal)
+                    .child(
+                        modal_header_bar(pal)
+                            .child(modal_title(self.t("drop_merge.title"), pal))
+                            .child(modal_close_btn("pending-drop-close", pal).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.pending_drop_path = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .p(tokens::SPACE_4)
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_size(tokens::FONT_BODY)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .truncate()
+                                    .child(SharedString::from(fname)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(pal.muted)
+                                    .child(SharedString::from(
+                                        self.t("drop_merge.desc").replace("{node}", &node_preview),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        modal_footer_bar(pal)
+                            .child(
+                                action_btn_ghost(
+                                    "pending-drop-cancel",
+                                    self.t("common.cancel"),
+                                    pal,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.pending_drop_path = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .child(
+                                        action_btn_secondary(
+                                            "pending-drop-replace",
+                                            self.t("drop_merge.replace"),
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _window, cx| {
+                                                this.load_capture_path(&path_replace, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        action_btn_primary(
+                                            "pending-drop-append",
+                                            self.t("drop_merge.append"),
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _window, cx| {
+                                                this.append_capture_path(&path_append, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -26934,6 +28542,7 @@ impl Render for WirefinApp {
         self.reconcile_selection();
         self.ensure_current_flow_deep_cached();
         self.ensure_trace_modal_cached();
+        self.ensure_topology_modal_cached();
         let menu_state = self.current_menu_state();
         self.sync_native_menus_if_needed(cx);
 
@@ -26988,6 +28597,9 @@ impl Render for WirefinApp {
             .child(self.render_title_bar(cx))
             .when(!is_empty_start, |this| {
                 this.child(self.render_display_filter_bar(search_focused, cx))
+            })
+            .when(!is_empty_start && self.is_multi_node_session(), |this| {
+                this.child(self.render_node_filter_strip(cx))
             })
             .child(if is_empty_start {
                 self.render_empty_workspace(cx).into_any_element()
@@ -27051,6 +28663,9 @@ impl Render for WirefinApp {
             .when(self.trace_waterfall_open, |this| {
                 this.child(self.render_trace_waterfall_modal(cx))
             })
+            .when(self.topology_open, |this| {
+                this.child(self.render_topology_modal(cx))
+            })
             .when_some(self.trace_ctx_menu.as_ref(), |this, menu| {
                 this.child(self.render_trace_ctx_menu(menu, window, cx))
             })
@@ -27065,6 +28680,13 @@ impl Render for WirefinApp {
             })
             .when(self.sslkeylog_open, |this| {
                 this.child(self.render_sslkeylog_modal(cx))
+            })
+            .when(
+                self.capture_nodes_popover_open && self.live_node_workers.len() >= 2,
+                |this| this.child(self.render_capture_nodes_popover(cx)),
+            )
+            .when_some(self.pending_drop_path.as_deref(), |this, path| {
+                this.child(self.render_pending_drop_modal(path, cx))
             })
             .when(self.update_modal_open, |this| {
                 this.child(self.render_update_modal(cx))
@@ -27137,8 +28759,10 @@ impl Render for WirefinApp {
                 el.on_action(cx.listener(Self::on_export_filtered_flows))
             })
             .when(menu_state.has_flows, |el| {
-                el.on_action(cx.listener(Self::on_cycle_time_mode))
+                el.on_action(cx.listener(Self::on_append_capture_file))
+                    .on_action(cx.listener(Self::on_cycle_time_mode))
                     .on_action(cx.listener(Self::on_open_trace_waterfall))
+                    .on_action(cx.listener(Self::on_open_topology))
                     .on_action(cx.listener(Self::on_open_expert_info))
                     .on_action(cx.listener(Self::on_open_stats))
             })
@@ -27526,7 +29150,7 @@ fn ensure_pcapng_extension(mut path: std::path::PathBuf) -> std::path::PathBuf {
     path
 }
 
-fn copy_text_to_clipboard(text: &str, cx: &App) {
+pub(crate) fn copy_text_to_clipboard(text: &str, cx: &App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
 }
 

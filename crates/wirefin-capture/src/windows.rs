@@ -643,6 +643,7 @@ impl PacketSource for LibpcapSource {
                         data: bytes,
                         process: None,
                         iface: Some(self.config.iface.clone()),
+                        capture_node: None,
                     });
                 }
                 0 => break, // No packet ready right now.

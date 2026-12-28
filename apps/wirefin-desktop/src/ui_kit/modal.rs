@@ -13,6 +13,7 @@ pub enum ModalTier {
     Standard,
     Settings,
     Wide,
+    Canvas,
 }
 
 impl ModalTier {
@@ -22,6 +23,7 @@ impl ModalTier {
             Self::Standard => (tokens::MODAL_STANDARD_W, tokens::MODAL_STANDARD_H),
             Self::Settings => (tokens::MODAL_SETTINGS_W, tokens::MODAL_SETTINGS_H),
             Self::Wide => (tokens::MODAL_WIDE_W, tokens::MODAL_WIDE_H),
+            Self::Canvas => (tokens::MODAL_CANVAS_W, tokens::MODAL_CANVAS_H),
         }
     }
 }

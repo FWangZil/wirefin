@@ -64,6 +64,8 @@ pub struct TraceSummary {
     pub span_count: usize,
     pub error_spans: usize,
     pub protocols: Vec<String>,
+    /// Distinct capture vantage nodes observing this trace (empty for untagged single-node captures).
+    pub nodes: Vec<String>,
     pub root_operation: String,
     pub root_target: String,
     pub start_ns: u64,
@@ -77,6 +79,8 @@ pub struct TraceSummary {
 pub struct TraceSpanNode {
     pub flow_id: FlowId,
     pub tx_index: Option<usize>,
+    /// Capture vantage node where this span's packets were observed (if multi-node / labeled).
+    pub capture_node: Option<String>,
     pub correlation: TraceSpanCorrelation,
     pub protocol: String,
     pub service_name: String,
@@ -493,6 +497,24 @@ fn synthetic_inferred_trace(trace_id: &str, proto: &str) -> TraceContext {
     }
 }
 
+fn calibrate_flow_ts(
+    flow: &FlowChain,
+    ts_ns: u64,
+    node_clock_offsets: Option<&HashMap<String, i64>>,
+) -> u64 {
+    let Some(offsets) = node_clock_offsets else {
+        return ts_ns;
+    };
+    let Some(node) = flow.capture_node.as_deref() else {
+        return ts_ns;
+    };
+    let Some(&offset_ns) = offsets.get(node) else {
+        return ts_ns;
+    };
+    crate::engine::apply_clock_offset_ns(ts_ns, offset_ns)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_inferred_downstream_spans(
     flows: &[FlowChain],
     extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
@@ -502,6 +524,7 @@ fn collect_inferred_downstream_spans(
     window_start_ns: u64,
     window_end_ns: u64,
     dir: &ServiceDirectory,
+    node_clock_offsets: Option<&HashMap<String, i64>>,
 ) -> Vec<TraceSpanNode> {
     let pre_ns = window_start_ns.saturating_sub(2_000_000);
     let post_ns = window_end_ns.saturating_add(5_000_000);
@@ -513,8 +536,10 @@ fn collect_inferred_downstream_spans(
         if explicit_flow_ids.contains(&flow.id) || !is_headless_infra_proto(flow.app_proto) {
             continue;
         }
+        let flow_start_cal = calibrate_flow_ts(flow, flow.start_ns, node_clock_offsets);
+        let flow_end_cal = calibrate_flow_ts(flow, flow.end_ns, node_clock_offsets);
         // Quick coarse time overlap check on flow bounds before dissecting transactions.
-        if flow.end_ns < dns_pre_ns || flow.start_ns > post_ns {
+        if flow_end_cal < dns_pre_ns || flow_start_cal > post_ns {
             continue;
         }
         let client_ip = flow.key.client.ip.to_string();
@@ -542,7 +567,8 @@ fn collect_inferred_downstream_spans(
                     if pkt.direction != Direction::Outbound {
                         continue;
                     }
-                    if pkt.timestamp_ns < dns_pre_ns || pkt.timestamp_ns > post_ns {
+                    let pkt_ts = calibrate_flow_ts(flow, pkt.timestamp_ns, node_clock_offsets);
+                    if pkt_ts < dns_pre_ns || pkt_ts > post_ns {
                         continue;
                     }
                     if let Some(pid) = pkt.pair_id
@@ -551,9 +577,10 @@ fn collect_inferred_downstream_spans(
                         continue;
                     }
                     let peer = flow.find_peer(pkt.id);
-                    let end_ns =
-                        peer.map_or(pkt.timestamp_ns, |r| r.timestamp_ns.max(pkt.timestamp_ns));
-                    let duration_ms = end_ns.saturating_sub(pkt.timestamp_ns) as f64 / 1_000_000.0;
+                    let end_ns = peer.map_or(pkt_ts, |r| {
+                        calibrate_flow_ts(flow, r.timestamp_ns, node_clock_offsets).max(pkt_ts)
+                    });
+                    let duration_ms = end_ns.saturating_sub(pkt_ts) as f64 / 1_000_000.0;
                     let status = peer
                         .map(|r| {
                             if r.summary.contains("NXDOMAIN") {
@@ -582,6 +609,7 @@ fn collect_inferred_downstream_spans(
                     candidates.push(TraceSpanNode {
                         flow_id: flow.id,
                         tx_index: None,
+                        capture_node: flow.capture_node.clone(),
                         correlation: TraceSpanCorrelation::InferredWindow,
                         protocol: "DNS".to_string(),
                         service_name: flow.service_name.clone(),
@@ -596,7 +624,7 @@ fn collect_inferred_downstream_spans(
                         severity: sev,
                         trace: synthetic_inferred_trace(canonical_trace_id, "dns"),
                         depth: 1,
-                        start_ns: pkt.timestamp_ns,
+                        start_ns: pkt_ts,
                         end_ns,
                         offset_ms: 0.0,
                         duration_ms,
@@ -623,7 +651,9 @@ fn collect_inferred_downstream_spans(
             {
                 continue;
             }
-            let (tx_start, tx_end) = tx_time_window(flow, tx);
+            let (raw_start, raw_end) = tx_time_window(flow, tx);
+            let tx_start = calibrate_flow_ts(flow, raw_start, node_clock_offsets);
+            let tx_end = calibrate_flow_ts(flow, raw_end, node_clock_offsets).max(tx_start);
             if tx_start < pre_ns || tx_start > post_ns {
                 continue;
             }
@@ -632,6 +662,7 @@ fn collect_inferred_downstream_spans(
             candidates.push(TraceSpanNode {
                 flow_id: flow.id,
                 tx_index: Some(tx_idx),
+                capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::InferredWindow,
                 protocol: tx.kind.label().to_string(),
                 service_name: flow.service_name.clone(),
@@ -660,10 +691,11 @@ fn collect_inferred_downstream_spans(
         }
 
         // Fallback if the DB/Redis flow started inside the window but had no structured tx dissected.
-        if !emitted_tx && flow.start_ns >= pre_ns && flow.start_ns <= post_ns {
+        if !emitted_tx && flow_start_cal >= pre_ns && flow_start_cal <= post_ns {
             candidates.push(TraceSpanNode {
                 flow_id: flow.id,
                 tx_index: None,
+                capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::InferredWindow,
                 protocol: flow.app_proto.label().to_string(),
                 service_name: flow.service_name.clone(),
@@ -678,8 +710,8 @@ fn collect_inferred_downstream_spans(
                 severity: flow.severity,
                 trace: synthetic_inferred_trace(canonical_trace_id, flow.app_proto.label()),
                 depth: 1,
-                start_ns: flow.start_ns,
-                end_ns: flow.end_ns,
+                start_ns: flow_start_cal,
+                end_ns: flow_end_cal.max(flow_start_cal),
                 offset_ms: 0.0,
                 duration_ms: flow.duration_ms(),
                 gap_before_ms: None,
@@ -726,6 +758,18 @@ pub fn build_trace_waterfall_with_options(
     extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
     include_inferred: bool,
 ) -> Option<TraceWaterfall> {
+    build_trace_waterfall_with_clock_offsets(flows, trace_id, extra_txs, include_inferred, None)
+}
+
+/// Builds a hierarchical waterfall for `trace_id`, optionally merging inferred downstream spans
+/// and applying per-node nanosecond clock offsets (`node_clock_offsets`) without mutating raw timestamps.
+pub fn build_trace_waterfall_with_clock_offsets(
+    flows: &[FlowChain],
+    trace_id: &str,
+    extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+    include_inferred: bool,
+    node_clock_offsets: Option<&HashMap<String, i64>>,
+) -> Option<TraceWaterfall> {
     build_trace_waterfall_inner(
         flows,
         trace_id,
@@ -734,9 +778,11 @@ pub fn build_trace_waterfall_with_options(
         true,
         None,
         None,
+        node_clock_offsets,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_trace_waterfall_inner(
     flows: &[FlowChain],
     trace_id: &str,
@@ -745,6 +791,7 @@ fn build_trace_waterfall_inner(
     scan_inferred: bool,
     prelearned_dir: Option<&ServiceDirectory>,
     candidate_flow_indices: Option<&[usize]>,
+    node_clock_offsets: Option<&HashMap<String, i64>>,
 ) -> Option<TraceWaterfall> {
     let target_lower = trace_id.trim().to_ascii_lowercase();
     if target_lower.is_empty() {
@@ -818,7 +865,9 @@ fn build_trace_waterfall_inner(
                 canonical_trace_id = Some(trace.trace_id.clone());
             }
 
-            let (start_ns, end_ns) = tx_time_window(flow, tx);
+            let (raw_start, raw_end) = tx_time_window(flow, tx);
+            let start_ns = calibrate_flow_ts(flow, raw_start, node_clock_offsets);
+            let end_ns = calibrate_flow_ts(flow, raw_end, node_clock_offsets).max(start_ns);
             let duration_ms = end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
             let caller_service = trace
                 .parent_service
@@ -829,6 +878,7 @@ fn build_trace_waterfall_inner(
             nodes.push(TraceSpanNode {
                 flow_id: flow.id,
                 tx_index: Some(tx_idx),
+                capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::Explicit,
                 protocol: tx.kind.label().to_string(),
                 service_name: flow.service_name.clone(),
@@ -878,9 +928,12 @@ fn build_trace_waterfall_inner(
                 .clone()
                 .or_else(|| service_dir.single_service_for_ip(&client_ip));
             let target_service = service_dir.resolve_target_service(flow, Some(trace));
+            let start_ns = calibrate_flow_ts(flow, flow.start_ns, node_clock_offsets);
+            let end_ns = calibrate_flow_ts(flow, flow.end_ns, node_clock_offsets).max(start_ns);
             nodes.push(TraceSpanNode {
                 flow_id: flow.id,
                 tx_index: None,
+                capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::Explicit,
                 protocol: flow.app_proto.label().to_string(),
                 service_name: flow.service_name.clone(),
@@ -895,8 +948,8 @@ fn build_trace_waterfall_inner(
                 severity: flow.severity,
                 trace: trace.clone(),
                 depth: 0,
-                start_ns: flow.start_ns,
-                end_ns: flow.end_ns,
+                start_ns,
+                end_ns,
                 offset_ms: 0.0,
                 duration_ms: flow.duration_ms(),
                 gap_before_ms: None,
@@ -942,6 +995,7 @@ fn build_trace_waterfall_inner(
             explicit_start_ns,
             explicit_end_ns,
             &service_dir,
+            node_clock_offsets,
         )
     } else {
         Vec::new()
@@ -1226,15 +1280,20 @@ pub fn list_all_traces(
             false,
             Some(&service_dir),
             Some(&candidate_indices),
+            None,
         ) {
             let mut flow_ids: BTreeSet<FlowId> = BTreeSet::new();
             let mut protos: BTreeSet<String> = BTreeSet::new();
+            let mut nodes_set: BTreeSet<String> = BTreeSet::new();
             let mut flow_retrans_counted: HashSet<FlowId> = HashSet::new();
             let mut total_retransmissions = 0u32;
 
             for sp in &wf.spans {
                 flow_ids.insert(sp.flow_id);
                 protos.insert(sp.protocol.clone());
+                if let Some(ref node) = sp.capture_node {
+                    nodes_set.insert(node.clone());
+                }
                 if flow_retrans_counted.insert(sp.flow_id) {
                     total_retransmissions += sp.tcp_retransmissions;
                 }
@@ -1253,6 +1312,7 @@ pub fn list_all_traces(
                 span_count: wf.total_spans,
                 error_spans: wf.error_spans,
                 protocols: protos.into_iter().collect(),
+                nodes: nodes_set.into_iter().collect(),
                 root_operation,
                 root_target,
                 start_ns: wf.start_ns,
@@ -1324,6 +1384,7 @@ mod tests {
             data: Arc::from(frame),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 

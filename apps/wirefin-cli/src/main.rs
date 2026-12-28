@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use wirefin_analyzer::{
-    analyze_packets, build_demo_packets, format_flow_report, read_capture_with_secrets,
-    write_pcapng, write_pcapng_with_dsb,
+    TopologyGranularity, TopologyOptions, analyze_packets, build_demo_packets,
+    build_service_topology, estimate_dual_vantage_clock_offsets, format_flow_report,
+    read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
@@ -154,6 +155,32 @@ enum Commands {
         /// 输出结构化 JSON
         #[arg(long)]
         json: bool,
+        /// 禁用敏感字段自动脱敏
+        #[arg(long)]
+        no_redact: bool,
+    },
+    /// 构建服务/主机/混合调用拓扑图（支持 text / json / mermaid 输出、异常过滤与多节点分组）。
+    Topology {
+        /// 输入的 .pcap 或 .pcapng 文件路径
+        path: PathBuf,
+        /// 聚合粒度：service | host | hybrid
+        #[arg(long, default_value = "service")]
+        granularity: String,
+        /// 仅保留存在异常/重传/RST/高延迟的调用边
+        #[arg(long)]
+        only_anomalies: bool,
+        /// 包含 DNS 与路由控制面协议流量
+        #[arg(long)]
+        include_dns: bool,
+        /// 仅筛选指定 Trace ID 的调用路径
+        #[arg(long)]
+        trace: Option<String>,
+        /// 输出格式：text | json | mermaid
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// 最大节点数（超出部分自动折叠为 Other Nodes）
+        #[arg(long, default_value_t = 24)]
+        max_nodes: usize,
         /// 禁用敏感字段自动脱敏
         #[arg(long)]
         no_redact: bool,
@@ -433,6 +460,25 @@ fn main() {
             errors,
             limit,
             json,
+            no_redact,
+        ),
+        Commands::Topology {
+            path,
+            granularity,
+            only_anomalies,
+            include_dns,
+            trace,
+            format,
+            max_nodes,
+            no_redact,
+        } => run_topology(
+            &path,
+            &granularity,
+            only_anomalies,
+            include_dns,
+            trace.as_deref(),
+            &format,
+            max_nodes,
             no_redact,
         ),
         Commands::Follow {
@@ -787,6 +833,58 @@ fn run_search(
     } else {
         println!("{out}");
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_topology(
+    path: &PathBuf,
+    granularity: &str,
+    only_anomalies: bool,
+    include_dns: bool,
+    trace_id: Option<&str>,
+    format: &str,
+    max_nodes: usize,
+    no_redact: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gran = TopologyGranularity::from_str_opt(granularity).ok_or_else(|| {
+        format!("invalid --granularity '{granularity}' (expected service|host|hybrid)")
+    })?;
+    let fmt = format.trim().to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "text" | "json" | "mermaid") {
+        return Err(format!("invalid --format '{format}' (expected text|json|mermaid)").into());
+    }
+
+    let mut server = load_server(path, no_redact)?;
+    if fmt == "text" {
+        let clock_offsets = estimate_dual_vantage_clock_offsets(&server.flows);
+        let options = TopologyOptions {
+            granularity: gran,
+            include_dns_and_control: include_dns,
+            only_anomalies,
+            trace_id: trace_id.map(str::to_string),
+            max_nodes,
+            node_clock_offsets: (!clock_offsets.is_empty()).then_some(clock_offsets),
+        };
+        let graph =
+            build_service_topology(&server.flows, &std::collections::HashMap::new(), &options);
+        let text = graph.to_text_report();
+        print!("{}", server.redactor.redact_text(&text));
+        return Ok(());
+    }
+
+    let mut args = json!({
+        "granularity": gran.as_str(),
+        "include_dns": include_dns,
+        "only_anomalies": only_anomalies,
+        "format": fmt,
+        "max_nodes": max_nodes,
+    });
+    if let Some(tid) = trace_id {
+        args["trace_id"] = Value::String(tid.to_string());
+    }
+    let out = server.call_tool_direct("get_service_topology", &args.to_string())?;
+    println!("{out}");
     Ok(())
 }
 
@@ -1749,5 +1847,73 @@ mod tests {
             ("127.0.0.1".to_string(), 9000)
         );
         assert!(parse_loopback_addr("0.0.0.0:17890").is_err());
+    }
+
+    #[test]
+    fn cli_parses_topology_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "wirefin",
+            "topology",
+            "sample.pcapng",
+            "--granularity",
+            "hybrid",
+            "--only-anomalies",
+            "--include-dns",
+            "--trace",
+            "abc123",
+            "--format",
+            "mermaid",
+            "--max-nodes",
+            "16",
+        ])
+        .expect("parse topology command");
+
+        match cli.command {
+            Commands::Topology {
+                path,
+                granularity,
+                only_anomalies,
+                include_dns,
+                trace,
+                format,
+                max_nodes,
+                no_redact,
+            } => {
+                assert_eq!(path, PathBuf::from("sample.pcapng"));
+                assert_eq!(granularity, "hybrid");
+                assert!(only_anomalies);
+                assert!(include_dns);
+                assert_eq!(trace.as_deref(), Some("abc123"));
+                assert_eq!(format, "mermaid");
+                assert_eq!(max_nodes, 16);
+                assert!(!no_redact);
+            }
+            _ => panic!("expected Commands::Topology"),
+        }
+    }
+
+    #[test]
+    fn topology_text_json_and_mermaid_format_on_demo() {
+        let pkts = build_demo_packets();
+        let flows = analyze_packets(&pkts);
+        let graph = build_service_topology(
+            &flows,
+            &std::collections::HashMap::new(),
+            &TopologyOptions::default(),
+        );
+        assert!(
+            graph
+                .to_text_report()
+                .contains("Service Topology (service)")
+        );
+        assert!(graph.to_mermaid().starts_with("flowchart LR\n"));
+
+        let mut srv = McpServer::new();
+        srv.load_flows("demo", flows);
+        let json_out = srv
+            .call_tool_direct("get_service_topology", r#"{"format":"json"}"#)
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["granularity"], "service");
     }
 }

@@ -464,6 +464,7 @@ pub fn parse_packet(
             payload_preview,
             curl,
             raw_bytes: Arc::clone(&raw.data),
+            capture_node: raw.capture_node.clone(),
         },
         src: lower.src,
         dst: lower.dst,
@@ -636,6 +637,7 @@ mod tests {
             data: Arc::from(frame),
             process: None,
             iface: Some("lo0".to_string()),
+            capture_node: None,
         }
     }
 
