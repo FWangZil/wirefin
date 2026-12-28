@@ -90,6 +90,11 @@
   "status.ready": "就绪",
   "status.expert_prefix": "专家 ",
   "status.stats": "统计",
+  "status.traffic.ssh": "回流",
+  "status.traffic.local_rate": "速率",
+  "status.traffic.local_total": "流量",
+  "status.traffic.tip_ssh": "SSH 实时回流流量\n当前速率：{rate}（{mbps}）\n累计回流：{total}\n带宽偏高时可调小截断（256B / 2KB）或收窄 BPF 过滤",
+  "status.traffic.tip_local": "本地抓包实时流量\n当前速率：{rate}（{mbps}）\n累计捕获：{total}",
   "status.up_to_date": "已是最新 v0.1.0",
 
   "common.close": "关闭",

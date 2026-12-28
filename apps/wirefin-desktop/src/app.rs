@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -952,6 +952,10 @@ pub(crate) struct WirefinApp {
     capture_rollback: Option<CaptureRollbackSnapshot>,
     capture_stop: Arc<AtomicBool>,
     capture_packets: Arc<Mutex<Vec<RawPacket>>>,
+    capture_bytes_counter: Arc<AtomicU64>,
+    capture_rate_samples: VecDeque<(Instant, u64)>,
+    capture_bytes_per_sec: f64,
+    capture_total_bytes: u64,
     capture_keylogs: Arc<Mutex<Vec<String>>>,
     capture_ebpf_status: Arc<Mutex<Option<String>>>,
     capture_error: Arc<Mutex<Option<String>>>,
@@ -1664,6 +1668,10 @@ impl WirefinApp {
             capture_rollback: None,
             capture_stop: Arc::new(AtomicBool::new(false)),
             capture_packets: Arc::new(Mutex::new(Vec::new())),
+            capture_bytes_counter: Arc::new(AtomicU64::new(0)),
+            capture_rate_samples: VecDeque::new(),
+            capture_bytes_per_sec: 0.0,
+            capture_total_bytes: 0,
             capture_keylogs: Arc::new(Mutex::new(Vec::new())),
             capture_ebpf_status: Arc::new(Mutex::new(None)),
             capture_error: Arc::new(Mutex::new(None)),
@@ -4246,6 +4254,7 @@ impl WirefinApp {
             guard.clear();
         }
         self.last_captured_len = 0;
+        self.reset_capture_traffic_metrics();
         self.embedded_keylog = None;
         self.flow_sslkeylogs.clear();
         self.ai_attachments.clear();
@@ -4261,6 +4270,7 @@ impl WirefinApp {
         self.capture_generation = self.capture_generation.wrapping_add(1);
         self.capture_rollback = None;
         self.active_capture_label = None;
+        self.reset_capture_traffic_metrics();
         self.open_menu = None;
         self.ai_model_picker_open = false;
         self.ai_history_open = false;
@@ -4418,8 +4428,10 @@ impl WirefinApp {
                 *err = None;
             }
             self.capture_stop.store(false, Ordering::Relaxed);
+            self.reset_capture_traffic_metrics();
             let stop = Arc::clone(&self.capture_stop);
             let packets = Arc::clone(&self.capture_packets);
+            let bytes_counter = Arc::clone(&self.capture_bytes_counter);
             let err_slot = Arc::clone(&self.capture_error);
             let iface = self.selected_iface.clone();
             let bpf_filter_val = self.bpf_filter_input.read(cx).value().to_string();
@@ -4438,10 +4450,12 @@ impl WirefinApp {
                 }
                 while !stop.load(Ordering::Relaxed) {
                     let batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
-                    if !batch.is_empty()
-                        && let Ok(mut buf) = packets.lock()
-                    {
-                        buf.extend(batch);
+                    if !batch.is_empty() {
+                        let batch_bytes: u64 = batch.iter().map(|p| p.data.len() as u64).sum();
+                        bytes_counter.fetch_add(batch_bytes, Ordering::Relaxed);
+                        if let Ok(mut buf) = packets.lock() {
+                            buf.extend(batch);
+                        }
                     }
                     match src.status() {
                         CaptureStatus::Running | CaptureStatus::Paused => {}
@@ -4549,8 +4563,12 @@ impl WirefinApp {
                                 cx.notify();
                                 return false;
                             }
-                            if app.flush_captured_packets_live() {
-                                app.last_capture_flush = Instant::now();
+                            let pkts_updated = app.flush_captured_packets_live();
+                            let rate_updated = app.update_live_capture_throughput();
+                            if pkts_updated || rate_updated {
+                                if pkts_updated {
+                                    app.last_capture_flush = Instant::now();
+                                }
                                 cx.notify();
                             }
                             if thread_finished {
@@ -4558,6 +4576,7 @@ impl WirefinApp {
                                     let _ = handle.join();
                                 }
                                 app.capture_running = false;
+                                app.finalize_capture_traffic_metrics();
                                 if app.flows.is_empty() {
                                     let _ = app.restore_capture_rollback();
                                 }
@@ -5064,8 +5083,10 @@ impl WirefinApp {
             *err = None;
         }
         self.capture_stop.store(false, Ordering::Relaxed);
+        self.reset_capture_traffic_metrics();
         let stop = Arc::clone(&self.capture_stop);
         let packets = Arc::clone(&self.capture_packets);
+        let bytes_counter = Arc::clone(&self.capture_bytes_counter);
         let keylogs = Arc::clone(&self.capture_keylogs);
         let ebpf_status_slot = Arc::clone(&self.capture_ebpf_status);
         let err_slot = Arc::clone(&self.capture_error);
@@ -5086,6 +5107,7 @@ impl WirefinApp {
             }
             while !stop.load(Ordering::Relaxed) {
                 let batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
+                bytes_counter.store(src.bytes_received(), Ordering::Relaxed);
                 if !batch.is_empty()
                     && let Ok(mut buf) = packets.lock()
                 {
@@ -5120,6 +5142,7 @@ impl WirefinApp {
                 }
                 std::thread::sleep(Duration::from_millis(60));
             }
+            bytes_counter.store(src.bytes_received(), Ordering::Relaxed);
             let trailing_keys = src.poll_keylog_lines();
             if !trailing_keys.is_empty()
                 && let Ok(mut kl) = keylogs.lock()
@@ -5221,8 +5244,11 @@ impl WirefinApp {
                         }
                         let keys_updated = app.drain_live_ebpf_keylogs();
                         let pkts_updated = app.flush_captured_packets_live();
-                        if pkts_updated || keys_updated {
-                            app.last_capture_flush = Instant::now();
+                        let rate_updated = app.update_live_capture_throughput();
+                        if pkts_updated || keys_updated || rate_updated {
+                            if pkts_updated || keys_updated {
+                                app.last_capture_flush = Instant::now();
+                            }
                             cx.notify();
                         }
                         if thread_finished {
@@ -5231,6 +5257,7 @@ impl WirefinApp {
                             }
                             let _ = app.drain_live_ebpf_keylogs();
                             app.capture_running = false;
+                            app.finalize_capture_traffic_metrics();
                             if app.active_ebpf_enabled {
                                 audit_event(
                                     "capture.ssh.ebpf.stop",
@@ -5319,6 +5346,7 @@ impl WirefinApp {
         }
         let _ = self.drain_live_ebpf_keylogs();
         self.flush_captured_packets();
+        self.finalize_capture_traffic_metrics();
         if self.active_ebpf_enabled {
             audit_event(
                 "capture.ssh.ebpf.stop",
@@ -5416,6 +5444,52 @@ impl WirefinApp {
             "Analyzed {} live flows ({pkt_count} pkts)",
             self.flows.len()
         );
+    }
+
+    fn reset_capture_traffic_metrics(&mut self) {
+        self.capture_bytes_counter.store(0, Ordering::Relaxed);
+        self.capture_rate_samples.clear();
+        self.capture_bytes_per_sec = 0.0;
+        self.capture_total_bytes = 0;
+    }
+
+    fn update_live_capture_throughput(&mut self) -> bool {
+        let now = Instant::now();
+        let total = self.capture_bytes_counter.load(Ordering::Relaxed);
+        let prev_total = self.capture_total_bytes;
+        let prev_rate_label = format_traffic_rate(self.capture_bytes_per_sec);
+
+        self.capture_rate_samples.push_back((now, total));
+        let window = Duration::from_secs(2);
+        while self.capture_rate_samples.len() > 2
+            && self
+                .capture_rate_samples
+                .get(1)
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= window)
+        {
+            self.capture_rate_samples.pop_front();
+        }
+
+        let new_rate = if let Some(&(oldest_t, oldest_bytes)) = self.capture_rate_samples.front() {
+            let dt = now.saturating_duration_since(oldest_t).as_secs_f64();
+            if dt >= 0.05 && total >= oldest_bytes {
+                (total - oldest_bytes) as f64 / dt
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        self.capture_total_bytes = total;
+        self.capture_bytes_per_sec = new_rate;
+        total != prev_total || format_traffic_rate(new_rate) != prev_rate_label
+    }
+
+    fn finalize_capture_traffic_metrics(&mut self) {
+        self.capture_total_bytes = self.capture_bytes_counter.load(Ordering::Relaxed);
+        self.capture_bytes_per_sec = 0.0;
+        self.capture_rate_samples.clear();
     }
 
     fn flush_captured_packets_live(&mut self) -> bool {
@@ -25296,6 +25370,77 @@ impl WirefinApp {
                     .flex_shrink_0()
                     .items_center()
                     .gap(tokens::SPACE_3)
+                    .when(
+                        self.capture_running || self.capture_total_bytes > 0,
+                        |row| {
+                            let is_ssh = self
+                                .active_capture_label
+                                .as_deref()
+                                .is_some_and(|l| l.starts_with("SSH"));
+                            let rate_bps = self.capture_bytes_per_sec;
+                            let rate_str = format_traffic_rate(rate_bps);
+                            let mbps_str = format_traffic_mbps(rate_bps);
+                            let total_str = format_bytes(self.capture_total_bytes);
+                            let (icon_col, text_col) = if !self.capture_running {
+                                (muted, muted)
+                            } else if rate_bps >= 10.0 * 1024.0 * 1024.0 {
+                                (pal.red, pal.red)
+                            } else if rate_bps >= 2.0 * 1024.0 * 1024.0 {
+                                (pal.amber, pal.amber)
+                            } else {
+                                (pal.blue, pal.fg)
+                            };
+                            let label = if self.capture_running {
+                                let prefix = if is_ssh {
+                                    self.t("status.traffic.ssh")
+                                } else {
+                                    self.t("status.traffic.local_rate")
+                                };
+                                format!("{prefix} {rate_str} · {total_str}")
+                            } else {
+                                let prefix = if is_ssh {
+                                    self.t("status.traffic.ssh")
+                                } else {
+                                    self.t("status.traffic.local_total")
+                                };
+                                format!("{prefix} {total_str}")
+                            };
+                            let tip_tpl = if is_ssh {
+                                self.t("status.traffic.tip_ssh")
+                            } else {
+                                self.t("status.traffic.tip_local")
+                            };
+                            let tip_text = tip_tpl
+                                .replace("{rate}", &rate_str)
+                                .replace("{mbps}", &mbps_str)
+                                .replace("{total}", &total_str);
+                            row.child(
+                                h_flex()
+                                    .id("status-live-traffic")
+                                    .h(px(18.))
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .px(tokens::SPACE_1_5)
+                                    .rounded(tokens::RADIUS_SM)
+                                    .tooltip(move |window, cx| {
+                                        wf_help_tooltip(tip_text.clone(), pal, window, cx)
+                                    })
+                                    .child(wf_icon_colored(
+                                        IconName::Activity,
+                                        tokens::ICON_XS,
+                                        icon_col,
+                                    ))
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(text_col)
+                                            .child(SharedString::from(label)),
+                                    ),
+                            )
+                            .child(div().w(px(1.)).h(px(12.)).bg(border))
+                        },
+                    )
                     .child(
                         div()
                             .font_family(mono.clone())
@@ -26694,6 +26839,40 @@ fn parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)
     Some((label, url, k + 1))
 }
 
+fn format_traffic_rate(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0 B/s".to_string();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes_per_sec >= GB {
+        format!("{:.2} GB/s", bytes_per_sec / GB)
+    } else if bytes_per_sec >= MB {
+        format!("{:.2} MB/s", bytes_per_sec / MB)
+    } else if bytes_per_sec >= KB {
+        format!("{:.1} KB/s", bytes_per_sec / KB)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
+fn format_traffic_mbps(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0.00 Mbps".to_string();
+    }
+    let bits_per_sec = bytes_per_sec * 8.0;
+    if bits_per_sec >= 1_000_000_000.0 {
+        format!("{:.2} Gbps", bits_per_sec / 1_000_000_000.0)
+    } else if bits_per_sec >= 1_000_000.0 {
+        format!("{:.2} Mbps", bits_per_sec / 1_000_000.0)
+    } else if bits_per_sec >= 1_000.0 {
+        format!("{:.1} Kbps", bits_per_sec / 1_000.0)
+    } else {
+        format!("{:.0} bps", bits_per_sec)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26767,5 +26946,16 @@ mod tests {
         let hint = summarize_hidden_layer_fields(&layer.fields, &secondary);
         assert!(hint.contains("3 项 Options") || hint.contains("3 Options"));
         assert!(hint.contains("流内分析") || hint.contains("Flow Analysis"));
+    }
+
+    #[test]
+    fn formats_live_traffic_rate_and_mbps() {
+        assert_eq!(format_traffic_rate(0.0), "0 B/s");
+        assert_eq!(format_traffic_rate(512.0), "512 B/s");
+        assert_eq!(format_traffic_rate(1536.0), "1.5 KB/s");
+        assert_eq!(format_traffic_rate(2.5 * 1024.0 * 1024.0), "2.50 MB/s");
+        assert_eq!(format_traffic_mbps(0.0), "0.00 Mbps");
+        assert_eq!(format_traffic_mbps(125_000.0), "1.00 Mbps");
+        assert_eq!(format_traffic_mbps(12_500.0), "100.0 Kbps");
     }
 }

@@ -90,6 +90,11 @@
   "status.ready": "Ready",
   "status.expert_prefix": "Expert ",
   "status.stats": "Stats",
+  "status.traffic.ssh": "Rx",
+  "status.traffic.local_rate": "Rate",
+  "status.traffic.local_total": "Captured",
+  "status.traffic.tip_ssh": "Live SSH Return Traffic\nRate: {rate} ({mbps})\nTotal: {total}\nLower snaplen (256B / 2KB) or narrow BPF filter if bandwidth is high",
+  "status.traffic.tip_local": "Live Local Capture Traffic\nRate: {rate} ({mbps})\nTotal: {total}",
   "status.up_to_date": "Up to date v0.1.0",
 
   "common.close": "Close",
