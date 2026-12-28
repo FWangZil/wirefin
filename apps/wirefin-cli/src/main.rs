@@ -20,7 +20,10 @@ use wirefin_capture::{
     OpenSshCliTransport, RemoteCaptureConfig, RemotePacketSource, RemotePrivilegeMode,
     SshRuntimeAuth, SshTargetConfig, check_capture_permission, probe_remote_host,
 };
-use wirefin_core::Severity;
+use wirefin_core::{
+    LogLevel, Severity, audit_event, audit_log_path, init_default_logger, log_dir_path,
+    read_recent_audit_events,
+};
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, McpClientKind, McpInstallOptions, McpServer,
     McpTransportMode, detect_mcp_clients, install_mcp_for_client, load_mcp_settings,
@@ -257,6 +260,18 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
+    /// 查看 Wirefin 本地结构化安全审计日志（NDJSON，自动轮转，0600 权限）。
+    Audit {
+        /// 返回最近 N 条审计记录（默认 30）
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// 输出结构化 JSON 数组
+        #[arg(long)]
+        json: bool,
+        /// 仅打印日志目录与审计文件路径
+        #[arg(long)]
+        path: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -308,6 +323,7 @@ enum McpAction {
 }
 
 fn main() {
+    init_default_logger("cli");
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Inspect {
@@ -474,6 +490,7 @@ fn main() {
             Some(act) => run_mcp_action(act),
             None => run_mcp(stdio, http.as_deref(), token, file.as_ref(), no_redact),
         },
+        Commands::Audit { limit, json, path } => run_audit(limit, json, path),
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -1042,6 +1059,21 @@ fn run_remote_ssh_capture(
     };
     let auth = cli_ssh_auth_from_env();
     let transport = Arc::new(OpenSshCliTransport::new());
+    audit_event(
+        "capture.ssh.start",
+        LogLevel::Info,
+        &format!("CLI remote SSH capture started on {label} ({iface})"),
+        &[
+            ("host", &label),
+            ("iface", iface),
+            ("snaplen", &snaplen.to_string()),
+            ("has_bpf", if filter.is_empty() { "false" } else { "true" }),
+            (
+                "has_jump",
+                if ssh_jump.is_some() { "true" } else { "false" },
+            ),
+        ],
+    );
     let mut source = RemotePacketSource::new(transport, cfg, auth);
     source.start()?;
     eprintln!(
@@ -1083,12 +1115,28 @@ fn run_remote_ssh_capture(
     source.stop();
 
     if let Some(err) = capture_error {
+        audit_event(
+            "capture.ssh.error",
+            LogLevel::Error,
+            &format!("CLI remote SSH capture error on {label} ({iface}): {err}"),
+            &[("host", &label), ("iface", iface)],
+        );
         if packets.is_empty() {
             return Err(format!("Remote SSH capture aborted on '{label}:{iface}': {err}").into());
         }
         eprintln!("Warning: remote capture stopped early on '{label}:{iface}': {err}");
     }
 
+    audit_event(
+        "capture.ssh.stop",
+        LogLevel::Info,
+        &format!("CLI remote SSH capture stopped on {label} ({iface})"),
+        &[
+            ("host", &label),
+            ("iface", iface),
+            ("packets", &packets.len().to_string()),
+        ],
+    );
     eprintln!(
         "Captured {} remote packets from {label}:{iface}.",
         packets.len()
@@ -1096,6 +1144,20 @@ fn run_remote_ssh_capture(
     if let Some(path) = out {
         let bytes = write_pcapng(&packets);
         fs::write(path, bytes)?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("capture.pcapng");
+        audit_event(
+            "capture.file.export",
+            LogLevel::Info,
+            &format!("CLI exported remote capture to {fname}"),
+            &[
+                ("file", fname),
+                ("packets", &packets.len().to_string()),
+                ("dsb_embedded", "false"),
+            ],
+        );
         eprintln!("Saved capture to {}", path.display());
     }
     let flows = analyze_packets(&packets);
@@ -1125,6 +1187,16 @@ fn run_capture(
         };
         let mut source = wirefin_capture::LibpcapSource::new(cfg);
         source.start()?;
+        audit_event(
+            "capture.local.start",
+            LogLevel::Info,
+            &format!("CLI local capture started on {iface}"),
+            &[
+                ("iface", iface),
+                ("snaplen", &snaplen.to_string()),
+                ("has_bpf", if filter.is_empty() { "false" } else { "true" }),
+            ],
+        );
         eprintln!(
             "Capturing on {} (DLT={}) for {}s with filter '{}'...",
             iface,
@@ -1168,10 +1240,30 @@ fn run_capture(
             eprintln!("Warning: live capture stopped early on '{iface}': {err}");
         }
 
+        audit_event(
+            "capture.local.stop",
+            LogLevel::Info,
+            &format!("CLI local capture stopped on {iface}"),
+            &[("iface", iface), ("packets", &packets.len().to_string())],
+        );
         eprintln!("Captured {} raw packets.", packets.len());
         if let Some(path) = out {
             let bytes = write_pcapng(&packets);
             fs::write(path, bytes)?;
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("capture.pcapng");
+            audit_event(
+                "capture.file.export",
+                LogLevel::Info,
+                &format!("CLI exported local capture to {fname}"),
+                &[
+                    ("file", fname),
+                    ("packets", &packets.len().to_string()),
+                    ("dsb_embedded", "false"),
+                ],
+            );
             eprintln!("Saved capture to {}", path.display());
         }
         let flows = analyze_packets(&packets);
@@ -1224,11 +1316,29 @@ fn run_mcp(
         server.load_packets(path.display().to_string(), &cap.packets);
     }
 
+    let redact_flag = if server.redactor.enabled { "on" } else { "off" };
     if let Some(addr) = http {
         if stdio {
             return Err("cannot specify both --stdio and --http at the same time".into());
         }
         let (host, port) = parse_loopback_addr(addr)?;
+        audit_event(
+            "mcp.cli.start",
+            LogLevel::Info,
+            &format!("CLI HTTP MCP server starting on {host}:{port}"),
+            &[
+                ("transport", "http"),
+                ("redaction", redact_flag),
+                (
+                    "auth_enabled",
+                    if token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+            ],
+        );
         let cfg = HttpMcpConfig {
             host,
             port,
@@ -1244,6 +1354,23 @@ fn run_mcp(
         );
     }
     server.set_allow_live_capture(local_cfg.stdio_allow_capture);
+    audit_event(
+        "mcp.cli.start",
+        LogLevel::Info,
+        "CLI stdio MCP server started",
+        &[
+            ("transport", "stdio"),
+            ("redaction", redact_flag),
+            (
+                "allow_capture",
+                if local_cfg.stdio_allow_capture {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        ],
+    );
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -1396,6 +1523,86 @@ fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
                 render_claude_cli_commands(&opts)
             );
         }
+    }
+    Ok(())
+}
+
+fn run_audit(
+    limit: usize,
+    json_out: bool,
+    only_path: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = log_dir_path();
+    let audit_file = audit_log_path();
+    if only_path {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "log_dir": dir.display().to_string(),
+                    "audit_log": audit_file.display().to_string(),
+                }))?
+            );
+        } else {
+            println!("Log Dir   : {}", dir.display());
+            println!("Audit Log : {}", audit_file.display());
+        }
+        return Ok(());
+    }
+
+    let records = read_recent_audit_events(limit.clamp(1, 500));
+    if json_out {
+        let items: Vec<Value> = records
+            .iter()
+            .map(|r| {
+                let fields: serde_json::Map<String, Value> = r
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                json!({
+                    "ts": r.ts,
+                    "ts_ms": r.ts_ms,
+                    "level": r.level,
+                    "category": r.category,
+                    "event": r.event,
+                    "component": r.component,
+                    "actor": r.actor,
+                    "summary": r.summary,
+                    "fields": fields,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+
+    println!(
+        "Audit Log: {} ({} entries)",
+        audit_file.display(),
+        records.len()
+    );
+    if records.is_empty() {
+        println!("(no audit entries recorded yet)");
+        return Ok(());
+    }
+    for r in records {
+        let meta = if r.fields.is_empty() {
+            String::new()
+        } else {
+            let joined: Vec<String> = r.fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!(" [{}]", joined.join(" "))
+        };
+        println!(
+            "{} [{:<5}] {:<24} ({}/{}) {}{}",
+            r.ts,
+            r.level.to_ascii_uppercase(),
+            r.event,
+            r.component,
+            r.actor,
+            r.summary,
+            meta
+        );
     }
     Ok(())
 }

@@ -1,11 +1,17 @@
 //! Core domain model, bounded ring-buffer storage, structured filters, and selection state.
 
+pub mod audit;
 pub mod error;
 pub mod flow;
 pub mod model;
 pub mod store;
 pub mod trace;
 
+pub use audit::{
+    AuditLogger, AuditRecord, LogCategory, LogLevel, app_log, app_log_path, audit_event,
+    audit_log_path, clear_audit_logs, default_log_dir, init_default_logger, log_dir_path,
+    read_recent_audit_events,
+};
 pub use error::CoreError;
 pub use flow::{
     AppProto, BreakEvent, BreakKind, Endpoint, FlowChain, FlowKey, FlowStage, Severity, StageKind,

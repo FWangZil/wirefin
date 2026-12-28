@@ -48,9 +48,10 @@ use wirefin_capture::{
     check_capture_permission, default_interfaces, probe_remote_host,
 };
 use wirefin_core::{
-    AppProto, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange,
-    LayerLevel, LayerNode, PacketId, RawPacket, SelectionState, Severity, SortOrder, StageId,
-    TimeDisplayMode,
+    AppProto, AuditRecord, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId,
+    FocusRange, LayerLevel, LayerNode, LogLevel, PacketId, RawPacket, SelectionState, Severity,
+    SortOrder, StageId, TimeDisplayMode, app_log, audit_event, audit_log_path, clear_audit_logs,
+    init_default_logger, log_dir_path, read_recent_audit_events,
 };
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, McpClientKind, McpClientStatus,
@@ -1062,8 +1063,25 @@ pub(crate) struct WirefinApp {
     mcp_clients: Vec<McpClientStatus>,
     mcp_cli_path: String,
     mcp_status_msg: Option<(bool, String)>,
+    audit_records_cache: Vec<AuditRecord>,
     #[cfg(not(target_os = "macos"))]
     app_menu_bar: Entity<AppMenuBar>,
+}
+
+fn open_dir_in_file_manager(path: &std::path::Path) {
+    let _ = fs::create_dir_all(path);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
 }
 
 impl WirefinApp {
@@ -1073,6 +1091,13 @@ impl WirefinApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        init_default_logger("desktop");
+        app_log(
+            LogLevel::Info,
+            "app.start",
+            &format!("Wirefin Desktop v{APP_VERSION} started"),
+            &[("version", APP_VERSION)],
+        );
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.app_settings.theme == ThemePreference::System {
                 let mode = this.app_settings.theme.resolve(window.appearance());
@@ -1374,7 +1399,10 @@ impl WirefinApp {
         });
         let mcp_http_server = Arc::new(Mutex::new({
             let mut srv = McpServer::new().with_live_capture(false);
-            srv.redactor = SecretRedactor::new(mcp_local_settings.redact_secrets);
+            srv.redactor = SecretRedactor::with_pii(
+                mcp_local_settings.redact_secrets,
+                initial_settings.redact_pii,
+            );
             srv
         }));
         let mut mcp_status_msg: Option<(bool, String)> = None;
@@ -1646,6 +1674,7 @@ impl WirefinApp {
             mcp_clients,
             mcp_cli_path,
             mcp_status_msg,
+            audit_records_cache: Vec::new(),
             #[cfg(not(target_os = "macos"))]
             app_menu_bar,
         }
@@ -1669,7 +1698,7 @@ impl WirefinApp {
             guard.source_label = snap.source_label;
             guard.flows = snap.flows;
             guard.decrypted_streams = snap.decrypted_streams;
-            guard.redactor = SecretRedactor::new(redact);
+            guard.redactor = SecretRedactor::with_pii(redact, self.app_settings.redact_pii);
             guard.set_allow_live_capture(false);
         }
     }
@@ -1742,7 +1771,7 @@ impl WirefinApp {
             guard.source_label = snap.source_label;
             guard.flows = snap.flows;
             guard.decrypted_streams = snap.decrypted_streams;
-            guard.redactor = SecretRedactor::new(redact);
+            guard.redactor = SecretRedactor::with_pii(redact, self.app_settings.redact_pii);
             guard.set_allow_live_capture(false);
         }
 
@@ -1815,7 +1844,64 @@ impl WirefinApp {
         self.mcp_local_settings.redact_secrets = !self.mcp_local_settings.redact_secrets;
         let _ = save_mcp_settings(&self.mcp_local_settings);
         self.sync_live_mcp_snapshot();
+        audit_event(
+            "security.redaction.toggle",
+            LogLevel::Info,
+            &format!(
+                "MCP secret redaction set to {}",
+                if self.mcp_local_settings.redact_secrets {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            &[
+                ("surface", "mcp"),
+                (
+                    "enabled",
+                    if self.mcp_local_settings.redact_secrets {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+            ],
+        );
         cx.notify();
+    }
+
+    fn toggle_pii_redaction(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.redact_pii = !self.app_settings.redact_pii;
+        let _ = self.app_settings.save();
+        self.sync_live_mcp_snapshot();
+        audit_event(
+            "security.redaction.toggle",
+            LogLevel::Info,
+            &format!(
+                "PII redaction set to {}",
+                if self.app_settings.redact_pii {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            &[
+                ("surface", "pii"),
+                (
+                    "enabled",
+                    if self.app_settings.redact_pii {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+            ],
+        );
+        cx.notify();
+    }
+
+    fn refresh_audit_records(&mut self) {
+        self.audit_records_cache = read_recent_audit_events(40);
     }
 
     fn persist_mcp_custom_cli_path(&mut self, cx: &App) {
@@ -2017,6 +2103,29 @@ impl WirefinApp {
         let trimmed = path.trim();
         match load_sslkeylog(trimmed) {
             Ok(log) => {
+                let entries_s = log.entry_count.to_string();
+                let sessions_s = log.unique_sessions().to_string();
+                let fname = std::path::Path::new(&log.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("keylog");
+                let scope_s = match self.sslkeylog_target_flow {
+                    Some(fid) => format!("flow#{}", fid.0),
+                    None => "global".to_string(),
+                };
+                audit_event(
+                    "decrypt.keylog.load",
+                    LogLevel::Info,
+                    &format!(
+                        "Loaded TLS keylog {fname} ({entries_s} entries, {sessions_s} sessions)"
+                    ),
+                    &[
+                        ("file", fname),
+                        ("scope", &scope_s),
+                        ("entries", &entries_s),
+                        ("sessions", &sessions_s),
+                    ],
+                );
                 let msg = match self.sslkeylog_target_flow {
                     Some(fid) => {
                         let m = crate::tr_fmt!(
@@ -2057,6 +2166,22 @@ impl WirefinApp {
         let trimmed = path.trim();
         match load_sslkeylog(trimmed) {
             Ok(log) => {
+                let entries_s = log.entry_count.to_string();
+                let sessions_s = log.unique_sessions().to_string();
+                let fname = std::path::Path::new(&log.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("tlcp_keylog");
+                audit_event(
+                    "decrypt.tlcp_keylog.load",
+                    LogLevel::Info,
+                    &format!("Loaded TLCP keylog {fname} ({entries_s} entries)"),
+                    &[
+                        ("file", fname),
+                        ("entries", &entries_s),
+                        ("sessions", &sessions_s),
+                    ],
+                );
                 let msg = crate::tr_fmt!(
                     "已加载国密 TLCP 密钥日志：{} 条（{} 会话）",
                     "Loaded TLCP KeyLog: {} entries ({} sessions)",
@@ -2107,6 +2232,12 @@ impl WirefinApp {
                         });
                 }
                 let _ = self.app_settings.save();
+                audit_event(
+                    "decrypt.sm2_key.add",
+                    LogLevel::Info,
+                    &format!("Added SM2 private key binding for {ep}"),
+                    &[("endpoint", &ep), ("fingerprint", &fp)],
+                );
                 let msg = crate::tr_fmt!(
                     "已添加 SM2 加密私钥 ({ep} · 指纹 {fp})",
                     "Added SM2 private key ({ep} · fp {fp})"
@@ -2698,7 +2829,11 @@ impl WirefinApp {
         ));
         let findings = diagnose_packet(pkt, flow.duration_ns());
         for f in findings {
-            out.push_str(&format!("  diagnostic: {} ({})\n", f.title, f.detail));
+            out.push_str(&format!(
+                "  diagnostic: {} ({})\n",
+                redactor.redact_text(&f.title),
+                redactor.redact_text(&f.detail)
+            ));
         }
         for layer in &pkt.layers {
             if matches!(layer.level, LayerLevel::L7 | LayerLevel::L4) {
@@ -2706,7 +2841,7 @@ impl WirefinApp {
                     .fields
                     .iter()
                     .take(8)
-                    .map(|f| format!("{}={}", f.name, redactor.redact_text(&f.value)))
+                    .map(|f| format!("{}={}", f.name, redactor.redact_header(&f.name, &f.value)))
                     .collect();
                 if !fields.is_empty() {
                     out.push_str(&format!(
@@ -2780,7 +2915,7 @@ impl WirefinApp {
     /// TLS/TLCP streams so the built-in AI assistant can execute all 12 read-only forensic tools.
     fn build_ai_mcp_snapshot(&self, redaction_enabled: bool) -> McpServer {
         let mut server = McpServer::new().with_live_capture(false);
-        server.redactor = SecretRedactor::new(redaction_enabled);
+        server.redactor = SecretRedactor::with_pii(redaction_enabled, self.app_settings.redact_pii);
         server.load_flows(self.source_label.clone(), self.flows.clone());
 
         if self.has_any_decryption_keys()
@@ -2876,7 +3011,10 @@ impl WirefinApp {
     fn build_ai_context_digest(&self, question: &str) -> (String, bool) {
         let mentioned = self.resolve_mentioned_attachments(question);
         let has_explicit = !self.ai_attachments.is_empty() || !mentioned.is_empty();
-        let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
+        let redactor = SecretRedactor::with_pii(
+            self.ai_settings.redaction_enabled,
+            self.app_settings.redact_pii,
+        );
         let mut parts: Vec<String> = Vec::new();
         let mut included_flows: BTreeSet<FlowId> = BTreeSet::new();
         let mut included_packets: BTreeSet<(FlowId, PacketId)> = BTreeSet::new();
@@ -3168,6 +3306,45 @@ impl WirefinApp {
                     return;
                 };
                 let meta = format!("{} · {}", agent.display_name, agent.effective_model_label());
+                audit_event(
+                    "ai.query.start",
+                    if !self.ai_settings.redaction_enabled && self.has_any_decryption_keys() {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Info
+                    },
+                    &format!("Started AI CLI analysis via {}", agent.display_name),
+                    &[
+                        ("target_kind", "cli"),
+                        ("provider", &agent.display_name),
+                        ("model", &agent.effective_model_label()),
+                        (
+                            "redaction",
+                            if self.ai_settings.redaction_enabled {
+                                "on"
+                            } else {
+                                "off"
+                            },
+                        ),
+                        (
+                            "redact_pii",
+                            if self.app_settings.redact_pii {
+                                "on"
+                            } else {
+                                "off"
+                            },
+                        ),
+                        (
+                            "has_decrypted_tls",
+                            if self.has_any_decryption_keys() {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                        ),
+                        ("flows", &self.flows.len().to_string()),
+                    ],
+                );
                 let (stream, cancel) = begin_stream(self, meta);
 
                 // For single-shot external CLI agents, pre-inject deep expert findings + capture summary
@@ -3258,6 +3435,56 @@ impl WirefinApp {
                     return;
                 };
                 let meta = format!("{} · {model}", provider.display_name);
+                let is_local_provider = provider.preset == ProviderPreset::Ollama
+                    || provider.endpoint.host == "127.0.0.1"
+                    || provider.endpoint.host == "::1"
+                    || provider.endpoint.host.eq_ignore_ascii_case("localhost");
+                audit_event(
+                    "ai.query.start",
+                    if !is_local_provider
+                        && !self.ai_settings.redaction_enabled
+                        && self.has_any_decryption_keys()
+                    {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Info
+                    },
+                    &format!(
+                        "Started AI API analysis via {} ({model})",
+                        provider.display_name
+                    ),
+                    &[
+                        ("target_kind", "api"),
+                        ("provider", &provider.display_name),
+                        ("model", &model),
+                        ("is_local", if is_local_provider { "true" } else { "false" }),
+                        (
+                            "redaction",
+                            if self.ai_settings.redaction_enabled {
+                                "on"
+                            } else {
+                                "off"
+                            },
+                        ),
+                        (
+                            "redact_pii",
+                            if self.app_settings.redact_pii {
+                                "on"
+                            } else {
+                                "off"
+                            },
+                        ),
+                        (
+                            "has_decrypted_tls",
+                            if self.has_any_decryption_keys() {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                        ),
+                        ("flows", &self.flows.len().to_string()),
+                    ],
+                );
                 let protocol = provider.protocol;
                 let (stream, cancel) = begin_stream(self, meta);
 
@@ -3955,6 +4182,22 @@ impl WirefinApp {
                 // Invalidate deep cache & sync live MCP snapshot ONCE after all capture fields
                 // (flows, embedded_keylog, source_label, flow_sslkeylogs) are up to date.
                 self.invalidate_deep_flow_cache();
+                let fname = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                let dsb_n = capture.tls_keylog_secrets.len().to_string();
+                let flows_n = self.flows.len().to_string();
+                audit_event(
+                    "capture.file.open",
+                    LogLevel::Info,
+                    &format!("Opened capture file {fname} ({flows_n} flows)"),
+                    &[
+                        ("file", fname),
+                        ("flows", &flows_n),
+                        ("dsb_secrets", &dsb_n),
+                    ],
+                );
             }
             Err(err) => {
                 self.source_label =
@@ -4129,6 +4372,22 @@ impl WirefinApp {
             self.last_captured_len = 0;
             self.update_status =
                 crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", iface_disp);
+            audit_event(
+                "capture.local.start",
+                LogLevel::Info,
+                &format!("Started local live capture on {}", self.selected_iface),
+                &[
+                    ("iface", &self.selected_iface),
+                    (
+                        "has_bpf",
+                        if self.bpf_filter.trim().is_empty() {
+                            "false"
+                        } else {
+                            "true"
+                        },
+                    ),
+                ],
+            );
             // Periodic 400ms UI flush task (also detects early startup / runtime capture errors)
             cx.spawn(async move |this, cx| {
                 loop {
@@ -4160,6 +4419,12 @@ impl WirefinApp {
                                 }
                                 app.update_status =
                                     crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
+                                audit_event(
+                                    "capture.local.error",
+                                    LogLevel::Error,
+                                    &format!("Local capture failed: {msg}"),
+                                    &[("iface", &app.selected_iface)],
+                                );
                                 cx.notify();
                                 return false;
                             }
@@ -4450,11 +4715,32 @@ impl WirefinApp {
                             app.ssh_probing = false;
                             match result {
                                 Ok(probe) => {
+                                    audit_event(
+                                        "capture.ssh.probe",
+                                        LogLevel::Info,
+                                        &format!(
+                                            "Probed remote SSH host {} ({} ifaces)",
+                                            probe.hostname,
+                                            probe.interfaces.len()
+                                        ),
+                                        &[
+                                            ("hostname", &probe.hostname),
+                                            ("ifaces", &probe.interfaces.len().to_string()),
+                                            ("status", "ok"),
+                                        ],
+                                    );
                                     app.ssh_probe_result = Some(probe);
                                     app.ssh_probe_error = None;
                                 }
                                 Err(err) => {
-                                    app.ssh_probe_error = Some(err.to_string());
+                                    let msg = err.to_string();
+                                    audit_event(
+                                        "capture.ssh.probe",
+                                        LogLevel::Warn,
+                                        &format!("Remote SSH host probe failed: {msg}"),
+                                        &[("status", "error")],
+                                    );
+                                    app.ssh_probe_error = Some(msg);
                                 }
                             }
                             cx.notify();
@@ -4500,6 +4786,37 @@ impl WirefinApp {
         let bpf_filter = self.ssh_bpf_input.read(cx).value().trim().to_string();
         let auth = self.build_ssh_runtime_auth_from_inputs(cx);
         let label = target.effective_label();
+        let jump_label = target
+            .resolved_jump()
+            .map(|j| j.to_jump_spec())
+            .unwrap_or_default();
+        let audit_port = target.port.unwrap_or(22).to_string();
+        let audit_priv = match self.ssh_priv_mode {
+            RemotePrivilegeMode::Auto => "auto",
+            RemotePrivilegeMode::Direct => "direct",
+            RemotePrivilegeMode::Sudo => "sudo",
+        };
+        audit_event(
+            "capture.ssh.start",
+            LogLevel::Info,
+            &format!("Started remote SSH capture on {label} ({iface})"),
+            &[
+                ("host", &target.host),
+                ("port", &audit_port),
+                ("iface", &iface),
+                ("snaplen", &self.ssh_snaplen.to_string()),
+                ("privilege", audit_priv),
+                ("jump_host", &jump_label),
+                (
+                    "has_bpf",
+                    if bpf_filter.is_empty() {
+                        "false"
+                    } else {
+                        "true"
+                    },
+                ),
+            ],
+        );
         let cfg = RemoteCaptureConfig {
             target,
             iface: iface.clone(),
@@ -4619,6 +4936,15 @@ impl WirefinApp {
                             }
                             app.update_status =
                                 crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
+                            audit_event(
+                                "capture.ssh.error",
+                                LogLevel::Error,
+                                &format!("Remote SSH capture failed: {msg}"),
+                                &[(
+                                    "target",
+                                    app.active_capture_label.as_deref().unwrap_or("ssh"),
+                                )],
+                            );
                             app.ssh_probe_error = Some(msg);
                             app.iface_picker_tab = "ssh";
                             app.iface_picker_open = true;
@@ -4675,6 +5001,39 @@ impl WirefinApp {
             return;
         }
         self.flush_captured_packets();
+        let pkt_n = self
+            .capture_packets
+            .lock()
+            .map(|b| b.len())
+            .unwrap_or(0)
+            .to_string();
+        let is_ssh = self
+            .active_capture_label
+            .as_deref()
+            .is_some_and(|l| l.starts_with("SSH"));
+        audit_event(
+            if is_ssh {
+                "capture.ssh.stop"
+            } else {
+                "capture.local.stop"
+            },
+            LogLevel::Info,
+            &format!(
+                "Stopped capture on {}",
+                self.active_capture_label
+                    .as_deref()
+                    .unwrap_or(&self.selected_iface)
+            ),
+            &[
+                (
+                    "target",
+                    self.active_capture_label
+                        .as_deref()
+                        .unwrap_or(&self.selected_iface),
+                ),
+                ("packets", &pkt_n),
+            ],
+        );
         if self.flows.is_empty() {
             let _ = self.restore_capture_rollback();
         }
@@ -4973,6 +5332,28 @@ impl WirefinApp {
                 let target_display = target_path.display().to_string();
                 let bytes = write_pcapng(&raw_packets);
                 let res = fs::write(&target_path, bytes);
+                if res.is_ok() {
+                    let fname = target_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("export.pcapng");
+                    audit_event(
+                        "capture.file.export",
+                        LogLevel::Info,
+                        &format!(
+                            "Exported {} packet(s) across {} flow(s) to {fname}",
+                            raw_packets.len(),
+                            flow_count
+                        ),
+                        &[
+                            ("file", fname),
+                            ("flows", &flow_count.to_string()),
+                            ("packets", &raw_packets.len().to_string()),
+                            ("filtered", if is_filtered { "true" } else { "false" }),
+                            ("dsb_embedded", "false"),
+                        ],
+                    );
+                }
                 app.update_status = match (is_filtered, res) {
                     (false, Ok(())) => crate::tr_fmt!(
                         "已导出 {target_display} ({} pkts)",
@@ -16026,8 +16407,11 @@ impl WirefinApp {
                                             .gap(tokens::SPACE_1)
                                             .items_center()
                                             .child({
+                                                let has_tls_keys = self.has_any_decryption_keys();
                                                 let tip = if redact_active {
                                                     self.t("ai.tip.redact_on")
+                                                } else if has_tls_keys {
+                                                    self.t("ai.tip.redact_off_tls")
                                                 } else {
                                                     self.t("ai.tip.redact_off")
                                                 };
@@ -16042,6 +16426,8 @@ impl WirefinApp {
                                                     .cursor_pointer()
                                                     .text_color(if redact_active {
                                                         pal.green
+                                                    } else if has_tls_keys {
+                                                        pal.red
                                                     } else {
                                                         pal.amber
                                                     })
@@ -16054,6 +16440,29 @@ impl WirefinApp {
                                                             this.ai_settings.redaction_enabled =
                                                                 !this.ai_settings.redaction_enabled;
                                                             this.persist_ai_settings();
+                                                            audit_event(
+                                                                "security.redaction.toggle",
+                                                                LogLevel::Info,
+                                                                &format!(
+                                                                    "AI context redaction set to {}",
+                                                                    if this.ai_settings.redaction_enabled {
+                                                                        "on"
+                                                                    } else {
+                                                                        "off"
+                                                                    }
+                                                                ),
+                                                                &[
+                                                                    ("surface", "ai"),
+                                                                    (
+                                                                        "enabled",
+                                                                        if this.ai_settings.redaction_enabled {
+                                                                            "true"
+                                                                        } else {
+                                                                            "false"
+                                                                        },
+                                                                    ),
+                                                                ],
+                                                            );
                                                             cx.notify();
                                                         },
                                                     ))
@@ -19469,6 +19878,336 @@ impl WirefinApp {
                             ),
                     );
             }
+            "security" => {
+                let log_dir = log_dir_path();
+                let audit_path = audit_log_path();
+                let log_dir_for_open = log_dir.clone();
+                let records = &self.audit_records_cache;
+
+                let switch_row = |id: &'static str,
+                                  title: &'static str,
+                                  desc: &'static str,
+                                  checked: bool,
+                                  on_toggle: Box<
+                    dyn Fn(&mut WirefinApp, &mut Context<WirefinApp>),
+                >| {
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .gap(tokens::SPACE_3)
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_0_5)
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_BODY)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.fg)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(muted)
+                                        .child(desc),
+                                ),
+                        )
+                        .child(mac_switch(id, checked, pal).on_click(cx.listener(
+                            move |this, _, _window, cx| {
+                                on_toggle(this, cx);
+                            },
+                        )))
+                };
+
+                let mut audit_list = v_flex().w_full().gap_1();
+                if records.is_empty() {
+                    audit_list = audit_list.child(
+                        div()
+                            .px_3()
+                            .py_4()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(muted)
+                            .child(self.t("security.audit.empty")),
+                    );
+                } else {
+                    for (ri, rec) in records.iter().enumerate() {
+                        let (lvl_fg, lvl_bg, lvl_bd) = match rec.level.as_str() {
+                            "error" => (pal.red, pal.red_bg, pal.red_bd),
+                            "warn" => (pal.amber, pal.amber_bg, pal.amber_bd),
+                            _ => (pal.blue, pal.blue_bg, pal.blue_bd),
+                        };
+                        let fields_str = if rec.fields.is_empty() {
+                            String::new()
+                        } else {
+                            rec.fields
+                                .iter()
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        };
+                        audit_list = audit_list.child(
+                            v_flex()
+                                .id(("audit-log-row", ri))
+                                .px_3()
+                                .py(tokens::SPACE_1_5)
+                                .gap(tokens::SPACE_0_5)
+                                .rounded(tokens::RADIUS_MD)
+                                .border_1()
+                                .border_color(border)
+                                .bg(pal.workspace)
+                                .child(
+                                    h_flex()
+                                        .gap(tokens::SPACE_2)
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(pill_badge(
+                                                    rec.level.to_ascii_uppercase(),
+                                                    lvl_fg,
+                                                    lvl_bg,
+                                                    lvl_bd,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(tokens::FONT_CAPTION)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.fg)
+                                                        .truncate()
+                                                        .child(SharedString::from(
+                                                            rec.event.clone(),
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(muted)
+                                                .child(SharedString::from(format!(
+                                                    "{} · {}",
+                                                    rec.ts, rec.component
+                                                ))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(rec.summary.clone())),
+                                )
+                                .when(!fields_str.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(muted)
+                                            .truncate()
+                                            .child(SharedString::from(fields_str)),
+                                    )
+                                }),
+                        );
+                    }
+                }
+
+                content = content
+                    .child(
+                        v_flex()
+                            .gap(tokens::SPACE_1)
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_TITLE)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(self.t("security.title")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(muted)
+                                    .child(self.t("security.subtitle")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(self.t("security.section.redaction")),
+                    )
+                    .child(
+                        v_flex()
+                            .rounded(tokens::RADIUS_LG)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(switch_row(
+                                "sec-sw-ai-redact",
+                                self.t("security.ai_redact"),
+                                self.t("security.ai_redact_desc"),
+                                self.ai_settings.redaction_enabled,
+                                Box::new(|this, cx| {
+                                    this.ai_settings.redaction_enabled =
+                                        !this.ai_settings.redaction_enabled;
+                                    this.persist_ai_settings();
+                                    audit_event(
+                                        "security.redaction.toggle",
+                                        LogLevel::Info,
+                                        &format!(
+                                            "AI context redaction set to {}",
+                                            if this.ai_settings.redaction_enabled {
+                                                "on"
+                                            } else {
+                                                "off"
+                                            }
+                                        ),
+                                        &[
+                                            ("surface", "ai"),
+                                            (
+                                                "enabled",
+                                                if this.ai_settings.redaction_enabled {
+                                                    "true"
+                                                } else {
+                                                    "false"
+                                                },
+                                            ),
+                                        ],
+                                    );
+                                    this.refresh_audit_records();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().h(px(1.)).w_full().bg(border))
+                            .child(switch_row(
+                                "sec-sw-pii-redact",
+                                self.t("security.pii_redact"),
+                                self.t("security.pii_redact_desc"),
+                                self.app_settings.redact_pii,
+                                Box::new(|this, cx| {
+                                    this.toggle_pii_redaction(cx);
+                                    this.refresh_audit_records();
+                                }),
+                            ))
+                            .child(div().h(px(1.)).w_full().bg(border))
+                            .child(switch_row(
+                                "sec-sw-mcp-redact",
+                                self.t("security.mcp_redact"),
+                                self.t("security.mcp_redact_desc"),
+                                self.mcp_local_settings.redact_secrets,
+                                Box::new(|this, cx| {
+                                    this.toggle_mcp_redact_secrets(cx);
+                                    this.refresh_audit_records();
+                                }),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(self.t("security.section.audit")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .child(
+                                        action_btn_ghost(
+                                            "sec-audit-refresh",
+                                            self.t("security.btn.refresh"),
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _window, cx| {
+                                                this.refresh_audit_records();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        action_btn_secondary(
+                                            "sec-audit-open-dir",
+                                            self.t("security.btn.open_dir"),
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |_this, _, _window, _cx| {
+                                                open_dir_in_file_manager(&log_dir_for_open);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        action_btn_ghost(
+                                            "sec-audit-clear",
+                                            self.t("security.btn.clear"),
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _window, cx| {
+                                                let _ = clear_audit_logs();
+                                                this.refresh_audit_records();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p(tokens::SPACE_3)
+                            .gap(tokens::SPACE_2)
+                            .rounded(tokens::RADIUS_LG)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(muted)
+                                            .child(self.t("security.log_dir")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(
+                                                audit_path.display().to_string(),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("sec-audit-scroll")
+                                    .max_h(px(260.))
+                                    .overflow_y_scroll()
+                                    .child(audit_list),
+                            ),
+                    );
+            }
             _ => {}
         }
 
@@ -19560,6 +20299,54 @@ impl WirefinApp {
                                         self.settings_tab == "mcp",
                                         cx,
                                     ))
+                                    .child({
+                                        let sec_active = self.settings_tab == "security";
+                                        h_flex()
+                                            .id("settings-nav-security")
+                                            .h(tokens::CONTROL_H_MD)
+                                            .px(tokens::SPACE_2)
+                                            .gap(tokens::SPACE_2)
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .cursor_pointer()
+                                            .bg(if sec_active {
+                                                pal.primary_bg
+                                            } else {
+                                                pal.transparent
+                                            })
+                                            .hover(|s| {
+                                                if sec_active {
+                                                    s
+                                                } else {
+                                                    s.bg(pal.surface_hover)
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.settings_tab = "security";
+                                                this.refresh_audit_records();
+                                                cx.notify();
+                                            }))
+                                            .child(wf_icon_colored(
+                                                IconName::ShieldCheck,
+                                                tokens::ICON_SM,
+                                                if sec_active { pal.primary } else { muted },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_BODY)
+                                                    .font_weight(if sec_active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if sec_active {
+                                                        pal.primary
+                                                    } else {
+                                                        pal.fg
+                                                    })
+                                                    .child(self.t("settings.tab.security")),
+                                            )
+                                    })
                                     .child(div().flex_1())
                                     .child(
                                         div()

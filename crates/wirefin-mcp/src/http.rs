@@ -97,6 +97,19 @@ impl HttpMcpHandle {
             .auth_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let auth_enabled = if auth_token.is_some() {
+            "true"
+        } else {
+            "false"
+        };
+        let addr_str = bound_addr.to_string();
+
+        wirefin_core::audit::audit_event(
+            "mcp.http.start",
+            wirefin_core::LogLevel::Info,
+            &format!("HTTP MCP server listening on {addr_str}"),
+            &[("addr", &addr_str), ("auth_enabled", auth_enabled)],
+        );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
@@ -150,10 +163,19 @@ impl HttpMcpHandle {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        let was_running = self.running.swap(false, Ordering::AcqRel);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        self.running.store(false, Ordering::Release);
+        if was_running {
+            let addr_str = self.bound_addr.to_string();
+            wirefin_core::audit::audit_event(
+                "mcp.http.stop",
+                wirefin_core::LogLevel::Info,
+                &format!("HTTP MCP server stopped on {addr_str}"),
+                &[("addr", &addr_str)],
+            );
+        }
     }
 }
 
@@ -591,6 +613,12 @@ fn handle_connection(
         }
         ("DELETE", "/mcp") | ("DELETE", "/") => {
             if !check_bearer_auth(&req.headers, auth_token) {
+                wirefin_core::audit::audit_event(
+                    "mcp.http.auth_denied",
+                    wirefin_core::LogLevel::Warn,
+                    "HTTP MCP DELETE request denied: invalid or missing bearer token",
+                    &[("method", "DELETE"), ("path", req.path.as_str())],
+                );
                 return write_json_response(
                     &mut stream,
                     401,
@@ -611,6 +639,12 @@ fn handle_connection(
         }
         ("POST", "/mcp") | ("POST", "/") => {
             if !check_bearer_auth(&req.headers, auth_token) {
+                wirefin_core::audit::audit_event(
+                    "mcp.http.auth_denied",
+                    wirefin_core::LogLevel::Warn,
+                    "HTTP MCP POST request denied: invalid or missing bearer token",
+                    &[("method", "POST"), ("path", req.path.as_str())],
+                );
                 return write_json_response(
                     &mut stream,
                     401,

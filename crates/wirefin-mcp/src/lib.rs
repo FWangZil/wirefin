@@ -1194,4 +1194,138 @@ mod tests {
         assert!(by_trace.contains("gw.local"));
         assert!(by_trace.contains("pay.local"));
     }
+
+    #[test]
+    fn mcp_redaction_blocks_hex_and_search_oracle_leaks() {
+        let base_ts = 1_700_000_000_000_000_000u64;
+        let client = [10, 0, 0, 2];
+        let body = r#"{"user":"alice","password":"my-db-password-99","note":"hello-world"}"#;
+        let http_req = format!(
+            "POST /v1/login HTTP/1.1\r\nHost: auth.internal\r\nAuthorization: Bearer super-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let http_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+
+        let packets = vec![
+            make_eth_ipv4_tcp(
+                1,
+                base_ts,
+                client,
+                [10, 0, 1, 50],
+                50100,
+                80,
+                1,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                http_req.as_bytes(),
+            ),
+            make_eth_ipv4_tcp(
+                2,
+                base_ts + 10_000_000,
+                [10, 0, 1, 50],
+                client,
+                80,
+                50100,
+                1,
+                1 + http_req.len() as u32,
+                TcpFlags::PSH | TcpFlags::ACK,
+                http_resp.as_bytes(),
+            ),
+        ];
+
+        let mut srv = McpServer::new();
+        srv.load_packets("redact-test", &packets);
+        let flow_id = srv.flows[0].id.0;
+
+        let hex_ascii = |dump: &str| -> String {
+            dump.lines()
+                .filter_map(|line| {
+                    // Hex dump format: `0000  xx xx ...  ASCII` (16-byte rows, double space before ASCII column)
+                    if line.len() > 56 && line.as_bytes().get(4..6) == Some(b"  ") {
+                        Some(&line[56..])
+                    } else {
+                        None
+                    }
+                })
+                .collect::<String>()
+        };
+
+        // 1. get_packet_hex masks secrets in both frame & reassembled modes when redaction is ON
+        let hex_frame = srv
+            .call_tool_direct("get_packet_hex", r#"{"packet_id":1,"source":"frame"}"#)
+            .unwrap();
+        let hex_frame_ascii = hex_ascii(&hex_frame);
+        assert!(hex_frame.contains("[redacted]"));
+        assert!(!hex_frame_ascii.contains("super-secret-token"));
+        assert!(!hex_frame_ascii.contains("my-db-password-99"));
+
+        let hex_reasm = srv
+            .call_tool_direct(
+                "get_packet_hex",
+                r#"{"packet_id":1,"source":"reassembled"}"#,
+            )
+            .unwrap();
+        let hex_reasm_ascii = hex_ascii(&hex_reasm);
+        assert!(hex_reasm.contains("[redacted]"));
+        assert!(!hex_reasm_ascii.contains("super-secret-token"));
+        assert!(!hex_reasm_ascii.contains("my-db-password-99"));
+
+        // 2. search_payloads returns 0 matches for secret values (no oracle leak),
+        //    while non-secret payload terms are still searchable.
+        let secret_search = srv
+            .call_tool_direct("search_payloads", r#"{"query":"super-secret-token"}"#)
+            .unwrap();
+        let secret_hits: serde_json::Value = serde_json::from_str(&secret_search).unwrap();
+        assert_eq!(secret_hits.as_array().unwrap().len(), 0);
+
+        let pwd_search = srv
+            .call_tool_direct("search_payloads", r#"{"query":"my-db-password-99"}"#)
+            .unwrap();
+        let pwd_hits: serde_json::Value = serde_json::from_str(&pwd_search).unwrap();
+        assert_eq!(pwd_hits.as_array().unwrap().len(), 0);
+
+        let safe_search = srv
+            .call_tool_direct("search_payloads", r#"{"query":"hello-world"}"#)
+            .unwrap();
+        let safe_hits: serde_json::Value = serde_json::from_str(&safe_search).unwrap();
+        assert!(!safe_hits.as_array().unwrap().is_empty());
+
+        // 3. JSON body password is redacted across get_flow_transactions and follow_stream
+        let txs = srv
+            .call_tool_direct(
+                "get_flow_transactions",
+                &format!(r#"{{"flow_id":{flow_id}}}"#),
+            )
+            .unwrap();
+        assert!(!txs.contains("my-db-password-99"));
+        assert!(!txs.contains("super-secret-token"));
+        assert!(txs.contains("hello-world"));
+
+        let stream_txt = srv
+            .call_tool_direct(
+                "follow_stream",
+                &format!(r#"{{"flow_id":{flow_id},"format":"text"}}"#),
+            )
+            .unwrap();
+        assert!(!stream_txt.contains("my-db-password-99"));
+        assert!(!stream_txt.contains("super-secret-token"));
+        assert!(stream_txt.contains("hello-world"));
+
+        // 4. When redaction is disabled, raw hex reveals the original token
+        srv.redactor.enabled = false;
+        let hex_raw_frame = srv
+            .call_tool_direct("get_packet_hex", r#"{"packet_id":1,"source":"frame"}"#)
+            .unwrap();
+        assert!(!hex_raw_frame.contains("[redacted]"));
+        assert!(hex_ascii(&hex_raw_frame).contains("super-secret-token"));
+
+        let hex_raw_reasm = srv
+            .call_tool_direct(
+                "get_packet_hex",
+                r#"{"packet_id":1,"source":"reassembled"}"#,
+            )
+            .unwrap();
+        assert!(!hex_raw_reasm.contains("[redacted]"));
+        assert!(hex_ascii(&hex_raw_reasm).contains("super-secret-token"));
+    }
 }

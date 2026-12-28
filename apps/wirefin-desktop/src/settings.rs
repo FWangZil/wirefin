@@ -131,6 +131,9 @@ pub struct AppSettings {
     /// Saved remote SSH capture targets (host/user/key metadata only, zero passwords).
     #[serde(default)]
     pub saved_ssh_hosts: Vec<SavedSshHost>,
+    /// Whether validated PII masking (ID card / mobile phone / bank card) is enabled when redaction is active.
+    #[serde(default = "default_true")]
+    pub redact_pii: bool,
 }
 
 impl Default for AppSettings {
@@ -147,6 +150,7 @@ impl Default for AppSettings {
             expand_secondary_layer_fields: false,
             filter_history: Vec::new(),
             saved_ssh_hosts: Vec::new(),
+            redact_pii: true,
         }
     }
 }
@@ -267,6 +271,7 @@ mod tests {
                 last_iface: "eth0".to_string(),
                 privilege_mode: "auto".to_string(),
             }],
+            redact_pii: false,
         };
         let raw = serde_json::to_string(&s).unwrap();
         assert!(!raw.contains("password"));

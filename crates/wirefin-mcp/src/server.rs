@@ -354,16 +354,46 @@ impl McpServer {
             return json_rpc_error(id_str, -32602, "missing tool name");
         };
         let args = params.and_then(|p| p.get("arguments"));
+        let started = Instant::now();
+        let redaction = if self.redactor.enabled { "on" } else { "off" };
 
         match self.dispatch_tool(name, args) {
-            Ok(text) => format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":false}}}}",
-                json_quote(&text)
-            ),
-            Err(msg) => format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":true}}}}",
-                json_quote(&msg)
-            ),
+            Ok(text) => {
+                let elapsed_ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1000.0);
+                wirefin_core::audit::audit_event(
+                    "mcp.tool.call",
+                    wirefin_core::LogLevel::Info,
+                    &format!("MCP tool '{name}' succeeded"),
+                    &[
+                        ("tool", name),
+                        ("status", "ok"),
+                        ("redaction", redaction),
+                        ("elapsed_ms", &elapsed_ms),
+                    ],
+                );
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":false}}}}",
+                    json_quote(&text)
+                )
+            }
+            Err(msg) => {
+                let elapsed_ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1000.0);
+                wirefin_core::audit::audit_event(
+                    "mcp.tool.call",
+                    wirefin_core::LogLevel::Warn,
+                    &format!("MCP tool '{name}' failed"),
+                    &[
+                        ("tool", name),
+                        ("status", "error"),
+                        ("redaction", redaction),
+                        ("elapsed_ms", &elapsed_ms),
+                    ],
+                );
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":true}}}}",
+                    json_quote(&msg)
+                )
+            }
         }
     }
 
@@ -411,6 +441,22 @@ impl McpServer {
         let packet_count = data.packets.len();
         let secret_count = data.tls_keylog_secrets.len();
         self.load_packets(path.to_string(), &data.packets);
+        let file_name = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path);
+        let flow_count_str = self.flows.len().to_string();
+        let pkt_count_str = packet_count.to_string();
+        wirefin_core::audit::audit_event(
+            "mcp.capture.open",
+            wirefin_core::LogLevel::Info,
+            &format!("Opened capture '{file_name}'"),
+            &[
+                ("file", file_name),
+                ("flows", &flow_count_str),
+                ("packets", &pkt_count_str),
+            ],
+        );
 
         let mut proto_counts: BTreeMap<&str, usize> = BTreeMap::new();
         let mut error_count = 0usize;
@@ -783,7 +829,7 @@ impl McpServer {
                 continue;
             }
             if let Some(ref q) = query
-                && !tx_matches_query(tx, q)
+                && !tx_matches_query(tx, q, &self.redactor)
             {
                 continue;
             }
@@ -850,7 +896,7 @@ impl McpServer {
                 if only_errors && tx.severity == TxSeverity::Ok {
                     continue;
                 }
-                if let Some(snippet) = find_tx_snippet(tx, &query) {
+                if let Some(snippet) = find_tx_snippet(tx, &query, &self.redactor) {
                     matched_in_flow_tx = true;
                     let mut packet_ids = Vec::new();
                     if let Some(ref r) = tx.request {
@@ -888,7 +934,7 @@ impl McpServer {
                     if only_errors && pkt.direction != Direction::Error {
                         continue;
                     }
-                    if let Some(snippet) = find_packet_snippet(pkt, &query) {
+                    if let Some(snippet) = find_packet_snippet(pkt, &query, &self.redactor) {
                         matches.push(json!({
                             "flow_id": flow.id.0,
                             "service": self.redactor.redact_text(&flow.service_name),
@@ -1328,9 +1374,24 @@ impl McpServer {
             };
 
             let clipped = &slice[..slice.len().min(max_bytes)];
+            let redacted_tag = if self.redactor.enabled {
+                " [redacted]"
+            } else {
+                ""
+            };
             let mut out = String::new();
-            let _ = writeln!(out, "{label} ({} of {} bytes):", clipped.len(), slice.len());
-            write_hex_dump(&mut out, clipped);
+            let _ = writeln!(
+                out,
+                "{label}{redacted_tag} ({} of {} bytes):",
+                clipped.len(),
+                slice.len()
+            );
+            if self.redactor.enabled {
+                let masked = self.redactor.redact_bytes(clipped);
+                write_hex_dump(&mut out, &masked);
+            } else {
+                write_hex_dump(&mut out, clipped);
+            }
             if slice.len() > max_bytes {
                 let _ = writeln!(
                     out,
@@ -1342,14 +1403,24 @@ impl McpServer {
         }
 
         let clipped = &pkt.raw_bytes[..pkt.raw_bytes.len().min(max_bytes)];
+        let redacted_tag = if self.redactor.enabled {
+            " [redacted]"
+        } else {
+            ""
+        };
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "Packet #{} Hex ({} bytes):",
+            "Packet #{} Hex{redacted_tag} ({} bytes):",
             pkt.frame_no,
             pkt.raw_bytes.len()
         );
-        write_hex_dump(&mut out, clipped);
+        if self.redactor.enabled {
+            let masked = self.redactor.redact_bytes(clipped);
+            write_hex_dump(&mut out, &masked);
+        } else {
+            write_hex_dump(&mut out, clipped);
+        }
         if pkt.raw_bytes.len() > max_bytes {
             let _ = writeln!(
                 out,
@@ -2809,11 +2880,19 @@ fn side_search_texts(side: &ProtocolMessageSide) -> Vec<String> {
     texts
 }
 
-fn tx_matches_query(tx: &ProtocolTransaction, query_lower: &str) -> bool {
-    find_tx_snippet(tx, query_lower).is_some()
+fn tx_matches_query(
+    tx: &ProtocolTransaction,
+    query_lower: &str,
+    redactor: &SecretRedactor,
+) -> bool {
+    find_tx_snippet(tx, query_lower, redactor).is_some()
 }
 
-fn find_tx_snippet(tx: &ProtocolTransaction, query_lower: &str) -> Option<String> {
+fn find_tx_snippet(
+    tx: &ProtocolTransaction,
+    query_lower: &str,
+    redactor: &SecretRedactor,
+) -> Option<String> {
     for tr in &tx.traces {
         if tr.matches_query(query_lower) {
             return Some(format!(
@@ -2831,15 +2910,28 @@ fn find_tx_snippet(tx: &ProtocolTransaction, query_lower: &str) -> Option<String
         tx.error_detail.as_deref().unwrap_or(""),
     ];
     for c in header_candidates {
-        if !c.is_empty() && c.to_ascii_lowercase().contains(query_lower) {
-            return Some(c.to_string());
+        if c.is_empty() {
+            continue;
+        }
+        let candidate = if redactor.enabled {
+            redactor.redact_text(c)
+        } else {
+            c.to_string()
+        };
+        if candidate.to_ascii_lowercase().contains(query_lower) {
+            return Some(candidate);
         }
     }
     for side in [tx.request.as_ref(), tx.response.as_ref()]
         .into_iter()
         .flatten()
     {
-        for text in side_search_texts(side) {
+        for raw_text in side_search_texts(side) {
+            let text = if redactor.enabled {
+                redactor.redact_text(&raw_text)
+            } else {
+                raw_text
+            };
             if let Some(idx) = text.to_ascii_lowercase().find(query_lower) {
                 let start = text.floor_char_boundary(idx.saturating_sub(40));
                 let end = text.ceil_char_boundary((idx + query_lower.len() + 120).min(text.len()));
@@ -2850,9 +2942,18 @@ fn find_tx_snippet(tx: &ProtocolTransaction, query_lower: &str) -> Option<String
     None
 }
 
-fn find_packet_snippet(pkt: &DecodedPacket, query_lower: &str) -> Option<String> {
-    if pkt.summary.to_ascii_lowercase().contains(query_lower) {
-        return Some(pkt.summary.clone());
+fn find_packet_snippet(
+    pkt: &DecodedPacket,
+    query_lower: &str,
+    redactor: &SecretRedactor,
+) -> Option<String> {
+    let summary = if redactor.enabled {
+        redactor.redact_text(&pkt.summary)
+    } else {
+        pkt.summary.clone()
+    };
+    if summary.to_ascii_lowercase().contains(query_lower) {
+        return Some(summary);
     }
     for layer in pkt
         .layers
@@ -2863,10 +2964,15 @@ fn find_packet_snippet(pkt: &DecodedPacket, query_lower: &str) -> Option<String>
             return Some(layer.title.clone());
         }
         for field in &layer.fields {
-            if field.value.to_ascii_lowercase().contains(query_lower)
+            let val = if redactor.enabled {
+                redactor.redact_header(&field.name, &field.value)
+            } else {
+                field.value.clone()
+            };
+            if val.to_ascii_lowercase().contains(query_lower)
                 || field.name.to_ascii_lowercase().contains(query_lower)
             {
-                return Some(format!("{}: {}", field.name, field.value));
+                return Some(format!("{}: {}", field.name, val));
             }
         }
     }
