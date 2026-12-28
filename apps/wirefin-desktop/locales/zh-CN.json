@@ -105,7 +105,7 @@
   "history.clear": "删除历史",
   "history.confirm": "确认永久删除",
   "history.done": "已完成",
-  "status.cache_tip": "打开本地历史。实时视图保留最近最多 8192 帧，每条流最多 2048 帧。",
+  "status.cache_tip": "打开本地历史。后台或 15 秒无操作时降低视图刷新频率，抓包继续。实时视图保留最近最多 8192 帧，每条流最多 2048 帧。",
   "status.mcp_ready": "MCP: stdio 就绪",
   "status.capture_prefix": "抓包: ",
   "status.capture_running": "采集中",

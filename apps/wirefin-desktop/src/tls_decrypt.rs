@@ -1477,7 +1477,8 @@ mod tests {
                 },
                 source: ByteSource::Frame,
                 fields: Vec::new(),
-            }],
+            }]
+            .into(),
             raw_bytes: Arc::from(raw),
             payload_preview: None,
             curl: None,

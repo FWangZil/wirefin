@@ -1101,7 +1101,7 @@ impl McpServer {
                     }
 
                     // Derived L3/L4/L7 & routing control-plane field diagnostics.
-                    for layer in &pkt.layers {
+                    for layer in pkt.layers.iter() {
                         for field in &layer.fields {
                             if layer.title.starts_with("IPv4")
                                 && field.name == "Header Checksum"
@@ -1272,7 +1272,7 @@ impl McpServer {
             pkt.wire_len,
             self.redactor.redact_text(&pkt.summary)
         );
-        for layer in &pkt.layers {
+        for layer in pkt.layers.iter() {
             let _ = writeln!(
                 out,
                 "{} {} [{}..{}]",

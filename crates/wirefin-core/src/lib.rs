@@ -132,7 +132,8 @@ mod tests {
                     source: ByteSource::Frame,
                     fields: Vec::new(),
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from([0u8; 16]),
@@ -207,7 +208,8 @@ mod tests {
                         byte_range: ByteRange::new(10, 31),
                         source: ByteSource::Frame,
                     }],
-                }],
+                }]
+                .into(),
                 payload_preview: None,
                 curl: None,
                 raw_bytes: Arc::from([0u8; 64]),

@@ -295,7 +295,7 @@ mod tests {
             pair_id: None,
             wire_len: 64,
             raw_bytes: vec![0x47, 0x45, 0x54].into(),
-            layers: Vec::new(),
+            layers: Default::default(),
             payload_preview: None,
             curl: None,
         };

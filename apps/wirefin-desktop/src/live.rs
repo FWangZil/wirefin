@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc::{self, SyncSender},
     },
     thread,
@@ -18,6 +18,7 @@ const QUEUE_BYTES: usize = 32 * MIB;
 use crate::history::Store;
 #[derive(Default)]
 struct Shared {
+    background: AtomicBool,
     queue_bytes: AtomicUsize,
     lost: AtomicU64,
     pending: Mutex<Vec<Update>>,
@@ -53,6 +54,7 @@ pub struct Update {
 pub struct Live {
     shared: Arc<Shared>,
     pub metrics: Metrics,
+    pub diagnostics: std::collections::HashMap<wirefin_core::FlowId, (usize, usize, usize)>,
 }
 
 struct Batch {
@@ -86,6 +88,9 @@ impl Live {
         )
     }
 
+    pub fn set_background(&self, background: bool) {
+        self.shared.background.store(background, Relaxed);
+    }
     pub fn drain(&mut self) -> Vec<Update> {
         let mut pending = self.shared.pending.lock().unwrap();
         std::mem::take(&mut *pending)
@@ -131,6 +136,38 @@ impl Drop for Feed {
     }
 }
 
+// Coalesce small libpcap reads before taking the file lock and updating the
+// ring header. A normal stop or quit drains the final partial batch.
+struct DiskBatch {
+    packets: Vec<RawPacket>,
+    bytes: usize,
+    since: Instant,
+    written: bool,
+}
+impl Default for DiskBatch {
+    fn default() -> Self {
+        Self {
+            packets: vec![],
+            bytes: 0,
+            since: Instant::now(),
+            written: false,
+        }
+    }
+}
+impl DiskBatch {
+    fn ready(&self, publish: bool) -> bool {
+        !self.packets.is_empty()
+            && (publish
+                || self.bytes >= 512 * 1024
+                || self.since.elapsed() >= Duration::from_millis(500))
+    }
+    fn reset(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+        self.written = true;
+        self.since = Instant::now();
+    }
+}
 fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, mut archive: Option<Store>, local: bool) {
     let mut analyzer = LiveAnalyzer::default();
     let mut stats = Metrics::default();
@@ -143,13 +180,11 @@ fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, mut archive: Option<Store
     let mut last = Instant::now();
     let mut resource_time = last - Duration::from_secs(2);
     let mut recent = 0;
+    let mut was_background = false;
+    let mut disk_batch = DiskBatch::default();
     let mut interval = Duration::from_millis(400);
     loop {
-        let end = match rx.recv_timeout(
-            interval
-                .saturating_sub(last.elapsed())
-                .max(Duration::from_millis(5)),
-        ) {
+        let end = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(batch) => {
                 shared.queue_bytes.fetch_sub(batch.bytes, Relaxed);
                 stats.kernel = batch.kernel.or(stats.kernel);
@@ -157,45 +192,60 @@ fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, mut archive: Option<Store
                 let mut batch = batch;
                 #[cfg(target_os = "macos")]
                 if let Some(index) = &mut index {
-                    index.refresh_if_stale();
+                    index.refresh_after(Duration::from_secs(if shared.background.load(Relaxed) {
+                        4
+                    } else {
+                        1
+                    }));
                     for p in &mut batch.packets {
                         p.process = index.lookup_for_frame(&p.data, p.link_type);
-                    }
-                }
-                if let Some(store) = &archive {
-                    let result = store
-                        .lock()
-                        .unwrap()
-                        .append(&batch.packets, stats.total == 0);
-                    match result {
-                        Ok((bytes, rotated)) => {
-                            stats.disk = bytes / MIB;
-                            stats.rotated = rotated
-                        }
-                        Err(_) => archive = None,
                     }
                 }
                 for p in &batch.packets {
                     stats.total += 1;
                     analyzer.push(p, stats.total);
                 }
+                if archive.is_some() {
+                    disk_batch.bytes += batch.bytes;
+                    disk_batch.packets.extend(batch.packets);
+                }
                 false
             }
             Err(mpsc::RecvTimeoutError::Timeout) => false,
             Err(mpsc::RecvTimeoutError::Disconnected) => true,
         };
-        if !end && last.elapsed() < interval {
+        let background = shared.background.load(Relaxed);
+        // Keep the first result fast and refresh immediately on activation.
+        let publish = end || (was_background && !background) || last.elapsed() >= interval;
+        if disk_batch.ready(publish) {
+            if let Some(store) = &archive {
+                let result = store
+                    .lock()
+                    .unwrap()
+                    .append(&disk_batch.packets, !disk_batch.written);
+                match result {
+                    Ok((bytes, rotated)) => {
+                        stats.disk = bytes / MIB;
+                        stats.rotated = rotated;
+                    }
+                    Err(_) => archive = None,
+                }
+            }
+            disk_batch.reset();
+        }
+        if !publish {
             continue;
         }
+        was_background = background;
         let rate = (stats.total - recent) as f64 / last.elapsed().as_secs_f64();
         recent = stats.total;
         last = Instant::now();
-        interval = Duration::from_millis(if rate > 1500. {
+        interval = Duration::from_millis(if background {
+            8000
+        } else if rate > 1500. {
             1200
-        } else if rate > 250. {
-            800
         } else {
-            400
+            800
         });
         if !end && !shared.pending.lock().unwrap().is_empty() {
             continue;
@@ -249,11 +299,30 @@ mod tests {
     }
 
     #[test]
+    fn disk_batch_flushes_on_limit_deadline_and_publish() {
+        let mut buf = DiskBatch::default();
+        assert!(!buf.ready(true));
+        buf.packets = wirefin_analyzer::build_demo_packets();
+        buf.since = Instant::now();
+        assert!(!buf.ready(false));
+        assert!(buf.ready(true));
+        buf.bytes = 512 * 1024;
+        assert!(buf.ready(false));
+        buf.bytes = 1;
+        buf.since -= Duration::from_millis(501);
+        assert!(buf.ready(false));
+        buf.reset();
+        assert!(!buf.ready(true));
+        assert!(buf.written);
+    }
+
+    #[test]
     fn final_drain_and_private_multisection_archive() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::history::Archive::open(dir.path().join("frames"), 1048576).unwrap();
         let (mut live, mut feed) = Live::start(false, Some(store));
         let demo = wirefin_analyzer::build_demo_packets();
+        live.set_background(true);
         feed.send(demo.clone(), Some(3));
         feed.send(demo.clone(), Some(4));
         drop(feed);
@@ -293,11 +362,19 @@ pub fn read_local(
         wirefin_capture::CaptureConfig::default().snaplen,
         true,
     )?;
+    // Drain full queues without sleeping. Let the OS batch sparse traffic.
+    let mut wait_ms = 16;
     while !stop.load(Relaxed) {
         let (batch, drops) = group.poll()?;
         if batch.is_empty() {
-            thread::sleep(Duration::from_millis(4));
+            thread::sleep(Duration::from_millis(wait_ms));
+            wait_ms = (wait_ms * 2).min(64);
         } else {
+            wait_ms = if batch.len() >= wirefin_capture::DEFAULT_MAX_BATCH_SIZE {
+                2
+            } else {
+                24
+            };
             feed.send(batch, drops)
         }
     }

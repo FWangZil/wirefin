@@ -571,7 +571,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 && let Some(l4) = pkt
                     .decoded
                     .layers
-                    .iter_mut()
+                    .iter()
                     .find(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"))
             {
                 let base_ack = if is_client {
@@ -589,11 +589,9 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                         source: ByteSource::Frame,
                     });
                 }
-                l4.fields.extend(derived_fields);
-            } else if !derived_fields.is_empty()
-                && let Some(l4) = pkt
-                    .decoded
-                    .layers
+            }
+            if !derived_fields.is_empty()
+                && let Some(l4) = std::sync::Arc::make_mut(&mut pkt.decoded.layers)
                     .iter_mut()
                     .find(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"))
             {
@@ -861,9 +859,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                     || pkt.l7_meta.sip_status.is_some();
                 if is_resp
                     && req_frame != pkt.decoded.frame_no
-                    && let Some(l7) = pkt
-                        .decoded
-                        .layers
+                    && let Some(l7) = std::sync::Arc::make_mut(&mut pkt.decoded.layers)
                         .iter_mut()
                         .find(|l| l.level == LayerLevel::L7)
                 {
@@ -1315,7 +1311,9 @@ fn correlate_rtp_flows(flows: &mut [FlowChain], announced: &[AnnouncedMedia]) {
                 pkt.summary = parsed.summary;
                 // Update L1 Protocols in Frame to append rtp/rtcp if not already present.
                 let proto_tag = if parsed.is_rtcp { "rtcp" } else { "rtp" };
-                if let Some(l1) = pkt.layers.iter_mut().find(|l| l.level == LayerLevel::L1)
+                if let Some(l1) = std::sync::Arc::make_mut(&mut pkt.layers)
+                    .iter_mut()
+                    .find(|l| l.level == LayerLevel::L1)
                     && let Some(pf) = l1
                         .fields
                         .iter_mut()
@@ -1326,7 +1324,7 @@ fn correlate_rtp_flows(flows: &mut [FlowChain], announced: &[AnnouncedMedia]) {
                     pf.value.push_str(proto_tag);
                 }
                 // Prepend L7 RTP/RTCP layer at top (strictly L7 -> L4 -> L3 -> L2 -> L1).
-                pkt.layers.insert(0, parsed.layer);
+                std::sync::Arc::make_mut(&mut pkt.layers).insert(0, parsed.layer);
             }
         }
 
@@ -1357,10 +1355,15 @@ fn correlate_rtp_flows(flows: &mut [FlowChain], announced: &[AnnouncedMedia]) {
             );
             for stage in &mut flow.stages {
                 for pkt in &mut stage.packets {
-                    if let Some(l7) = pkt.layers.iter_mut().find(|l| {
-                        l.level == LayerLevel::L7
-                            && (l.title.starts_with("RTP") || l.title.starts_with("TCP/RTP"))
-                    }) {
+                    if let Some(l7) =
+                        std::sync::Arc::make_mut(&mut pkt.layers)
+                            .iter_mut()
+                            .find(|l| {
+                                l.level == LayerLevel::L7
+                                    && (l.title.starts_with("RTP")
+                                        || l.title.starts_with("TCP/RTP"))
+                            })
+                    {
                         l7.fields.push(FieldSpan {
                             name: "RTP Stream Stats".to_string(),
                             value: stats_line.clone(),

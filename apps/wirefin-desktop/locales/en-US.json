@@ -105,7 +105,7 @@
   "history.clear": "Clear history",
   "history.confirm": "Confirm deletion",
   "history.done": "Done",
-  "status.cache_tip": "Open local history. The live view keeps up to 8192 recent frames, 2048 per flow.",
+  "status.cache_tip": "Open local history. Capture continues while view updates slow down in the background or after 15 seconds without input. The live view keeps up to 8192 recent frames, 2048 per flow.",
   "status.mcp_ready": "MCP: stdio ready",
   "status.capture_prefix": "Capture: ",
   "status.capture_running": "capturing",

@@ -128,6 +128,8 @@ open target/release/Wirefin.app
 
 The live window holds up to 8,192 parsed frames or 16 MiB of raw data, whichever limit comes first. Each flow displays its most recent 2,048 frames. Filters, filtered exports, diagnostics, AI and live MCP use this window. Earlier handshakes and requests may have expired.
 
+**Background capture** refreshes the flow view about every eight seconds when the window loses focus or after 15 seconds without input. Process attribution refreshes up to once every four seconds, so brief connections may lack a process name. Interaction restores normal refresh rates. HTTP MCP keeps the normal rate. Capture runs independently. History writes are batched at roughly 500 ms or 512 KiB and flushed on normal stop or exit. A crash can lose the pending batch.
+
 **Local history** keeps unredacted, unencrypted local and SSH frames across sessions and restarts in wirefin/history/frames.wfr under the local application data directory. No decryption keys are embedded. After stopping capture, open Settings → Appearance & View → Local history to delete this data or set the file limit. The default is 100 MB. Enter 1–2048 MB (binary units) or choose a preset. The limit includes metadata. Oldest frames expire individually on overflow or shrink. Resizing uses temporary disk space.
 
 Open Local history in the status bar and press Enter in the filter box to search. Browse older or newer matches and export all matches to PCAPNG. Flow analysis runs per page (up to 512 frames or 2 MiB), so transactions spanning pages can be incomplete. Unfiltered history export includes undecoded frames. Stop capture before exporting if ongoing writes might overwrite the selected range.

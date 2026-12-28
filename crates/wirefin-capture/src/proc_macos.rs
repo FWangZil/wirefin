@@ -88,10 +88,15 @@ impl ProcessIndex {
 
     /// Refreshes the socket-to-process snapshot if the cache interval has elapsed.
     pub fn refresh_if_stale(&mut self) {
+        self.refresh_after(self.refresh_interval);
+    }
+
+    /// Allows the desktop worker to trade attribution freshness for less background work.
+    pub fn refresh_after(&mut self, interval: Duration) {
         let now = Instant::now();
         let due = self
             .last_refresh
-            .map(|t| now.duration_since(t) >= self.refresh_interval)
+            .map(|t| now.duration_since(t) >= interval)
             .unwrap_or(true);
         if due {
             self.refresh();

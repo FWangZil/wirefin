@@ -196,7 +196,7 @@ impl Archive {
         packets: &[RawPacket],
         session_start: bool,
     ) -> io::Result<(usize, bool)> {
-        let mut b = Vec::new();
+        let mut b = Vec::with_capacity(packets.iter().map(|p| p.data.len() + MIN + 16).sum());
         for p in packets {
             encode(p, &mut b)?
         }

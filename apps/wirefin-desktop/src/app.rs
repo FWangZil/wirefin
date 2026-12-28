@@ -883,6 +883,9 @@ struct CaptureRollbackSnapshot {
 }
 
 pub(crate) struct WirefinApp {
+    window_active: bool,
+    last_capture_input: Instant,
+    last_pointer: Option<Point<Pixels>>,
     history: history_ui::HistoryUi,
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -1145,6 +1148,14 @@ impl WirefinApp {
             &format!("Wirefin Desktop v{APP_VERSION} started"),
             &[("version", APP_VERSION)],
         );
+        cx.observe_window_activation(window, |this, window, _| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                this.last_capture_input = Instant::now();
+            }
+            this.update_live_activity();
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.app_settings.theme == ThemePreference::System {
                 let mode = this.app_settings.theme.resolve(window.appearance());
@@ -1619,6 +1630,9 @@ impl WirefinApp {
         .detach();
 
         Self {
+            window_active: window.is_window_active(),
+            last_capture_input: Instant::now(),
+            last_pointer: None,
             focus_handle: cx.focus_handle(),
             search_input,
             source_label,
@@ -3001,7 +3015,7 @@ impl WirefinApp {
         if redactor.enabled {
             return out;
         }
-        for layer in &pkt.layers {
+        for layer in pkt.layers.iter() {
             if matches!(layer.level, LayerLevel::L7 | LayerLevel::L4) {
                 let fields: Vec<String> = layer
                     .fields
@@ -4549,6 +4563,7 @@ impl WirefinApp {
             });
             self.snapshot_capture_for_rollback();
             self.live = live;
+            self.update_live_activity();
             self.capture_generation = self.capture_generation.wrapping_add(1);
             let cap_gen = self.capture_generation;
             self.flows.clear();
@@ -5200,7 +5215,7 @@ impl WirefinApp {
                     CaptureStatus::Stopped | CaptureStatus::Idle => break,
                 }
                 if idle {
-                    std::thread::sleep(Duration::from_millis(4));
+                    std::thread::sleep(Duration::from_millis(16));
                 }
             }
             let trailing_keys = src.poll_keylog_lines();
@@ -5219,6 +5234,7 @@ impl WirefinApp {
         };
         self.snapshot_capture_for_rollback();
         self.live = live;
+        self.update_live_activity();
         self.capture_generation = self.capture_generation.wrapping_add(1);
         let cap_gen = self.capture_generation;
         self.iface_picker_open = false;
@@ -5454,7 +5470,20 @@ impl WirefinApp {
         cx.notify();
     }
 
+    fn record_capture_input(&mut self) {
+        self.last_capture_input = Instant::now();
+        self.update_live_activity();
+    }
+
+    fn update_live_activity(&self) {
+        self.live.set_background(
+            (!self.window_active || self.last_capture_input.elapsed() >= Duration::from_secs(15))
+                && self.mcp_http_handle.is_none(),
+        );
+    }
+
     fn flush_captured_packets_live(&mut self) -> bool {
+        self.update_live_activity();
         let updates = self.live.drain();
         if updates.is_empty() {
             return false;
@@ -5480,6 +5509,14 @@ impl WirefinApp {
                     &mut self.flow_sslkeylogs,
                 )
             };
+            for id in &delta.expired {
+                self.live.diagnostics.remove(id);
+            }
+            for flow in &delta.updated {
+                self.live
+                    .diagnostics
+                    .insert(flow.id, crate::expert_info::flow_counts(flow));
+            }
             let mut replaced = delta.expired;
             pinned.retain(|id| !replaced.contains(id));
             keys.retain(|id, _| !replaced.contains(id));
@@ -5519,7 +5556,14 @@ impl WirefinApp {
             self.selection = SelectionState::new();
             self.selection.selected_flow = self.flows.first().map(|f| f.id);
         }
-        self.refresh_expert_counts();
+        self.cached_expert_counts = self
+            .live
+            .diagnostics
+            .values()
+            .fold((0, 0, 0), |(e, w, t), &(de, dw, dt)| {
+                (e + de, w + dw, t + dt)
+            });
+
         self.invalidate_deep_flow_cache();
         true
     }
@@ -25906,6 +25950,15 @@ impl Render for WirefinApp {
 
         v_flex()
             .id("wirefin-root")
+            .capture_key_down(cx.listener(|this, _, _, _| this.record_capture_input()))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.record_capture_input()))
+            .on_scroll(cx.listener(|this, _, _, _| this.record_capture_input()))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                // GPUI may replay the last mouse position on redraw.
+                if this.last_pointer.replace(event.position) != Some(event.position) {
+                    this.record_capture_input();
+                }
+            }))
             .key_context(ROOT_CONTEXT)
             .track_focus(&self.focus_handle)
             .relative()

@@ -82,21 +82,26 @@ impl LiveAnalyzer {
     }
 
     pub fn changes(&mut self) -> FlowChanges {
+        if self.dirty.is_empty() && !self.media_changed {
+            return FlowChanges {
+                updated: Vec::new(),
+                expired: std::mem::take(&mut self.expired),
+            };
+        }
         let mut builders = HashMap::new();
         let mut announced = Vec::new();
         for (key, pkt) in self.frames.iter().rev() {
-            let state = &self.flows[key];
             for ep in &pkt.l7_meta.sip_sdp_media {
                 announced.push(AnnouncedMedia {
                     iface: key.1.clone(),
-                    sip_flow_id: state.id,
+                    sip_flow_id: self.flows[key].id,
                     endpoint: ep.clone(),
                 });
             }
             if !self.media_changed && !self.dirty.contains(key) {
                 continue;
             }
-            let group = builders.entry(key.clone()).or_insert_with(Vec::new);
+            let group = builders.entry(key).or_insert_with(Vec::new);
             if group.len() < PER_FLOW {
                 group.push(pkt.clone());
             }
@@ -104,7 +109,7 @@ impl LiveAnalyzer {
         announced.reverse();
         let mut updated = Vec::with_capacity(builders.len());
         for (key, mut packets) in builders {
-            let state = self.flows.get_mut(&key).unwrap();
+            let state = self.flows.get_mut(key).unwrap();
             state.published = true;
             packets.reverse();
             let mut builder = new_flow(state.id, key.0, &packets[0]);
@@ -113,7 +118,7 @@ impl LiveAnalyzer {
             // Stage IDs are local to this flow's range; another flow's edits cannot shift them.
             let mut stage_id = (state.id.0 << 32) + 1;
             let mut flow = finalize_flow(builder, &mut stage_id);
-            flow.iface = key.1;
+            flow.iface = key.1.clone();
             updated.push(flow);
         }
         correlate_rtp_flows(&mut updated, &announced);

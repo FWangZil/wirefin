@@ -583,7 +583,8 @@ mod tests {
                         source: ByteSource::Frame,
                     }],
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(frame),
@@ -629,7 +630,8 @@ mod tests {
                             source: ByteSource::Frame,
                         },
                     ],
-                }],
+                }]
+                .into(),
                 payload_preview: None,
                 curl: None,
                 raw_bytes: Arc::from(raw),
@@ -721,7 +723,8 @@ mod tests {
                         source: ByteSource::Frame,
                     }],
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw_v4),
@@ -769,7 +772,8 @@ mod tests {
                         source: ByteSource::Frame,
                     }],
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw_v6),

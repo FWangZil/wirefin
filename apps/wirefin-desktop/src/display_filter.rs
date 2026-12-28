@@ -530,7 +530,7 @@ fn flow_has_sdp(flow: &FlowChain) -> bool {
 }
 
 fn extract_sip_status_from_packet(pkt: &wirefin_core::DecodedPacket) -> Option<u16> {
-    for layer in &pkt.layers {
+    for layer in pkt.layers.iter() {
         if layer.level == LayerLevel::L7 && layer.title.starts_with("SIP") {
             for field in &layer.fields {
                 if field.name == "Status"
@@ -569,7 +569,7 @@ fn extract_sip_status_from_text(text: &str) -> Option<u16> {
 }
 
 fn extract_sip_method_from_packet(pkt: &wirefin_core::DecodedPacket) -> Option<&str> {
-    for layer in &pkt.layers {
+    for layer in pkt.layers.iter() {
         if layer.level == LayerLevel::L7 && layer.title.starts_with("SIP") {
             for field in &layer.fields {
                 if field.name == "Method" {
@@ -2268,7 +2268,7 @@ impl FilterSuggestContext {
 
             // Cap deep packet scans per flow so context extraction stays fast.
             for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()).take(16) {
-                for layer in &pkt.layers {
+                for layer in pkt.layers.iter() {
                     if layer.level != LayerLevel::L7 {
                         continue;
                     }
@@ -2867,7 +2867,8 @@ mod tests {
                         source: ByteSource::Frame,
                     },
                 ],
-            }],
+            }]
+            .into(),
             payload_preview: payload_preview.map(ToString::to_string),
             curl: None,
             raw_bytes: Arc::from(vec![0u8; 10]),
