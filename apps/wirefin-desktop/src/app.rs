@@ -1086,6 +1086,34 @@ fn open_dir_in_file_manager(path: &std::path::Path) {
     }
 }
 
+/// Formats an audit/operational log timestamp (`ts_ms`) in the OS local timezone
+/// (`YYYY-MM-DD HH:MM:SS ±HH:MM`) for human display while keeping on-disk JSONL in UTC.
+fn format_audit_local_time(ts_ms: u64, fallback_utc: &str) -> String {
+    if ts_ms == 0 {
+        return fallback_utc.to_string();
+    }
+    let Ok(ms) = i64::try_from(ts_ms) else {
+        return fallback_utc.to_string();
+    };
+    let Ok(ts) = jiff::Timestamp::from_millisecond(ms) else {
+        return fallback_utc.to_string();
+    };
+    let zdt = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let mut off_str = zdt.offset().to_string();
+    if off_str.len() == 3 {
+        off_str.push_str(":00");
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {off_str}",
+        zdt.year(),
+        zdt.month(),
+        zdt.day(),
+        zdt.hour(),
+        zdt.minute(),
+        zdt.second(),
+    )
+}
+
 impl WirefinApp {
     fn new(
         initial_settings: AppSettings,
@@ -20013,7 +20041,8 @@ impl WirefinApp {
                                                 .text_color(muted)
                                                 .child(SharedString::from(format!(
                                                     "{} · {}",
-                                                    rec.ts, rec.component
+                                                    format_audit_local_time(rec.ts_ms, &rec.ts),
+                                                    rec.component
                                                 ))),
                                         ),
                                 )

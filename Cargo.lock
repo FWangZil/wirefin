@@ -8426,6 +8426,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "jiff 1.1.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
