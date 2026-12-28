@@ -15,6 +15,7 @@ pub fn status_dot(color: Hsla) -> Div {
 pub fn pill_badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla, border: Hsla) -> Div {
     div()
         .flex_shrink_0()
+        .whitespace_nowrap()
         .px(tokens::SPACE_1_5)
         .py(tokens::SPACE_0_5)
         .rounded(tokens::RADIUS_SM)

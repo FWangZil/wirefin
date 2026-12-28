@@ -880,6 +880,108 @@ struct CaptureRollbackSnapshot {
     pinned_flows: BTreeSet<FlowId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableColKey {
+    TxTag,
+    TxMethod,
+    TxStatus,
+    TxSize,
+    TxDuration,
+    PktSeq,
+    PktTime,
+    PktLen,
+    PktDelta,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TableColWidths {
+    tx_tag: f32,
+    tx_method: f32,
+    tx_status: f32,
+    tx_size: f32,
+    tx_duration: f32,
+    pkt_seq: f32,
+    pkt_time: f32,
+    pkt_len: f32,
+    pkt_delta: f32,
+}
+
+impl Default for TableColWidths {
+    fn default() -> Self {
+        Self {
+            tx_tag: 68.0,
+            tx_method: 108.0,
+            tx_status: 80.0,
+            tx_size: 64.0,
+            tx_duration: 126.0,
+            pkt_seq: 52.0,
+            pkt_time: 74.0,
+            pkt_len: 52.0,
+            pkt_delta: 126.0,
+        }
+    }
+}
+
+impl TableColWidths {
+    fn get(&self, col: TableColKey) -> f32 {
+        match col {
+            TableColKey::TxTag => self.tx_tag,
+            TableColKey::TxMethod => self.tx_method,
+            TableColKey::TxStatus => self.tx_status,
+            TableColKey::TxSize => self.tx_size,
+            TableColKey::TxDuration => self.tx_duration,
+            TableColKey::PktSeq => self.pkt_seq,
+            TableColKey::PktTime => self.pkt_time,
+            TableColKey::PktLen => self.pkt_len,
+            TableColKey::PktDelta => self.pkt_delta,
+        }
+    }
+
+    fn bounds(col: TableColKey) -> (f32, f32) {
+        match col {
+            TableColKey::TxTag => (44.0, 220.0),
+            TableColKey::TxMethod => (56.0, 260.0),
+            TableColKey::TxStatus => (56.0, 200.0),
+            TableColKey::TxSize => (44.0, 160.0),
+            TableColKey::TxDuration => (96.0, 260.0),
+            TableColKey::PktSeq => (36.0, 120.0),
+            TableColKey::PktTime => (52.0, 180.0),
+            TableColKey::PktLen => (36.0, 120.0),
+            TableColKey::PktDelta => (96.0, 260.0),
+        }
+    }
+
+    fn set_clamped(&mut self, col: TableColKey, width: f32) {
+        let (min_w, max_w) = Self::bounds(col);
+        let clamped = width.clamp(min_w, max_w);
+        match col {
+            TableColKey::TxTag => self.tx_tag = clamped,
+            TableColKey::TxMethod => self.tx_method = clamped,
+            TableColKey::TxStatus => self.tx_status = clamped,
+            TableColKey::TxSize => self.tx_size = clamped,
+            TableColKey::TxDuration => self.tx_duration = clamped,
+            TableColKey::PktSeq => self.pkt_seq = clamped,
+            TableColKey::PktTime => self.pkt_time = clamped,
+            TableColKey::PktLen => self.pkt_len = clamped,
+            TableColKey::PktDelta => self.pkt_delta = clamped,
+        }
+    }
+
+    fn reset(&mut self, col: TableColKey) {
+        let def = Self::default();
+        self.set_clamped(col, def.get(col));
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColResizeDrag {
+    col: TableColKey,
+    start_x: f32,
+    start_w: f32,
+    /// `+1.0` when dragging right widens the column (left-anchored); `-1.0` for right-anchored columns.
+    sign: f32,
+}
+
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -986,6 +1088,8 @@ pub(crate) struct WirefinApp {
     collapsed_flow_groups: BTreeSet<String>,
     timeflow_view_mode: &'static str,
     timeflow_hide_pure_ack: bool,
+    col_widths: TableColWidths,
+    active_col_resize: Option<ColResizeDrag>,
     selected_tx_index: Option<usize>,
     payload_side_override: Option<bool>,
     decrypt_cache_epoch: u64,
@@ -1703,6 +1807,8 @@ impl WirefinApp {
             collapsed_flow_groups: BTreeSet::new(),
             timeflow_view_mode: "packets",
             timeflow_hide_pure_ack: false,
+            col_widths: TableColWidths::default(),
+            active_col_resize: None,
             selected_tx_index: None,
             payload_side_override: None,
             decrypt_cache_epoch: 0,
@@ -11320,7 +11426,15 @@ impl WirefinApp {
         let in_color = pal.green;
         let pair_bg = pal.pair_bg;
         let bar_track_bg = pal.bar_track;
-        let wf_col_w: f32 = 122.0;
+        let tx_tag_w = self.col_widths.tx_tag;
+        let tx_method_w = self.col_widths.tx_method;
+        let tx_status_w = self.col_widths.tx_status;
+        let tx_size_w = self.col_widths.tx_size;
+        let tx_dur_w = self.col_widths.tx_duration;
+        let pkt_seq_w = self.col_widths.pkt_seq;
+        let pkt_time_w = self.col_widths.pkt_time;
+        let pkt_len_w = self.col_widths.pkt_len;
+        let pkt_delta_w = self.col_widths.pkt_delta;
         let max_delta_ms = (max_delta_ns as f64 / 1_000_000.0).max(10.0);
 
         let max_stage_pkts = flow
@@ -11410,7 +11524,7 @@ impl WirefinApp {
                             }
                         }
                     };
-                    let bar_track_w: f32 = 58.0;
+                    let bar_track_w: f32 = (tx_dur_w - 64.0).max(24.0);
                     let bar_ratio = if dur_ns == 0 {
                         0.0
                     } else {
@@ -11470,7 +11584,7 @@ impl WirefinApp {
                             }))
                             .child(
                                 div()
-                                    .w(px(46.))
+                                    .w(px(tx_tag_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -11478,12 +11592,19 @@ impl WirefinApp {
                                     .text_color(muted)
                                     .child(SharedString::from(tx_id_label)),
                             )
-                            .child(div().w(px(64.)).flex_shrink_0().child(pill_badge(
-                                op.to_string(),
-                                m_fg,
-                                m_bg,
-                                m_bd,
-                            )))
+                            .child(
+                                div()
+                                    .w(px(tx_method_w))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        pill_badge(op.to_string(), m_fg, m_bg, m_bd)
+                                            .max_w_full()
+                                            .truncate(),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -11527,15 +11648,21 @@ impl WirefinApp {
                             })
                             .child(
                                 div()
-                                    .w(px(74.))
+                                    .w(px(tx_status_w))
                                     .flex_shrink_0()
                                     .flex()
+                                    .items_center()
                                     .justify_center()
-                                    .child(pill_badge(st_label, st_fg, st_bg, st_bd)),
+                                    .overflow_hidden()
+                                    .child(
+                                        pill_badge(st_label, st_fg, st_bg, st_bd)
+                                            .max_w_full()
+                                            .truncate(),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .w(px(58.))
+                                    .w(px(tx_size_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -11550,7 +11677,7 @@ impl WirefinApp {
                             )
                             .child(
                                 h_flex()
-                                    .w(px(wf_col_w))
+                                    .w(px(tx_dur_w))
                                     .flex_shrink_0()
                                     .gap(px(8.))
                                     .items_center()
@@ -11622,8 +11749,10 @@ impl WirefinApp {
                     .unwrap_or(st_start_ns);
                 let st_start_r = (st_start_ns as f32 / total_ns as f32).clamp(0.0, 1.0);
                 let st_end_r = (st_end_ns as f32 / total_ns as f32).clamp(st_start_r, 1.0);
-                let st_seg_w = ((st_end_r - st_start_r) * wf_col_w).max(6.0);
-                let st_left_px = (st_start_r * wf_col_w).min(wf_col_w - st_seg_w).max(0.0);
+                let st_seg_w = ((st_end_r - st_start_r) * pkt_delta_w).max(6.0);
+                let st_left_px = (st_start_r * pkt_delta_w)
+                    .min(pkt_delta_w - st_seg_w)
+                    .max(0.0);
                 let mut st_err_cnt = 0usize;
                 let mut st_retrans_cnt = 0usize;
                 for p in &stage.packets {
@@ -11760,7 +11889,7 @@ impl WirefinApp {
                         .child(
                             div()
                                 .relative()
-                                .w(px(wf_col_w))
+                                .w(px(pkt_delta_w))
                                 .h(px(8.))
                                 .flex_shrink_0()
                                 .rounded(tokens::RADIUS_SM)
@@ -11906,7 +12035,7 @@ impl WirefinApp {
                     };
                     let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
                     let delta_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
-                    let heat_track_w: f32 = 58.0;
+                    let heat_track_w: f32 = (pkt_delta_w - 64.0).max(24.0);
                     let heat_ratio = if pkt.delta_prev_ns == 0 {
                         0.0_f32
                     } else {
@@ -12074,7 +12203,7 @@ impl WirefinApp {
                             .child(rail_cell)
                             .child(
                                 div()
-                                    .w(px(48.))
+                                    .w(px(pkt_seq_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -12084,7 +12213,7 @@ impl WirefinApp {
                             )
                             .child(
                                 div()
-                                    .w(px(68.))
+                                    .w(px(pkt_time_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -12108,7 +12237,7 @@ impl WirefinApp {
                             )
                             .child(
                                 div()
-                                    .w(px(48.))
+                                    .w(px(pkt_len_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -12149,7 +12278,7 @@ impl WirefinApp {
                             })
                             .child(
                                 h_flex()
-                                    .w(px(wf_col_w))
+                                    .w(px(pkt_delta_w))
                                     .flex_shrink_0()
                                     .gap(px(8.))
                                     .items_center()
@@ -12643,123 +12772,281 @@ impl WirefinApp {
                             ),
                     ),
             )
-            .child(if active_tf_mode == "transactions" {
-                h_flex()
-                    .h(px(28.))
-                    .pl_3()
-                    .pr_6()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(pal.shell)
-                    .text_size(tokens::FONT_CAPTION)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("timeflow.col.tx")),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("timeflow.col.method")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.t("timeflow.col.path")),
-                    )
-                    .child(
-                        div()
-                            .w(px(74.))
-                            .flex_shrink_0()
+            .child({
+                let active_col = self.active_col_resize.map(|d| d.col);
+                let mk_col_handle =
+                    |id: &'static str, col: TableColKey, on_right: bool, cx: &mut Context<Self>| {
+                        let sign = if on_right { 1.0_f32 } else { -1.0_f32 };
+                        let is_dragging = active_col == Some(col);
+                        let mut handle = div()
+                            .id(id)
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(8.))
                             .flex()
+                            .items_center()
                             .justify_center()
-                            .child(self.t("timeflow.col.status")),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("timeflow.col.size")),
-                    )
-                    .child(
-                        div()
-                            .w(px(122.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("timeflow.col.duration")),
-                    )
-            } else {
-                h_flex()
-                    .h(px(28.))
-                    .pl_2()
-                    .pr_6()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(pal.shell)
-                    .text_size(tokens::FONT_CAPTION)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .child(div().w(px(12.)).flex_shrink_0())
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("detail.col_seq")),
-                    )
-                    .child(
-                        div()
-                            .w(px(68.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("detail.col_time")),
-                    )
-                    .child(
-                        div()
-                            .w(px(24.))
-                            .flex_shrink_0()
-                            .flex()
-                            .justify_center()
-                            .child(self.t("detail.col_dir")),
-                    )
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("detail.col_len")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.t("detail.col_summary")),
-                    )
-                    .child(
-                        div()
-                            .w(px(122.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("detail.col_delta")),
-                    )
+                            .rounded(tokens::RADIUS_XS)
+                            .cursor_col_resize()
+                            .hover(|s| s.bg(pal.primary_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.col_widths.reset(col);
+                                        this.active_col_resize = None;
+                                    } else {
+                                        this.active_col_resize = Some(ColResizeDrag {
+                                            col,
+                                            start_x: f32::from(ev.position.x),
+                                            start_w: this.col_widths.get(col),
+                                            sign,
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(if is_dragging { px(2.) } else { px(1.) })
+                                    .h(px(14.))
+                                    .rounded(tokens::RADIUS_XS)
+                                    .bg(if is_dragging { pal.primary } else { border }),
+                            );
+                        handle = if on_right {
+                            handle.right(px(-8.))
+                        } else {
+                            handle.left(px(-8.))
+                        };
+                        handle
+                    };
+
+                if active_tf_mode == "transactions" {
+                    h_flex()
+                        .h(px(28.))
+                        .pl_3()
+                        .pr_6()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(pal.shell)
+                        .text_size(tokens::FONT_CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_tag_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().truncate().child(self.t("timeflow.col.tx")))
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-tag",
+                                    TableColKey::TxTag,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_method_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .child(self.t("timeflow.col.method")),
+                                )
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-method",
+                                    TableColKey::TxMethod,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.t("timeflow.col.path")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_status_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-status",
+                                    TableColKey::TxStatus,
+                                    false,
+                                    cx,
+                                ))
+                                .child(div().truncate().child(self.t("timeflow.col.status"))),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_size_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-size",
+                                    TableColKey::TxSize,
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("timeflow.col.size")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_dur_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-dur",
+                                    TableColKey::TxDuration,
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("timeflow.col.duration")),
+                                ),
+                        )
+                } else {
+                    h_flex()
+                        .h(px(28.))
+                        .pl_2()
+                        .pr_6()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(pal.shell)
+                        .text_size(tokens::FONT_CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(div().w(px(12.)).flex_shrink_0())
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_seq_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().truncate().child(self.t("detail.col_seq")))
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-seq",
+                                    TableColKey::PktSeq,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_time_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().truncate().child(self.t("detail.col_time")))
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-time",
+                                    TableColKey::PktTime,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(24.))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_center()
+                                .child(self.t("detail.col_dir")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_len_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("detail.col_len")),
+                                )
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-len",
+                                    TableColKey::PktLen,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.t("detail.col_summary")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_delta_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-delta",
+                                    TableColKey::PktDelta,
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("detail.col_delta")),
+                                ),
+                        )
+                }
             })
             .child({
                 const MAX_TF_DOTS: usize = 36;
@@ -26124,7 +26411,8 @@ impl Render for WirefinApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
                     let had_drag = this.dragging_pane.take().is_some()
-                        || this.pane_drop_target.take().is_some();
+                        || this.pane_drop_target.take().is_some()
+                        || this.active_col_resize.take().is_some();
                     if had_drag {
                         cx.notify();
                     }
@@ -26213,6 +26501,41 @@ impl Render for WirefinApp {
             })
             // Always-available application & navigation actions
             .on_action(cx.listener(Self::on_toggle_theme))
+            .when(self.active_col_resize.is_some(), |root| {
+                root.child(deferred(
+                    div()
+                        .id("col-resize-drag-shield")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .cursor_col_resize()
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                            let Some(drag) = this.active_col_resize else {
+                                return;
+                            };
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.active_col_resize = None;
+                                cx.notify();
+                                return;
+                            }
+                            let dx = f32::from(ev.position.x) - drag.start_x;
+                            let next_w = drag.start_w + dx * drag.sign;
+                            let prev_w = this.col_widths.get(drag.col);
+                            this.col_widths.set_clamped(drag.col, next_w);
+                            if (this.col_widths.get(drag.col) - prev_w).abs() >= 0.5 {
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                                if this.active_col_resize.take().is_some() {
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                ))
+            })
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_open_capture_file))
@@ -27297,5 +27620,17 @@ mod tests {
             format_ssh_error_display("请先填写主机地址", UiLang::ZhCn);
         assert_eq!(plain_summary, "请先填写主机地址");
         assert!(plain_detail.is_none());
+    }
+
+    #[test]
+    fn table_col_widths_clamp_and_reset_cleanly() {
+        let mut w = TableColWidths::default();
+        assert_eq!(w.get(TableColKey::TxMethod), 108.0);
+        w.set_clamped(TableColKey::TxMethod, 500.0);
+        assert_eq!(w.get(TableColKey::TxMethod), 260.0);
+        w.set_clamped(TableColKey::TxMethod, 10.0);
+        assert_eq!(w.get(TableColKey::TxMethod), 56.0);
+        w.reset(TableColKey::TxMethod);
+        assert_eq!(w.get(TableColKey::TxMethod), 108.0);
     }
 }
