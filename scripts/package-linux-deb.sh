@@ -6,6 +6,7 @@ TARGET_DIR=""
 OUT_FILE=""
 VERSION=""
 ARCH=""
+EBPF_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -13,6 +14,7 @@ while [[ $# -gt 0 ]]; do
     --out-file) OUT_FILE="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     --arch) ARCH="${2:-}"; shift 2 ;;
+    --ebpf-dir) EBPF_DIR="${2:-}"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -43,6 +45,23 @@ mkdir -p \
 
 install -m 0755 "$TARGET_DIR/wirefin-desktop" "$STAGE/usr/bin/wirefin-desktop"
 install -m 0755 "$TARGET_DIR/wirefin" "$STAGE/usr/bin/wirefin"
+if [[ -n "$EBPF_DIR" && -d "$EBPF_DIR" ]]; then
+  for probe in "$EBPF_DIR"/wirefin-ebpf-linux-*; do
+    if [[ -f "$probe" ]]; then
+      mkdir -p "$STAGE/usr/share/wirefin/ebpf"
+      install -m 0755 "$probe" "$STAGE/usr/share/wirefin/ebpf/$(basename "$probe")"
+    fi
+  done
+  HOST_EBPF_ARCH="x86_64"
+  if [[ "$ARCH" == "arm64" ]]; then
+    HOST_EBPF_ARCH="aarch64"
+  fi
+  if [[ -f "$EBPF_DIR/wirefin-ebpf-linux-${HOST_EBPF_ARCH}" ]]; then
+    install -m 0755 "$EBPF_DIR/wirefin-ebpf-linux-${HOST_EBPF_ARCH}" "$STAGE/usr/bin/wirefin-ebpf"
+  fi
+elif [[ -x "$TARGET_DIR/wirefin-ebpf" ]]; then
+  install -m 0755 "$TARGET_DIR/wirefin-ebpf" "$STAGE/usr/bin/wirefin-ebpf"
+fi
 install -m 0755 "$REPO_ROOT/scripts/install-mcp.sh" "$STAGE/usr/share/wirefin/install-mcp.sh"
 install -m 0644 "$REPO_ROOT/packaging/linux/wirefin.desktop" "$STAGE/usr/share/applications/wirefin.desktop"
 install -m 0644 "$REPO_ROOT/assets/brand/wirefin-icon-ui-512.png" "$STAGE/usr/share/icons/hicolor/512x512/apps/wirefin.png"

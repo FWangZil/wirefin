@@ -11,12 +11,16 @@ pub mod keylog;
 pub mod linux_runtime;
 pub mod offsets;
 
-pub use elf_inspect::{GoTlsElfProbe, OpenSslElfProbe, inspect_go_elf, inspect_openssl_elf};
+pub use elf_inspect::{
+    BpfElf64, GoTlsElfProbe, OpenSslElfProbe, inspect_go_elf, inspect_openssl_elf, parse_bpf_elf64,
+    patch_bpf_map_relocations,
+};
 pub use keylog::{
     KEYLOG_COMM_LEN, KEYLOG_EVENT_SIZE, KEYLOG_LABEL_MAX, KEYLOG_RANDOM_LEN, KEYLOG_SECRET_MAX,
     KeyLogDeduplicator, KeyLogEvent, WIREFIN_EBPF_STATUS_PREFIX, WIREFIN_KEYLOG_PREFIX,
 };
 pub use linux_runtime::{
-    ProbeRuntimePlan, ProbeTarget, TargetStack, kernel_supports_ebpf_ringbuf, parse_kernel_release,
+    EMBEDDED_BPF_OBJ, ProbeRuntimePlan, ProbeTarget, TargetStack, kernel_supports_ebpf_ringbuf,
+    parse_kernel_release,
 };
 pub use offsets::{Arch, PROBE_CONFIG_SIZE, SslStructOffsets, resolve_openssl_offsets};

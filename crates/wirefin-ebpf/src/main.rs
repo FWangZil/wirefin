@@ -195,6 +195,10 @@ fn main() {
             println!("btf_vmlinux:   {}", report.btf_available);
             println!("cap_bpf:       {}", report.has_cap_bpf);
             println!("cap_sys_admin: {}", report.has_cap_sys_admin);
+            println!(
+                "embedded_bpf:  {} bytes",
+                wirefin_ebpf::EMBEDDED_BPF_OBJ.map(|b| b.len()).unwrap_or(0)
+            );
             println!("targets_found: {}", report.targets.len());
             for t in &report.targets {
                 println!(

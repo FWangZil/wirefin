@@ -176,15 +176,13 @@ static __always_inline const struct probe_config_t *get_config(void) {
     return (const struct probe_config_t *)bpf_map_lookup_elem(&probe_config, &key);
 }
 
-static __always_inline int is_all_zero(const __u8 *buf, __u32 len) {
-    __u8 acc = 0;
-    #pragma unroll
-    for (int i = 0; i < KEYLOG_SECRET_MAX; i++) {
-        if ((__u32)i < len) {
-            acc |= buf[i];
-        }
-    }
-    return acc == 0;
+static __always_inline int is_all_zero_32(const __u8 *buf) {
+    __u64 a = 0, b = 0, c = 0, d = 0;
+    __builtin_memcpy(&a, buf + 0, 8);
+    __builtin_memcpy(&b, buf + 8, 8);
+    __builtin_memcpy(&c, buf + 16, 8);
+    __builtin_memcpy(&d, buf + 24, 8);
+    return (a | b | c | d) == 0;
 }
 
 static __always_inline void fill_header(struct keylog_event_t *evt, __u32 pid, __u8 stack_kind) {
@@ -216,7 +214,7 @@ static __always_inline int read_client_random(
     if (bpf_probe_read_user(out_random, KEYLOG_RANDOM_LEN, (const __u8 *)s3_base + cfg->off_s3_client_random) != 0) {
         return -1;
     }
-    if (is_all_zero(out_random, KEYLOG_RANDOM_LEN)) {
+    if (is_all_zero_32(out_random)) {
         return -1;
     }
     return 0;
@@ -234,15 +232,21 @@ static __always_inline int already_emitted(const __u8 client_random[KEYLOG_RANDO
     return 0;
 }
 
-static __always_inline void emit_ssl_secret(
+/*
+ * Encodes well-known NSS labels via label_tag (label_len = 0, label[0] = label_tag)
+ * so the compiled BPF object contains ZERO .rodata relocations.
+ */
+static __always_inline void emit_ssl_secret_tagged(
     __u32 pid,
     const __u8 client_random[KEYLOG_RANDOM_LEN],
-    const char *label,
-    __u8 label_len,
     const void *secret_ptr,
     __u32 secret_len,
     __u8 label_tag
 ) {
+    if (secret_len < 32 || secret_len > KEYLOG_SECRET_MAX) {
+        return;
+    }
+    secret_len &= 0x7f;
     if (secret_len < 32 || secret_len > KEYLOG_SECRET_MAX) {
         return;
     }
@@ -256,19 +260,15 @@ static __always_inline void emit_ssl_secret(
     fill_header(evt, pid, STACK_OPENSSL);
     __builtin_memcpy(evt->client_random, client_random, KEYLOG_RANDOM_LEN);
     evt->random_len = KEYLOG_RANDOM_LEN;
-
-    if (label_len >= KEYLOG_LABEL_MAX) {
-        label_len = KEYLOG_LABEL_MAX - 1;
-    }
-    evt->label_len = label_len;
-    __builtin_memcpy(evt->label, label, label_len);
-    evt->label[label_len] = '\0';
+    evt->label_len = 0;
+    evt->label[0] = (char)label_tag;
+    evt->label[1] = '\0';
 
     if (bpf_probe_read_user(evt->secret, secret_len, secret_ptr) != 0) {
         bpf_ringbuf_discard(evt, 0);
         return;
     }
-    if (is_all_zero(evt->secret, secret_len)) {
+    if (is_all_zero_32(evt->secret)) {
         bpf_ringbuf_discard(evt, 0);
         return;
     }
@@ -302,6 +302,10 @@ int wirefin_ssl_log_secret(struct pt_regs *ctx) {
     if (secret_len < 32 || secret_len > KEYLOG_SECRET_MAX) {
         return 0;
     }
+    secret_len &= 0x7f;
+    if (secret_len < 32 || secret_len > KEYLOG_SECRET_MAX) {
+        return 0;
+    }
 
     struct keylog_event_t *evt = bpf_ringbuf_reserve(&keylog_events, sizeof(*evt), 0);
     if (!evt) {
@@ -326,7 +330,7 @@ int wirefin_ssl_log_secret(struct pt_regs *ctx) {
         bpf_ringbuf_discard(evt, 0);
         return 0;
     }
-    if (is_all_zero(evt->secret, secret_len)) {
+    if (is_all_zero_32(evt->secret)) {
         bpf_ringbuf_discard(evt, 0);
         return 0;
     }
@@ -373,12 +377,9 @@ int wirefin_ssl_master_key(struct pt_regs *ctx) {
                     mk_len = read_len;
                 }
             }
-            static const char k_client_random[] = "CLIENT_RANDOM";
-            emit_ssl_secret(
+            emit_ssl_secret_tagged(
                 pid,
                 client_random,
-                k_client_random,
-                sizeof(k_client_random) - 1,
                 (const __u8 *)session_ptr + cfg->off_session_master_key,
                 mk_len,
                 1
@@ -393,20 +394,16 @@ int wirefin_ssl_master_key(struct pt_regs *ctx) {
     }
 
     if (cfg->off_tls13_client_hs_secret != 0) {
-        static const char k_chs[] = "CLIENT_HANDSHAKE_TRAFFIC_SECRET";
-        emit_ssl_secret(pid, client_random, k_chs, sizeof(k_chs) - 1, (const __u8 *)ssl_ptr + cfg->off_tls13_client_hs_secret, t13_len, 2);
+        emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_client_hs_secret, t13_len, 2);
     }
     if (cfg->off_tls13_server_hs_secret != 0) {
-        static const char k_shs[] = "SERVER_HANDSHAKE_TRAFFIC_SECRET";
-        emit_ssl_secret(pid, client_random, k_shs, sizeof(k_shs) - 1, (const __u8 *)ssl_ptr + cfg->off_tls13_server_hs_secret, t13_len, 3);
+        emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_server_hs_secret, t13_len, 3);
     }
     if (cfg->off_tls13_client_app_secret != 0) {
-        static const char k_capp[] = "CLIENT_TRAFFIC_SECRET_0";
-        emit_ssl_secret(pid, client_random, k_capp, sizeof(k_capp) - 1, (const __u8 *)ssl_ptr + cfg->off_tls13_client_app_secret, t13_len, 4);
+        emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_client_app_secret, t13_len, 4);
     }
     if (cfg->off_tls13_server_app_secret != 0) {
-        static const char k_sapp[] = "SERVER_TRAFFIC_SECRET_0";
-        emit_ssl_secret(pid, client_random, k_sapp, sizeof(k_sapp) - 1, (const __u8 *)ssl_ptr + cfg->off_tls13_server_app_secret, t13_len, 5);
+        emit_ssl_secret_tagged(pid, client_random, (const __u8 *)ssl_ptr + cfg->off_tls13_server_app_secret, t13_len, 5);
     }
     return 0;
 }
@@ -443,18 +440,27 @@ int wirefin_go_tls_write_key_log(struct pt_regs *ctx) {
         return 0;
     }
 
+    __u32 bounded_label = (__u32)label_len & 0x3f;
+    if (bounded_label == 0 || bounded_label >= KEYLOG_LABEL_MAX) {
+        return 0;
+    }
+    __u32 bounded_secret = (__u32)secret_len & 0x7f;
+    if (bounded_secret < 32 || bounded_secret > KEYLOG_SECRET_MAX) {
+        return 0;
+    }
+
     struct keylog_event_t *evt = bpf_ringbuf_reserve(&keylog_events, sizeof(*evt), 0);
     if (!evt) {
         return 0;
     }
     fill_header(evt, pid, STACK_GO_TLS);
 
-    if (bpf_probe_read_user(evt->label, (__u32)label_len, label_ptr) != 0) {
+    if (bpf_probe_read_user(evt->label, bounded_label, label_ptr) != 0) {
         bpf_ringbuf_discard(evt, 0);
         return 0;
     }
-    evt->label[label_len] = '\0';
-    evt->label_len = (__u8)label_len;
+    evt->label[bounded_label] = '\0';
+    evt->label_len = (__u8)bounded_label;
 
     if (bpf_probe_read_user(evt->client_random, KEYLOG_RANDOM_LEN, random_ptr) != 0) {
         bpf_ringbuf_discard(evt, 0);
@@ -462,15 +468,15 @@ int wirefin_go_tls_write_key_log(struct pt_regs *ctx) {
     }
     evt->random_len = KEYLOG_RANDOM_LEN;
 
-    if (bpf_probe_read_user(evt->secret, (__u32)secret_len, secret_ptr) != 0) {
+    if (bpf_probe_read_user(evt->secret, bounded_secret, secret_ptr) != 0) {
         bpf_ringbuf_discard(evt, 0);
         return 0;
     }
-    if (is_all_zero(evt->secret, (__u32)secret_len)) {
+    if (is_all_zero_32(evt->secret)) {
         bpf_ringbuf_discard(evt, 0);
         return 0;
     }
-    evt->secret_len = (__u8)secret_len;
+    evt->secret_len = (__u8)bounded_secret;
     bpf_ringbuf_submit(evt, 0);
     return 0;
 }

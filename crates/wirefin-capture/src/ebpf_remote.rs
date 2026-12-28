@@ -320,13 +320,14 @@ pub fn discover_local_ebpf_probe(arch: &str, override_path: Option<&Path>) -> Op
         }
     }
 
-    // 3. Relative to current executable (.app/Contents/Resources/ebpf or sibling ebpf/)
+    // 3. Relative to current executable (.app/Contents/Resources/ebpf, /usr/share/wirefin/ebpf, or sibling ebpf/)
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
         let mut search_dirs = Vec::new();
         if let Some(parent) = exe_dir.parent() {
             search_dirs.push(parent.join("Resources").join("ebpf"));
+            search_dirs.push(parent.join("share").join("wirefin").join("ebpf"));
         }
         search_dirs.push(exe_dir.join("ebpf"));
         for dir in search_dirs {

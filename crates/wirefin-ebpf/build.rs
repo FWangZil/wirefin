@@ -1,0 +1,26 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(wirefin_embedded_bpf)");
+    println!("cargo:rerun-if-env-changed=WIREFIN_BPF_OBJ_PATH");
+
+    let candidate = env::var_os("WIREFIN_BPF_OBJ_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    if let Some(path) = candidate {
+        let abs = fs::canonicalize(&path).unwrap_or(path);
+        if abs.is_file() && fs::metadata(&abs).map(|m| m.len() > 0).unwrap_or(false) {
+            println!("cargo:rerun-if-changed={}", abs.display());
+            println!("cargo:rustc-cfg=wirefin_embedded_bpf");
+            println!("cargo:rustc-env=WIREFIN_EMBEDDED_BPF_OBJ={}", abs.display());
+        } else {
+            panic!(
+                "WIREFIN_BPF_OBJ_PATH was set to '{}', but that file does not exist or is empty",
+                abs.display()
+            );
+        }
+    }
+}

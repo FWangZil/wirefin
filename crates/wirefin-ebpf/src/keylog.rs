@@ -37,6 +37,20 @@ pub struct KeyLogEvent {
     pub secret: Vec<u8>,
 }
 
+/// Decodes compact label tags emitted by `wirefin_tls.bpf.c` (`label_len == 0, label[0] == tag`),
+/// avoiding `.rodata` string relocations inside CO-RE BPF objects.
+fn decode_label_tag(tag: u8) -> Option<&'static str> {
+    match tag {
+        1 => Some("CLIENT_RANDOM"),
+        2 => Some("CLIENT_HANDSHAKE_TRAFFIC_SECRET"),
+        3 => Some("SERVER_HANDSHAKE_TRAFFIC_SECRET"),
+        4 => Some("CLIENT_TRAFFIC_SECRET_0"),
+        5 => Some("SERVER_TRAFFIC_SECRET_0"),
+        6 => Some("EXPORTER_SECRET"),
+        _ => None,
+    }
+}
+
 impl KeyLogEvent {
     /// Decodes a raw `struct keylog_event_t` ring-buffer record.
     pub fn from_ringbuf_bytes(bytes: &[u8]) -> Option<Self> {
@@ -50,7 +64,7 @@ impl KeyLogEvent {
         let secret_len = bytes[10] as usize;
         let stack_kind = bytes[11];
 
-        if label_len == 0 || label_len > KEYLOG_LABEL_MAX {
+        if label_len > KEYLOG_LABEL_MAX {
             return None;
         }
         if random_len != KEYLOG_RANDOM_LEN {
@@ -60,15 +74,20 @@ impl KeyLogEvent {
             return None;
         }
 
-        let label_raw = &bytes[12..12 + label_len];
-        let label_trim = match label_raw.iter().position(|&b| b == 0) {
-            Some(pos) => &label_raw[..pos],
-            None => label_raw,
+        let label = if label_len == 0 {
+            decode_label_tag(bytes[12])?.to_string()
+        } else {
+            let label_raw = &bytes[12..12 + label_len];
+            let label_trim = match label_raw.iter().position(|&b| b == 0) {
+                Some(pos) => &label_raw[..pos],
+                None => label_raw,
+            };
+            let s = std::str::from_utf8(label_trim).ok()?.trim().to_string();
+            if s.is_empty() {
+                return None;
+            }
+            s
         };
-        let label = std::str::from_utf8(label_trim).ok()?.trim().to_string();
-        if label.is_empty() {
-            return None;
-        }
 
         let client_random = bytes[52..52 + random_len].to_vec();
         let secret = bytes[84..84 + secret_len].to_vec();
@@ -239,6 +258,33 @@ mod tests {
         let evt = KeyLogEvent::from_ringbuf_bytes(&raw).expect("struct decodes");
         assert!(evt.to_nss_line().is_none());
         assert!(evt.to_wirefin_line().is_none());
+    }
+
+    #[test]
+    fn decodes_tag_encoded_ringbuf_label() {
+        let secret = vec![0x42u8; 48];
+        let cases = [
+            (1u8, "CLIENT_RANDOM"),
+            (2u8, "CLIENT_HANDSHAKE_TRAFFIC_SECRET"),
+            (3u8, "SERVER_HANDSHAKE_TRAFFIC_SECRET"),
+            (4u8, "CLIENT_TRAFFIC_SECRET_0"),
+            (5u8, "SERVER_TRAFFIC_SECRET_0"),
+            (6u8, "EXPORTER_SECRET"),
+        ];
+        for (tag, expected_label) in cases {
+            let mut raw = build_sample_ringbuf_event("", 1, &secret);
+            raw[8] = 0; // label_len == 0 => tag-encoded label
+            raw[12] = tag;
+            let evt = KeyLogEvent::from_ringbuf_bytes(&raw).expect("valid tag event");
+            assert_eq!(evt.label, expected_label);
+            let nss = evt.to_nss_line().expect("valid nss line");
+            assert!(nss.starts_with(expected_label));
+        }
+
+        let mut bad = build_sample_ringbuf_event("", 1, &secret);
+        bad[8] = 0;
+        bad[12] = 99;
+        assert!(KeyLogEvent::from_ringbuf_bytes(&bad).is_none());
     }
 
     #[test]

@@ -13,7 +13,12 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const PT_LOAD: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
+const SHT_RELA: u32 = 4;
+const SHT_REL: u32 = 9;
 const SHT_DYNSYM: u32 = 11;
+const EM_BPF: u16 = 247;
+const BPF_LD_IMM64: u8 = 0x18;
+const BPF_PSEUDO_MAP_FD: u8 = 1;
 
 const GOPCLNTAB_MAGIC_116: u32 = 0xfffffffa;
 const GOPCLNTAB_MAGIC_118: u32 = 0xfffffff0;
@@ -38,7 +43,15 @@ pub struct SectionInfo {
     pub sh_offset: u64,
     pub sh_size: u64,
     pub sh_link: u32,
+    pub sh_info: u32,
     pub sh_entsize: u64,
+}
+
+/// Parsed BPF ELF64 object (`e_machine = EM_BPF (247)`) for map FD relocation and program loading.
+#[derive(Debug, Clone)]
+pub struct BpfElf64<'a> {
+    pub data: &'a [u8],
+    pub sections: Vec<SectionInfo>,
 }
 
 /// Parsed ELF64 little-endian view.
@@ -153,6 +166,7 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<Elf64View<'_>, String> {
             read_u64(bytes, base + 24)?,     // sh_offset
             read_u64(bytes, base + 32)?,     // sh_size
             read_u32(bytes, base + 40)?,     // sh_link
+            read_u32(bytes, base + 44)?,     // sh_info
             read_u64(bytes, base + 56)?,     // sh_entsize
         ));
     }
@@ -163,7 +177,9 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<Elf64View<'_>, String> {
         .unwrap_or(&[]);
 
     let mut sections = Vec::with_capacity(raw_sections.len());
-    for (sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_entsize) in raw_sections {
+    for (sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_entsize) in
+        raw_sections
+    {
         let name = read_c_str(shstrtab, sh_name).unwrap_or("").to_string();
         sections.push(SectionInfo {
             name,
@@ -172,6 +188,7 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<Elf64View<'_>, String> {
             sh_offset,
             sh_size,
             sh_link,
+            sh_info,
             sh_entsize,
         });
     }
@@ -182,6 +199,213 @@ pub fn parse_elf64(bytes: &[u8]) -> Result<Elf64View<'_>, String> {
         load_segments,
         sections,
     })
+}
+
+/// Parses an ELF64 little-endian BPF object (`e_machine = EM_BPF (247)`).
+pub fn parse_bpf_elf64(bytes: &[u8]) -> Result<BpfElf64<'_>, String> {
+    if bytes.len() < 64 {
+        return Err("BPF ELF object too short".to_string());
+    }
+    if &bytes[0..4] != ELF_MAGIC || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+        return Err("Invalid ELF64 little-endian BPF object".to_string());
+    }
+    let e_machine = read_u16(bytes, 18)?;
+    if e_machine != EM_BPF {
+        return Err(format!(
+            "Expected EM_BPF (247) object, got e_machine={e_machine}"
+        ));
+    }
+
+    let e_shoff = read_u64(bytes, 40)? as usize;
+    let e_shentsize = read_u16(bytes, 58)? as usize;
+    let e_shnum = read_u16(bytes, 60)? as usize;
+    let e_shstrndx = read_u16(bytes, 62)? as usize;
+
+    let mut raw_sections = Vec::with_capacity(e_shnum);
+    for i in 0..e_shnum {
+        let base = e_shoff
+            .checked_add(i.checked_mul(e_shentsize).ok_or("shdr overflow")?)
+            .ok_or("shdr offset overflow")?;
+        if base + 64 > bytes.len() {
+            break;
+        }
+        raw_sections.push((
+            read_u32(bytes, base)? as usize,
+            read_u32(bytes, base + 4)?,
+            read_u64(bytes, base + 16)?,
+            read_u64(bytes, base + 24)?,
+            read_u64(bytes, base + 32)?,
+            read_u32(bytes, base + 40)?,
+            read_u32(bytes, base + 44)?,
+            read_u64(bytes, base + 56)?,
+        ));
+    }
+
+    let shstrtab = raw_sections
+        .get(e_shstrndx)
+        .and_then(|s| slice_range(bytes, s.3, s.4))
+        .unwrap_or(&[]);
+
+    let mut sections = Vec::with_capacity(raw_sections.len());
+    for (sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_entsize) in
+        raw_sections
+    {
+        let name = read_c_str(shstrtab, sh_name).unwrap_or("").to_string();
+        sections.push(SectionInfo {
+            name,
+            sh_type,
+            sh_addr,
+            sh_offset,
+            sh_size,
+            sh_link,
+            sh_info,
+            sh_entsize,
+        });
+    }
+
+    Ok(BpfElf64 {
+        data: bytes,
+        sections,
+    })
+}
+
+/// Extracts BPF program instructions for `section_name` and patches all ELF `.rel`/`.rela`
+/// `LD_IMM64` map references (`BPF_PSEUDO_MAP_FD`) with the live kernel map FDs.
+pub fn patch_bpf_map_relocations(
+    bpf_elf: &BpfElf64<'_>,
+    section_name: &str,
+    map_fds: &[(&str, i32)],
+) -> Result<Vec<u8>, String> {
+    let (sec_idx, sec) = bpf_elf
+        .sections
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.name == section_name)
+        .ok_or_else(|| format!("BPF program section '{section_name}' not found"))?;
+    let raw_insns = slice_range(bpf_elf.data, sec.sh_offset, sec.sh_size)
+        .ok_or_else(|| format!("BPF section '{section_name}' out of bounds"))?;
+    if raw_insns.len() < 8 || raw_insns.len() % 8 != 0 {
+        return Err(format!(
+            "BPF section '{section_name}' has invalid length {}",
+            raw_insns.len()
+        ));
+    }
+    let mut insns = raw_insns.to_vec();
+
+    let rel_name = format!(".rel{section_name}");
+    let rela_name = format!(".rela{section_name}");
+
+    for rel_sec in &bpf_elf.sections {
+        if rel_sec.sh_type != SHT_REL && rel_sec.sh_type != SHT_RELA {
+            continue;
+        }
+        let targets_section = rel_sec.sh_info as usize == sec_idx
+            || rel_sec.name == rel_name
+            || rel_sec.name == rela_name;
+        if !targets_section {
+            continue;
+        }
+
+        let entry_size = if rel_sec.sh_entsize != 0 {
+            rel_sec.sh_entsize as usize
+        } else if rel_sec.sh_type == SHT_RELA {
+            24
+        } else {
+            16
+        };
+        if entry_size < 16 {
+            continue;
+        }
+        let Some(rel_bytes) = slice_range(bpf_elf.data, rel_sec.sh_offset, rel_sec.sh_size) else {
+            continue;
+        };
+        let Some(sym_sec) = bpf_elf.sections.get(rel_sec.sh_link as usize) else {
+            continue;
+        };
+        let sym_entsize = if sym_sec.sh_entsize == 0 {
+            24
+        } else {
+            sym_sec.sh_entsize as usize
+        };
+        let Some(sym_bytes) = slice_range(bpf_elf.data, sym_sec.sh_offset, sym_sec.sh_size) else {
+            continue;
+        };
+        let Some(str_sec) = bpf_elf.sections.get(sym_sec.sh_link as usize) else {
+            continue;
+        };
+        let Some(str_bytes) = slice_range(bpf_elf.data, str_sec.sh_offset, str_sec.sh_size) else {
+            continue;
+        };
+
+        let mut off = 0usize;
+        while off + entry_size <= rel_bytes.len() {
+            let r_offset = read_u64(rel_bytes, off)? as usize;
+            let r_info = read_u64(rel_bytes, off + 8)?;
+            let r_addend = if rel_sec.sh_type == SHT_RELA && entry_size >= 24 {
+                read_u64(rel_bytes, off + 16)? as i64
+            } else {
+                0
+            };
+            let sym_idx = (r_info >> 32) as usize;
+
+            let sym_off = sym_idx.saturating_mul(sym_entsize);
+            if sym_off + 24 <= sym_bytes.len() {
+                let st_name = read_u32(sym_bytes, sym_off)? as usize;
+                let st_info = sym_bytes[sym_off + 4];
+                let st_shndx = read_u16(sym_bytes, sym_off + 6)?;
+                let mut sym_name = read_c_str(str_bytes, st_name).unwrap_or("");
+
+                // Support STT_SECTION (3) relocations into `.maps` where the map offset
+                // is encoded in the instruction immediate or RELA addend.
+                if sym_name.is_empty() && (st_info & 0x0f) == 3 && r_offset + 8 <= insns.len() {
+                    let insn_imm = read_u32(&insns, r_offset + 4)? as i64;
+                    let target_off = if rel_sec.sh_type == SHT_RELA && r_addend != 0 {
+                        r_addend as u64
+                    } else {
+                        insn_imm as u64
+                    };
+                    let mut scan = 0usize;
+                    while scan + 24 <= sym_bytes.len() {
+                        let cand_shndx = read_u16(sym_bytes, scan + 6)?;
+                        let cand_val = read_u64(sym_bytes, scan + 8)?;
+                        let cand_name_off = read_u32(sym_bytes, scan)? as usize;
+                        if cand_shndx == st_shndx && cand_val == target_off {
+                            let cand_name = read_c_str(str_bytes, cand_name_off).unwrap_or("");
+                            if !cand_name.is_empty() {
+                                sym_name = cand_name;
+                                break;
+                            }
+                        }
+                        scan += sym_entsize;
+                    }
+                }
+
+                if let Some(&(_, fd)) = map_fds.iter().find(|(name, _)| *name == sym_name) {
+                    if r_offset + 16 > insns.len() {
+                        return Err(format!(
+                            "BPF relocation offset {r_offset} exceeds section '{section_name}'"
+                        ));
+                    }
+                    if insns[r_offset] != BPF_LD_IMM64 {
+                        return Err(format!(
+                            "Unexpected BPF opcode 0x{:02x} at relocation offset {r_offset} for map '{sym_name}'",
+                            insns[r_offset]
+                        ));
+                    }
+                    insns[r_offset + 1] = (insns[r_offset + 1] & 0x0f) | (BPF_PSEUDO_MAP_FD << 4);
+                    insns[r_offset + 4..r_offset + 8].copy_from_slice(&fd.to_le_bytes());
+                    insns[r_offset + 12..r_offset + 16].copy_from_slice(&0u32.to_le_bytes());
+                } else if !sym_name.is_empty() {
+                    return Err(format!(
+                        "Unresolved BPF relocation symbol '{sym_name}' in section '{section_name}'"
+                    ));
+                }
+            }
+            off += entry_size;
+        }
+    }
+
+    Ok(insns)
 }
 
 impl<'a> Elf64View<'a> {
@@ -754,5 +978,109 @@ mod tests {
         assert!(probe.recovered_from_gopclntab);
         assert_eq!(probe.write_key_log_vaddr, 0x500440);
         assert_eq!(probe.write_key_log_offset, 0x2440);
+    }
+
+    #[test]
+    fn patches_bpf_elf_map_fd_relocations() {
+        let mut strtab = vec![0u8];
+        let keylog_name = strtab.len() as u32;
+        strtab.extend_from_slice(b"keylog_events\0");
+        let cfg_name = strtab.len() as u32;
+        strtab.extend_from_slice(b"probe_config\0");
+        let seen_name = strtab.len() as u32;
+        strtab.extend_from_slice(b"seen_secrets\0");
+
+        let mut symtab = Vec::new();
+        symtab.extend_from_slice(&make_sym64(0, 0)); // idx 0: null
+        symtab.extend_from_slice(&make_sym64(keylog_name, 0)); // idx 1
+        symtab.extend_from_slice(&make_sym64(cfg_name, 32)); // idx 2
+        symtab.extend_from_slice(&make_sym64(seen_name, 64)); // idx 3
+
+        // 3 LD_IMM64 instructions (16 bytes each) + BPF_EXIT (8 bytes) = 56 bytes
+        let mut prog = vec![0u8; 56];
+        // offset 0: r1 = map(keylog_events)
+        prog[0] = BPF_LD_IMM64;
+        prog[1] = 1; // dst_reg = r1, src_reg = 0
+        // offset 16: r2 = map(probe_config)
+        prog[16] = BPF_LD_IMM64;
+        prog[17] = 2; // dst_reg = r2
+        // offset 32: r3 = map(seen_secrets)
+        prog[32] = BPF_LD_IMM64;
+        prog[33] = 3; // dst_reg = r3
+        // offset 48: BPF_EXIT
+        prog[48] = 0x95;
+
+        let mut rel = Vec::new();
+        for (off, sym_idx) in [(0u64, 1u64), (16u64, 2u64), (32u64, 3u64)] {
+            rel.extend_from_slice(&off.to_le_bytes());
+            rel.extend_from_slice(&((sym_idx << 32) | 1).to_le_bytes());
+        }
+
+        // Section indices: 0=null, 1=.strtab, 2=.symtab, 3=uprobe/ssl_log_secret, 4=.rel.uprobe/ssl_log_secret
+        let bpf_bytes = build_synthetic_elf64(
+            EM_BPF,
+            0,
+            0,
+            0,
+            vec![
+                TestSection {
+                    name: ".strtab",
+                    sh_type: 3,
+                    sh_addr: 0,
+                    data: strtab,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                TestSection {
+                    name: ".symtab",
+                    sh_type: SHT_SYMTAB,
+                    sh_addr: 0,
+                    data: symtab,
+                    sh_link: 1,
+                    sh_entsize: 24,
+                },
+                TestSection {
+                    name: "uprobe/ssl_log_secret",
+                    sh_type: 1,
+                    sh_addr: 0,
+                    data: prog,
+                    sh_link: 0,
+                    sh_entsize: 0,
+                },
+                TestSection {
+                    name: ".reluprobe/ssl_log_secret",
+                    sh_type: SHT_REL,
+                    sh_addr: 0,
+                    data: rel,
+                    sh_link: 2,
+                    sh_entsize: 16,
+                },
+            ],
+        );
+
+        let bpf_elf = parse_bpf_elf64(&bpf_bytes).expect("valid EM_BPF object");
+        let patched = patch_bpf_map_relocations(
+            &bpf_elf,
+            "uprobe/ssl_log_secret",
+            &[
+                ("keylog_events", 11),
+                ("probe_config", 12),
+                ("seen_secrets", 13),
+            ],
+        )
+        .expect("map FD relocations patched");
+
+        assert_eq!(patched[1], 1 | (BPF_PSEUDO_MAP_FD << 4));
+        assert_eq!(i32::from_le_bytes(patched[4..8].try_into().unwrap()), 11);
+        assert_eq!(patched[17], 2 | (BPF_PSEUDO_MAP_FD << 4));
+        assert_eq!(i32::from_le_bytes(patched[20..24].try_into().unwrap()), 12);
+        assert_eq!(patched[33], 3 | (BPF_PSEUDO_MAP_FD << 4));
+        assert_eq!(i32::from_le_bytes(patched[36..40].try_into().unwrap()), 13);
+
+        // Missing map FD must error loudly rather than loading an unpatched map pointer.
+        let err =
+            patch_bpf_map_relocations(&bpf_elf, "uprobe/ssl_log_secret", &[("keylog_events", 11)])
+                .expect_err("missing map FD should fail");
+        assert!(err.contains("probe_config"));
     }
 }

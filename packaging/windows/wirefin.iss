@@ -55,6 +55,7 @@ Name: "associatepcap"; Description: "Associate .pcap, .pcapng, and .cap files wi
 [Files]
 Source: "{#MySourceDir}\wirefin-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySourceDir}\wirefin.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MySourceDir}\ebpf\wirefin-ebpf-linux-*"; DestDir: "{app}\ebpf"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion

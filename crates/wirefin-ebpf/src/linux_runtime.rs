@@ -2,6 +2,14 @@
 
 use std::path::PathBuf;
 
+/// Optional compiled CO-RE `wirefin_tls.bpf.o` embedded directly into `wirefin-ebpf`
+/// when built with `WIREFIN_BPF_OBJ_PATH=<path>` (making `wirefin-ebpf` a zero-companion
+/// single static binary suitable for `/dev/shm` SSH RAM injection).
+#[cfg(wirefin_embedded_bpf)]
+pub const EMBEDDED_BPF_OBJ: Option<&[u8]> = Some(include_bytes!(env!("WIREFIN_EMBEDDED_BPF_OBJ")));
+#[cfg(not(wirefin_embedded_bpf))]
+pub const EMBEDDED_BPF_OBJ: Option<&[u8]> = None;
+
 /// TLS runtime stack filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetStack {
@@ -80,7 +88,9 @@ pub fn kernel_supports_ebpf_ringbuf(rel: &str) -> bool {
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
-    use crate::elf_inspect::{inspect_go_elf, inspect_openssl_elf, parse_elf64};
+    use crate::elf_inspect::{
+        inspect_go_elf, inspect_openssl_elf, parse_bpf_elf64, patch_bpf_map_relocations,
+    };
     use crate::keylog::{
         KEYLOG_EVENT_SIZE, KeyLogDeduplicator, KeyLogEvent, WIREFIN_EBPF_STATUS_PREFIX,
     };
@@ -159,6 +169,7 @@ pub mod linux {
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
         fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
         fn uname(buf: *mut UtsName) -> c_int;
+        fn getpagesize() -> c_int;
     }
 
     #[repr(C)]
@@ -365,7 +376,10 @@ pub mod linux {
 
     impl RingBufConsumer {
         fn open(map_fd: c_int, data_size: usize) -> Result<Self, String> {
-            let page_size = 4096usize;
+            let page_size = unsafe {
+                let ps = getpagesize();
+                if ps > 0 { ps as usize } else { 4096usize }
+            };
             unsafe {
                 let consumer_ptr = mmap(
                     std::ptr::null_mut(),
@@ -408,18 +422,19 @@ pub mod linux {
         }
 
         fn drain<F: FnMut(&[u8])>(&self, mut on_record: F) {
+            use std::sync::atomic::{AtomicU32, AtomicU64};
             unsafe {
-                let cons_pos_ptr = self.consumer_ptr as *mut u64;
-                let prod_pos_ptr = self.producer_ptr as *const u64;
+                let cons_pos_atomic = &*(self.consumer_ptr as *const AtomicU64);
+                let prod_pos_atomic = &*(self.producer_ptr as *const AtomicU64);
                 let data_base = (self.producer_ptr as *const u8).add(self.page_size);
 
-                let mut cons_pos = std::ptr::read_volatile(cons_pos_ptr);
-                let prod_pos = std::ptr::read_volatile(prod_pos_ptr);
+                let mut cons_pos = cons_pos_atomic.load(Ordering::Relaxed);
+                let prod_pos = prod_pos_atomic.load(Ordering::Acquire);
 
                 while cons_pos < prod_pos {
                     let off = (cons_pos & self.mask) as usize;
-                    let hdr_ptr = data_base.add(off) as *const u32;
-                    let len = std::ptr::read_volatile(hdr_ptr);
+                    let hdr_atomic = &*(data_base.add(off) as *const AtomicU32);
+                    let len = hdr_atomic.load(Ordering::Acquire);
                     if (len & BPF_RINGBUF_BUSY_BIT) != 0 {
                         break;
                     }
@@ -435,7 +450,7 @@ pub mod linux {
                     }
                     cons_pos = cons_pos.wrapping_add(step);
                 }
-                std::ptr::write_volatile(cons_pos_ptr, cons_pos);
+                cons_pos_atomic.store(cons_pos, Ordering::Release);
             }
         }
     }
@@ -494,7 +509,6 @@ pub mod linux {
         bp_type: u32,
         uprobe_path: u64,
         probe_offset: u64,
-        bp_len: u64,
         branch_sample_type: u64,
         sample_regs_user: u64,
         sample_stack_user: u32,
@@ -584,9 +598,14 @@ pub mod linux {
             prog_ifindex: 0,
             expected_attach_type: 0,
         };
-        let nb = name.as_bytes();
-        let copy_len = nb.len().min(15);
-        attr.prog_name[..copy_len].copy_from_slice(&nb[..copy_len]);
+        // Linux kernel bpf_obj_name_cpy() only accepts [A-Za-z0-9_.] (otherwise returns -EINVAL).
+        for (dst, &b) in attr.prog_name[..15].iter_mut().zip(name.as_bytes().iter()) {
+            *dst = if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+                b
+            } else {
+                b'_'
+            };
+        }
         let fd = unsafe {
             syscall(
                 SYS_BPF,
@@ -680,17 +699,26 @@ pub mod linux {
         if !env.has_cap_bpf && !env.has_cap_sys_admin {
             return Err("Insufficient privileges: CAP_BPF or CAP_SYS_ADMIN required".to_string());
         }
-        let bpf_obj_path = target
-            .bpf_obj
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("target/ebpf/wirefin_tls.bpf.o"));
-        let obj_bytes = fs::read(&bpf_obj_path).map_err(|e| {
-            format!(
-                "Failed to read BPF object {}: {e} (build with scripts/build-ebpf.sh)",
-                bpf_obj_path.display()
-            )
-        })?;
-        let obj_elf = parse_elf64(&obj_bytes)?;
+        let obj_bytes: Vec<u8> = if let Some(ref explicit) = target.bpf_obj {
+            fs::read(explicit)
+                .map_err(|e| format!("Failed to read BPF object {}: {e}", explicit.display()))?
+        } else if let Some(embedded) = super::EMBEDDED_BPF_OBJ {
+            embedded.to_vec()
+        } else {
+            let sibling = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("wirefin_tls.bpf.o")))
+                .filter(|p| p.is_file());
+            let fallback =
+                sibling.unwrap_or_else(|| PathBuf::from("target/ebpf/wirefin_tls.bpf.o"));
+            fs::read(&fallback).map_err(|e| {
+                format!(
+                    "Failed to read BPF object {}: {e} (build standalone single binary with scripts/build-ebpf.sh)",
+                    fallback.display()
+                )
+            })?
+        };
+        let obj_elf = parse_bpf_elf64(&obj_bytes)?;
         let uprobe_pmu = read_uprobe_pmu_type()?;
 
         if env.targets.is_empty() {
@@ -716,7 +744,7 @@ pub mod linux {
             1,
             "probe_config",
         )?);
-        let _seen_fd = OwnedFd(bpf_map_create(
+        let seen_fd = OwnedFd(bpf_map_create(
             BPF_MAP_TYPE_LRU_HASH,
             36,
             1,
@@ -734,7 +762,13 @@ pub mod linux {
         }
         bpf_map_update_elem(cfg_fd.0, &0u32.to_le_bytes(), &cfg_bytes)?;
 
-        // Load BPF programs and attach uprobes
+        let map_fds = [
+            ("keylog_events", ringbuf_fd),
+            ("probe_config", cfg_fd.0),
+            ("seen_secrets", seen_fd.0),
+        ];
+
+        // Relocate BPF map FDs, load BPF programs, and attach uprobes
         let mut _progs = Vec::new();
         let mut _links = Vec::new();
         for disc in &env.targets {
@@ -745,13 +779,16 @@ pub mod linux {
             } else {
                 "uprobe/ssl_master_key"
             };
-            let Some(insns) = obj_elf.section_bytes(section_name) else {
-                continue;
+            let insns = match patch_bpf_map_relocations(&obj_elf, section_name, &map_fds) {
+                Ok(patched) => patched,
+                Err(err) => {
+                    eprintln!(
+                        "{WIREFIN_EBPF_STATUS_PREFIX}warn relocate_failed section={section_name} err={err}"
+                    );
+                    continue;
+                }
             };
-            if insns.len() < 8 || insns.len() % 8 != 0 {
-                continue;
-            }
-            let prog = bpf_prog_load(disc.symbol_name, insns)?;
+            let prog = bpf_prog_load(disc.symbol_name, &insns)?;
             let link = attach_uprobe(
                 uprobe_pmu,
                 prog.0,

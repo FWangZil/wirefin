@@ -7,6 +7,7 @@ TARGET_DIR=""
 OUT_DIR=""
 VERSION=""
 DMG_NAME=""
+EBPF_DIR=""
 SKIP_BUILD=0
 INSTALL_APPS=0
 MAKE_DMG=0
@@ -22,6 +23,7 @@ Options:
   --target-dir <dir>  Directory containing release binaries (default: target/release)
   --out-dir <dir>     Output directory for Wirefin.app (default: same as --target-dir)
   --version <ver>     Override CFBundleShortVersionString (default: parsed from Cargo.toml)
+  --ebpf-dir <dir>    Optional directory containing Linux wirefin-ebpf-linux-* probes
   --skip-build        Use already-built release binaries without invoking cargo build
   --install           Copy Wirefin.app into /Applications/Wirefin.app
   --dmg               Also create a drag-and-drop .dmg alongside Wirefin.app
@@ -35,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --target-dir) TARGET_DIR="${2:-}"; shift 2 ;;
     --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
+    --ebpf-dir) EBPF_DIR="${2:-}"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --install) INSTALL_APPS=1; shift ;;
     --dmg) MAKE_DMG=1; shift ;;
@@ -97,6 +100,26 @@ if [[ -x "$CLI_BIN" ]]; then
 fi
 
 cp "$ICON_FILE" "$APP_BUNDLE/Contents/Resources/wirefin.icns"
+
+if [[ -z "$EBPF_DIR" && -d "$REPO_ROOT/dist-ebpf" ]]; then
+  EBPF_DIR="$REPO_ROOT/dist-ebpf"
+fi
+if [[ -n "$EBPF_DIR" && -d "$EBPF_DIR" ]]; then
+  EBPF_COUNT=0
+  for probe in "$EBPF_DIR"/wirefin-ebpf-linux-*; do
+    if [[ -f "$probe" ]]; then
+      mkdir -p "$APP_BUNDLE/Contents/Resources/ebpf"
+      # Install as 0644 data payload so Apple codesign treats Linux ELFs as opaque resources;
+      # remote SSH /dev/shm injection sets chmod 700 on the target Linux host.
+      install -m 0644 "$probe" "$APP_BUNDLE/Contents/Resources/ebpf/$(basename "$probe")"
+      EBPF_COUNT=$((EBPF_COUNT + 1))
+    fi
+  done
+  if [[ "$EBPF_COUNT" -gt 0 ]]; then
+    echo "[wirefin] Bundled ${EBPF_COUNT} Linux eBPF probe(s) into Contents/Resources/ebpf/"
+  fi
+fi
+
 sed "s/__WIREFIN_VERSION__/$VERSION/g" "$PLIST_TEMPLATE" > "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
