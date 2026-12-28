@@ -11,6 +11,7 @@ mod expert_info;
 mod flow_dissect;
 mod i18n;
 mod layout_tree;
+mod live;
 mod settings;
 mod sm2_decrypt;
 mod sslkeylog;

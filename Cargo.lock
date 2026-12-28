@@ -8606,6 +8606,8 @@ dependencies = [
  "sm3",
  "sm4",
  "sys-locale",
+ "sysinfo",
+ "tempfile",
  "wirefin-ai",
  "wirefin-analyzer",
  "wirefin-capture",

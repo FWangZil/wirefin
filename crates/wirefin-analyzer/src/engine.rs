@@ -27,6 +27,41 @@ struct FlowBuilder {
     process: Option<wirefin_core::ProcessInfo>,
 }
 
+fn new_flow(id: FlowId, canonical: FlowKey, parsed: &ParsedPacket) -> FlowBuilder {
+    let (src, dst, proto) = (parsed.src.unwrap(), parsed.dst.unwrap(), canonical.proto);
+    let is_syn_only = parsed.tcp_flags.is_some_and(|f| f.syn() && !f.ack());
+    // Mid-stream captures may start on a server reply; prefer explicit SIP roles or lower port as server.
+    let (client, server) = if parsed.app_proto == AppProto::Sip {
+        if parsed.l7_meta.sip_method.is_some() {
+            (src, dst)
+        } else if parsed.l7_meta.sip_status.is_some() {
+            (dst, src)
+        } else if src.port < dst.port {
+            (dst, src)
+        } else {
+            (src, dst)
+        }
+    } else if !is_syn_only && src.port < dst.port {
+        (dst, src)
+    } else {
+        (src, dst)
+    };
+    FlowBuilder {
+        id,
+        key: FlowKey {
+            proto,
+            client,
+            server,
+        },
+        client,
+        packets: Vec::new(),
+        process: None,
+    }
+}
+
+mod rolling;
+pub use rolling::{FlowChanges, LiveAnalyzer};
+
 /// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
 /// TCP derived analysis, L7 RTT linkage, SDP -> RTP correlation, and break-event diagnostics.
 pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
@@ -53,34 +88,7 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             let id = FlowId(next_flow_id);
             next_flow_id += 1;
             order.push(canonical);
-            let is_syn_only = parsed.tcp_flags.is_some_and(|f| f.syn() && !f.ack());
-            // Mid-stream captures may start on a server reply; prefer explicit SIP roles or lower port as server.
-            let (client, server) = if parsed.app_proto == AppProto::Sip {
-                if parsed.l7_meta.sip_method.is_some() {
-                    (src, dst)
-                } else if parsed.l7_meta.sip_status.is_some() {
-                    (dst, src)
-                } else if src.port < dst.port {
-                    (dst, src)
-                } else {
-                    (src, dst)
-                }
-            } else if !is_syn_only && src.port < dst.port {
-                (dst, src)
-            } else {
-                (src, dst)
-            };
-            FlowBuilder {
-                id,
-                key: FlowKey {
-                    proto,
-                    client,
-                    server,
-                },
-                client,
-                packets: Vec::new(),
-                process: None,
-            }
+            new_flow(id, canonical, &parsed)
         });
 
         if !parsed.l7_meta.sip_sdp_media.is_empty() {

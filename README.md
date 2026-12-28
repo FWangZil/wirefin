@@ -124,6 +124,14 @@ To package a native macOS application bundle (`target/release/Wirefin.app`) with
 open target/release/Wirefin.app
 ```
 
+## Live desktop capture
+
+The live window holds up to 8,192 parsed frames or 16 MiB of raw data, whichever limit comes first. Each flow displays its most recent 2,048 frames. Filters, filtered exports, diagnostics, AI and live MCP use this window. Earlier handshakes and requests may have expired.
+
+Click the status bar cache metrics to locate temporary PCAPNG segments. Wirefin rotates up to 32 segments of 32 MiB each, replacing the oldest first. To retain them, stop capture and copy the segments to a secure location before clearing, switching sessions or quitting. Normal exit removes the cache. A crash may leave temporary files. Raw packets are unredacted and no decryption keys are embedded.
+
+Drop estimates combine kernel and queue drops over processed plus dropped packets. They measure capture loss, not network loss. If kernel counters are unavailable only queue drops are shown. CPU and memory are sampled for the Wirefin process. Cache size covers retained files.
+
 ## MCP Server & AI Agent Integration
 
 Wirefin exposes **18 MCP tools** covering capture inspection (`open_capture`, `get_capture_summary`, `list_flows`, `get_flow_timeline`, `get_flow_transactions`, `search_payloads`, `get_expert_findings`, `get_packet_layers`, `get_packet_hex`, `follow_stream`, `get_dns_correlations`, `compare_flows`, `list_traces`, `get_trace_waterfall`) and **headless live capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).

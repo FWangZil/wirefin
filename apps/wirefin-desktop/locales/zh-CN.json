@@ -82,6 +82,13 @@
   "welcome.click_capture": "点击抓包 →",
   "welcome.select_iface": "选择 →",
 
+  "status.capture_loss": "漏抓",
+  "status.queue_loss": "队列丢弃",
+  "status.cache": "缓存",
+  "status.cache_rotated": "已轮转",
+  "status.cache_failed": "缓存失败",
+  "status.recent": "近期",
+  "status.cache_tip": "点击定位临时 PCAPNG 文件。清空、换会话或退出前请复制保存。最多 32 × 32 MiB，满后替换最早分段。近期视图最多 8192 帧，每条流最多 2048 帧。",
   "status.mcp_ready": "MCP: stdio 就绪",
   "status.capture_prefix": "抓包: ",
   "status.capture_running": "采集中",

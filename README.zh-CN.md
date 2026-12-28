@@ -124,6 +124,12 @@ export RUSTDOC="$(rustup which --toolchain stable rustdoc)"
 open target/release/Wirefin.app
 ```
 
+## 桌面实时抓包
+
+- 实时分析只保留最近 8192 个可解析报文或 16 MiB 原始数据，先到者为限。每条流展示最近 2048 帧。过滤、导出筛选结果、诊断、AI 与实时 MCP 都基于此窗口。长连接较早的握手或请求可能已经移出窗口。
+- 点击底栏的缓存指标可定位临时 PCAPNG 分段。每段最多 32 MiB，最多 32 段，满后滚动替换最早一段。需要保留时先停止抓包，复制分段到安全位置，再清空、切换会话或退出。正常退出会移除缓存，异常退出可能留下临时文件。原始报文未脱敏，不嵌入解密密钥。
+- 漏抓率按内核与应用队列丢弃数占已处理和丢弃总数的比例估算，不代表链路丢包。无法获取内核计数时只显示队列丢弃。CPU 与内存是 Wirefin 进程的采样值，缓存大小为当前保留分段总量。
+
 ## MCP 服务与 AI 客户端接入
 
 Wirefin 共暴露 **18 个 MCP 工具**：14 个深度取证工具（`open_capture`、`get_capture_summary`、`list_flows`、`get_flow_timeline`、`get_flow_transactions`、`search_payloads`、`get_expert_findings`、`get_packet_layers`、`get_packet_hex`、`follow_stream`、`get_dns_correlations`、`compare_flows`、`list_traces`、`get_trace_waterfall`）以及 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。

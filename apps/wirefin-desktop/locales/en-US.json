@@ -82,6 +82,13 @@
   "welcome.click_capture": "Capture →",
   "welcome.select_iface": "Select →",
 
+  "status.capture_loss": "Drops",
+  "status.queue_loss": "Queue drops",
+  "status.cache": "Cache",
+  "status.cache_rotated": "Rotated",
+  "status.cache_failed": "Cache failed",
+  "status.recent": "Recent",
+  "status.cache_tip": "Show temporary PCAPNG files. Copy before clearing, replacing the session or quitting. Up to 32 × 32 MiB, oldest replaced first. Recent view shows up to 8192 frames, 2048 per flow.",
   "status.mcp_ready": "MCP: stdio ready",
   "status.capture_prefix": "Capture: ",
   "status.capture_running": "capturing",
