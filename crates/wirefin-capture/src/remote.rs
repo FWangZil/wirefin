@@ -292,7 +292,7 @@ pub fn posix_shell_quote(s: &str) -> String {
 /// Validates a remote network interface name against shell/argument injection.
 pub fn validate_remote_iface(iface: &str) -> Result<&str, CoreError> {
     if iface.is_empty() || iface.len() > 64 {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "invalid remote interface name length: '{}'",
             iface
         )));
@@ -301,7 +301,7 @@ pub fn validate_remote_iface(iface: &str) -> Result<&str, CoreError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-'))
     {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "invalid characters in remote interface name: '{}'",
             iface
         )));
@@ -636,7 +636,7 @@ pub fn probe_remote_host(
         } else {
             stderr.trim().to_string()
         };
-        return Err(CoreError::InvalidPacket(msg));
+        return Err(CoreError::Capture(msg));
     }
     Ok(result)
 }
@@ -836,7 +836,7 @@ impl PacketSource for RemotePacketSource {
             let probe =
                 probe_remote_host(self.transport.as_ref(), &self.config.target, &self.auth)?;
             if !probe.ebpf.is_linux || !probe.ebpf.kernel_supported || !probe.ebpf.btf_available {
-                return Err(CoreError::InvalidPacket(format!(
+                return Err(CoreError::Capture(format!(
                     "remote eBPF TLS decryption unavailable: {}",
                     probe.ebpf.readiness_summary(false)
                 )));
@@ -847,7 +847,7 @@ impl PacketSource for RemotePacketSource {
                 (EbpfEngineKind::RemoteEcapture, bin.clone())
             } else if self.config.ebpf_tls.auto_inject {
                 if !probe.ebpf.shm_writable {
-                    return Err(CoreError::InvalidPacket(
+                    return Err(CoreError::Capture(
                         "remote eBPF TLS decryption unavailable: no remote engine found and /dev/shm is not writable"
                             .to_string(),
                     ));
@@ -858,7 +858,7 @@ impl PacketSource for RemotePacketSource {
                 )
                 .ok_or_else(|| {
                     let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
-                    CoreError::InvalidPacket(format!(
+                    CoreError::Capture(format!(
                         "remote eBPF TLS decryption unavailable: {} (expected local probe at '{}')",
                         probe.ebpf.readiness_summary(false),
                         hint.display()
@@ -876,7 +876,7 @@ impl PacketSource for RemotePacketSource {
                 (EbpfEngineKind::InjectedWirefinEbpf, remote_bin)
             } else {
                 let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
-                return Err(CoreError::InvalidPacket(format!(
+                return Err(CoreError::Capture(format!(
                     "remote eBPF TLS decryption unavailable: {} (auto-inject disabled; expected probe at '{}')",
                     probe.ebpf.readiness_summary(false),
                     hint.display()

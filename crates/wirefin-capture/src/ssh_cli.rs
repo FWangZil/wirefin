@@ -331,7 +331,7 @@ impl RemoteExecTransport for OpenSshCliTransport {
                     let _ = child.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
-                    return Err(CoreError::InvalidPacket(format!(
+                    return Err(CoreError::Capture(format!(
                         "SSH command timed out after {}s",
                         timeout.as_secs()
                     )));
@@ -396,7 +396,7 @@ impl RemoteExecTransport for OpenSshCliTransport {
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| CoreError::InvalidPacket("ssh stdout pipe unavailable".to_string()))?;
+            .ok_or_else(|| CoreError::Capture("ssh stdout pipe unavailable".to_string()))?;
         let stderr = child.stderr.take();
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let keylog_queue = Arc::new(Mutex::new(VecDeque::new()));

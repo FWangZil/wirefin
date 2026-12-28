@@ -21809,18 +21809,52 @@ impl WirefinApp {
                 );
 
             if let Some(ref err) = self.ssh_probe_error {
-                ssh_body = ssh_body.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(tokens::RADIUS_MD)
-                        .border_1()
-                        .border_color(pal.red_bd)
-                        .bg(pal.red_bg)
-                        .text_size(tokens::FONT_CAPTION)
-                        .text_color(pal.red)
-                        .child(SharedString::from(err.clone())),
-                );
+                let (summary, detail) = format_ssh_error_display(err, self.lang());
+                ssh_body =
+                    ssh_body.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .gap(tokens::SPACE_2)
+                            .px_3()
+                            .py_2()
+                            .rounded(tokens::RADIUS_MD)
+                            .border_1()
+                            .border_color(pal.red_bd)
+                            .bg(pal.red_bg)
+                            .child(div().flex_shrink_0().pt(tokens::SPACE_0_5).child(
+                                wf_icon_colored(IconName::CircleAlert, tokens::ICON_XS, pal.red),
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_0_5)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.red)
+                                            .child(SharedString::from(summary)),
+                                    )
+                                    .when_some(detail, |col, raw| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(raw)),
+                                        )
+                                    }),
+                            ),
+                    );
             }
 
             if let Some(ref probe) = self.ssh_probe_result {
@@ -26839,6 +26873,78 @@ fn parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)
     Some((label, url, k + 1))
 }
 
+fn format_ssh_error_display(raw: &str, lang: UiLang) -> (String, Option<String>) {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("invalid packet:")
+        .or_else(|| raw.trim().strip_prefix("I/O error:"))
+        .unwrap_or(raw)
+        .trim();
+    let lower = cleaned.to_ascii_lowercase();
+    let zh = lang == UiLang::ZhCn;
+
+    let hint = if lower.contains("kex_exchange_identification")
+        || lower.contains("connection reset by peer")
+    {
+        Some(if zh {
+            "SSH 握手被远端复位断开（常见原因：hosts.allow/deny 限制、需经跳板机访问、防爆破限频或并发连接超限）"
+        } else {
+            "SSH handshake was reset by peer (check hosts.allow/deny, ProxyJump requirement, rate-limiting, or MaxStartups)"
+        })
+    } else if lower.contains("permission denied") {
+        Some(if zh {
+            "SSH 认证被拒绝（请检查用户名、密码认证开关或私钥路径）"
+        } else {
+            "SSH authentication denied (verify username, password auth toggle, or identity key)"
+        })
+    } else if lower.contains("connection refused") {
+        Some(if zh {
+            "目标 SSH 端口拒绝连接（请核对端口号及远端 sshd 服务状态）"
+        } else {
+            "SSH connection refused (verify port number and remote sshd service)"
+        })
+    } else if lower.contains("timed out") {
+        Some(if zh {
+            "SSH 连接超时（请检查网络连通性、防火墙策略或开启跳板机）"
+        } else {
+            "SSH connection timed out (check network reachability, firewall, or ProxyJump)"
+        })
+    } else if lower.contains("host key verification failed") {
+        Some(if zh {
+            "远端主机指纹校验失败（密钥可能已变更，请检查 ~/.ssh/known_hosts）"
+        } else {
+            "Host key verification failed (remote key may have changed; check ~/.ssh/known_hosts)"
+        })
+    } else if lower.contains("could not resolve hostname")
+        || lower.contains("nodename nor servname")
+    {
+        Some(if zh {
+            "无法解析目标主机名（请核对 IP / 域名或 ~/.ssh/config 别名）"
+        } else {
+            "Could not resolve hostname (check IP, domain, or ~/.ssh/config alias)"
+        })
+    } else if lower.contains("no route to host") || lower.contains("network is unreachable") {
+        Some(if zh {
+            "目标网络不可达（请检查路由、VPN 或跳板机配置）"
+        } else {
+            "No route to host (check routing, VPN, or jump host settings)"
+        })
+    } else if lower.contains("remote ebpf tls decryption unavailable") {
+        Some(if zh {
+            "远端 eBPF HTTPS 解密不可用（可关闭 HTTPS 解密开关后普通抓包）"
+        } else {
+            "Remote eBPF HTTPS decryption unavailable (disable HTTPS Decrypt for standard capture)"
+        })
+    } else {
+        None
+    };
+
+    match hint {
+        Some(summary) => (summary.to_string(), Some(cleaned.to_string())),
+        None => (cleaned.to_string(), None),
+    }
+}
+
 fn format_traffic_rate(bytes_per_sec: f64) -> String {
     if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
         return "0 B/s".to_string();
@@ -26957,5 +27063,22 @@ mod tests {
         assert_eq!(format_traffic_mbps(0.0), "0.00 Mbps");
         assert_eq!(format_traffic_mbps(125_000.0), "1.00 Mbps");
         assert_eq!(format_traffic_mbps(12_500.0), "100.0 Kbps");
+    }
+
+    #[test]
+    fn formats_ssh_errors_without_invalid_packet_prefix() {
+        let (summary, detail) = format_ssh_error_display(
+            "invalid packet: kex_exchange_identification: read: Connection reset by peer\nConnection reset by 192.40.0.214 port 22",
+            UiLang::ZhCn,
+        );
+        assert!(summary.contains("SSH 握手被远端复位断开"));
+        let raw = detail.expect("keeps raw ssh detail");
+        assert!(!raw.contains("invalid packet"));
+        assert!(raw.contains("192.40.0.214 port 22"));
+
+        let (plain_summary, plain_detail) =
+            format_ssh_error_display("请先填写主机地址", UiLang::ZhCn);
+        assert_eq!(plain_summary, "请先填写主机地址");
+        assert!(plain_detail.is_none());
     }
 }

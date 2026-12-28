@@ -8,6 +8,7 @@ pub enum CoreError {
     TruncatedFrame { expected: usize, actual: usize },
     UnsupportedLinkType(u32),
     InvalidPacket(String),
+    Capture(String),
     Io(io::Error),
 }
 
@@ -22,6 +23,7 @@ impl fmt::Display for CoreError {
             }
             Self::UnsupportedLinkType(dlt) => write!(f, "unsupported link type DLT={dlt}"),
             Self::InvalidPacket(msg) => write!(f, "invalid packet: {msg}"),
+            Self::Capture(msg) => write!(f, "{msg}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
     }
