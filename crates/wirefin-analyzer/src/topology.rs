@@ -8,7 +8,8 @@ use wirefin_core::{
     AppProto, Direction, FlowChain, FlowId, FlowKey, Severity, StageKind, TraceContext, TraceFormat,
 };
 use wirefin_protocol::{
-    ProtocolTransaction, TxSeverity, dissect_protocol_streams, reassemble_flow_streams,
+    ProtocolTransaction, TxSeverity, dissect_protocol_streams, extract_caller_service_from_headers,
+    extract_otlp_service_names, is_otlp_export_target, reassemble_flow_streams,
 };
 
 const NODE_W: f32 = 200.0;
@@ -435,7 +436,18 @@ pub fn build_service_topology(
     }
     let distinct_capture_nodes: Vec<String> = distinct_capture_nodes_set.into_iter().collect();
 
-    let dir = TopoServiceDir::learn(flows, extra_txs);
+    // Dissect each flow at most once so service-directory learning (W3C baggage, OTLP passive
+    // sniffing, parent_span_id / W3C hop inference) and edge aggregation share the exact same txs.
+    let mut resolved_txs: HashMap<FlowId, Vec<ProtocolTransaction>> =
+        HashMap::with_capacity(flows.len());
+    for flow in flows {
+        let txs = resolve_txs_for_flow(flow, extra_txs);
+        if !txs.is_empty() {
+            resolved_txs.insert(flow.id, txs);
+        }
+    }
+
+    let dir = TopoServiceDir::learn(flows, &resolved_txs, options.node_clock_offsets.as_ref());
 
     let mut filtered_noise_flows = 0usize;
     let mut considered_flows: Vec<&FlowChain> = Vec::new();
@@ -522,7 +534,11 @@ pub fn build_service_topology(
         let server_ip = flow.key.server.ip.to_string();
         let server_port = flow.key.server.port;
 
-        let flow_txs = resolve_txs_for_flow(flow, extra_txs);
+        let empty_txs: &[ProtocolTransaction] = &[];
+        let flow_txs: &[ProtocolTransaction] = resolved_txs
+            .get(&flow.id)
+            .map(Vec::as_slice)
+            .unwrap_or(empty_txs);
         let first_trace = flow
             .traces
             .first()
@@ -581,7 +597,7 @@ pub fn build_service_topology(
             .or_default();
 
         if !flow_txs.is_empty() {
-            for tx in &flow_txs {
+            for tx in flow_txs {
                 req_count += 1;
                 let tx_proto = tx.kind.label().to_string();
                 *edge_entry
@@ -1536,11 +1552,20 @@ fn calibrate_ts(
 struct TopoServiceDir {
     endpoint_to_service: HashMap<String, String>,
     ip_to_services: HashMap<String, BTreeSet<String>>,
+    flow_caller_service: HashMap<FlowId, String>,
+    otlp_collectors: HashSet<String>,
 }
 
 impl TopoServiceDir {
-    fn learn(flows: &[FlowChain], extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>) -> Self {
+    fn learn(
+        flows: &[FlowChain],
+        resolved_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+        node_clock_offsets: Option<&HashMap<String, i64>>,
+    ) -> Self {
         let mut dir = Self::default();
+
+        // Pass 1: learn from HTTP Host / TLS SNI / DNS, sw8 parent_service/target,
+        // W3C baggage / gateway caller headers, and passive OTLP export payloads.
         for flow in flows {
             let server_ep = flow.key.server.to_string();
             let client_ip = flow.key.client.ip.to_string();
@@ -1551,8 +1576,40 @@ impl TopoServiceDir {
                     .or_insert_with(|| strip_port(&flow.service_name).to_string());
             }
 
+            if let Some(txs) = resolved_txs.get(&flow.id) {
+                for tx in txs {
+                    if let Some(ref req) = tx.request {
+                        if let Some(caller) = extract_caller_service_from_headers(&req.metadata)
+                            && is_meaningful_name(&caller)
+                        {
+                            dir.flow_caller_service
+                                .entry(flow.id)
+                                .or_insert_with(|| caller.clone());
+                            dir.ip_to_services
+                                .entry(client_ip.clone())
+                                .or_default()
+                                .insert(caller);
+                        }
+                        if is_otlp_export_target(&tx.target) {
+                            dir.otlp_collectors.insert(server_ep.clone());
+                            for svc in extract_otlp_service_names(&tx.target, &req.payload) {
+                                if is_meaningful_name(&svc) {
+                                    dir.flow_caller_service
+                                        .entry(flow.id)
+                                        .or_insert_with(|| svc.clone());
+                                    dir.ip_to_services
+                                        .entry(client_ip.clone())
+                                        .or_default()
+                                        .insert(svc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let all_traces = flow.traces.iter().chain(
-                extra_txs
+                resolved_txs
                     .get(&flow.id)
                     .into_iter()
                     .flat_map(|txs| txs.iter().flat_map(|tx| tx.traces.iter())),
@@ -1561,6 +1618,9 @@ impl TopoServiceDir {
                 if let Some(ref psvc) = trace.parent_service
                     && is_meaningful_name(psvc)
                 {
+                    dir.flow_caller_service
+                        .entry(flow.id)
+                        .or_insert_with(|| psvc.clone());
                     dir.ip_to_services
                         .entry(client_ip.clone())
                         .or_default()
@@ -1573,6 +1633,158 @@ impl TopoServiceDir {
                 }
             }
         }
+
+        // Pass 2: Infer service names across OTel (W3C traceparent), Zipkin B3, Jaeger,
+        // and X-Ray parent->child hops:
+        // - Forward: if parent span P calls `target_service` at `P.server_ip`, and child span C
+        //   links via `C.parent_span_id == P.span_id` OR same-trace host-hop containment
+        //   (`C.client_ip == P.server_ip` during P's active window), then C's caller is `P.target_service`.
+        // - Reverse: if child span C knows its `caller_service` and links to parent P whose target
+        //   service is unknown, then `P.server_ep` is `C.caller_service`.
+        struct SpanObs {
+            flow_id: FlowId,
+            trace_id: String,
+            span_id: Option<String>,
+            parent_span_id: Option<String>,
+            client_ip: String,
+            server_ip: String,
+            server_ep: String,
+            start_ns: u64,
+            end_ns: u64,
+            caller_svc: Option<String>,
+            target_svc: Option<String>,
+        }
+
+        let mut spans: Vec<SpanObs> = Vec::new();
+        for flow in flows {
+            let client_ip = flow.key.client.ip.to_string();
+            let server_ip = flow.key.server.ip.to_string();
+            let server_ep = flow.key.server.to_string();
+            let start_ns = calibrate_ts(
+                flow.capture_node.as_deref(),
+                flow.start_ns,
+                node_clock_offsets,
+            );
+            let end_ns = calibrate_ts(
+                flow.capture_node.as_deref(),
+                flow.end_ns,
+                node_clock_offsets,
+            )
+            .max(start_ns);
+            let base_target = dir
+                .endpoint_to_service
+                .get(&server_ep)
+                .cloned()
+                .or_else(|| {
+                    is_meaningful_name(&flow.service_name)
+                        .then(|| strip_port(&flow.service_name).to_string())
+                });
+            let base_caller = dir.flow_caller_service.get(&flow.id).cloned();
+
+            let mut seen_trace_keys: HashSet<(String, Option<String>)> = HashSet::new();
+            let all_traces = flow.traces.iter().chain(
+                resolved_txs
+                    .get(&flow.id)
+                    .into_iter()
+                    .flat_map(|txs| txs.iter().flat_map(|tx| tx.traces.iter())),
+            );
+            for tr in all_traces {
+                let tid = tr.trace_id.to_ascii_lowercase();
+                let sid = tr.span_id.as_ref().map(|s| s.to_ascii_lowercase());
+                if !seen_trace_keys.insert((tid.clone(), sid.clone())) {
+                    continue;
+                }
+                let psid = tr.parent_span_id.as_ref().map(|s| s.to_ascii_lowercase());
+                let caller_svc = tr
+                    .parent_service
+                    .clone()
+                    .filter(|s| is_meaningful_name(s))
+                    .or_else(|| base_caller.clone());
+                let target_svc = parse_sw8_target(tr).or_else(|| base_target.clone());
+                spans.push(SpanObs {
+                    flow_id: flow.id,
+                    trace_id: tid,
+                    span_id: sid,
+                    parent_span_id: psid,
+                    client_ip: client_ip.clone(),
+                    server_ip: server_ip.clone(),
+                    server_ep: server_ep.clone(),
+                    start_ns,
+                    end_ns,
+                    caller_svc,
+                    target_svc,
+                });
+            }
+        }
+
+        if spans.len() >= 2 {
+            // Group spans by trace_id so inference stays O(sum(k^2)) instead of O(N^2).
+            let mut by_trace: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, sp) in spans.iter().enumerate() {
+                by_trace.entry(sp.trace_id.clone()).or_default().push(idx);
+            }
+
+            for group in by_trace.values() {
+                if group.len() < 2 {
+                    continue;
+                }
+                for &c_idx in group {
+                    let c = &spans[c_idx];
+                    let mut best_parent: Option<(usize, u64)> = None;
+                    for &p_idx in group {
+                        if p_idx == c_idx {
+                            continue;
+                        }
+                        let p = &spans[p_idx];
+                        if p.flow_id == c.flow_id {
+                            continue;
+                        }
+                        let explicit_link =
+                            c.parent_span_id.is_some() && c.parent_span_id == p.span_id;
+                        let host_hop = p.server_ip == c.client_ip
+                            && c.start_ns.saturating_add(2_000_000) >= p.start_ns
+                            && c.start_ns <= p.end_ns.saturating_add(5_000_000);
+                        if explicit_link || host_hop {
+                            let dur = p.end_ns.saturating_sub(p.start_ns);
+                            // Prefer explicit parent_span_id link over heuristic containment.
+                            let score = if explicit_link {
+                                0
+                            } else {
+                                dur.saturating_add(1)
+                            };
+                            if best_parent.is_none_or(|(_, best)| score < best) {
+                                best_parent = Some((p_idx, score));
+                            }
+                        }
+                    }
+
+                    if let Some((p_idx, _)) = best_parent {
+                        let p = &spans[p_idx];
+                        // Forward inference: P's target_svc identifies C's caller!
+                        if c.caller_svc.is_none()
+                            && let Some(ref p_target) = p.target_svc
+                        {
+                            dir.flow_caller_service
+                                .entry(c.flow_id)
+                                .or_insert_with(|| p_target.clone());
+                            dir.ip_to_services
+                                .entry(c.client_ip.clone())
+                                .or_default()
+                                .insert(p_target.clone());
+                        }
+                        // Reverse inference: C's caller_svc identifies P's target endpoint!
+                        if p.target_svc.is_none()
+                            && let Some(ref c_caller) = c.caller_svc
+                        {
+                            dir.endpoint_to_service
+                                .entry(p.server_ep.clone())
+                                .or_insert_with(|| c_caller.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         dir
     }
 
@@ -1596,6 +1808,9 @@ fn resolve_caller_node(
         && is_meaningful_name(psvc)
     {
         return (format!("svc:{psvc}"), psvc.clone(), gateway_hint(psvc));
+    }
+    if let Some(svc) = dir.flow_caller_service.get(&flow.id) {
+        return (format!("svc:{svc}"), svc.clone(), gateway_hint(svc));
     }
     let client_ip = flow.key.client.ip.to_string();
     if let Some(svc) = dir.single_service_for_ip(&client_ip) {
@@ -1637,6 +1852,14 @@ fn resolve_callee_node(
         let svc = strip_port(&flow.service_name).to_string();
         let hint = infra_kind_for_proto(flow.app_proto).or_else(|| gateway_hint(&svc));
         return (format!("svc:{svc}"), svc, hint);
+    }
+    if dir.otlp_collectors.contains(&server_ep) {
+        let label = format!("OTLP Collector ({server_ip}:{server_port})");
+        return (
+            format!("otlp:{server_ip}:{server_port}"),
+            label,
+            Some(TopologyNodeKind::Service),
+        );
     }
     if let Some(infra) = infra_kind_for_proto(flow.app_proto) {
         let label = format!("{} ({server_ip}:{server_port})", flow.app_proto.label());
@@ -2191,5 +2414,174 @@ mod tests {
         assert_eq!(graph.total_flows_considered, 1);
         assert!(graph.nodes.iter().any(|n| n.label == "10.0.0.1"));
         assert!(graph.nodes.iter().any(|n| n.label == "10.0.0.2"));
+    }
+
+    #[test]
+    fn pure_w3c_otel_and_otlp_passive_sniffing_infer_service_names_without_sw8() {
+        use wirefin_protocol::{ProtocolKind, ProtocolMessageSide, decode_payload};
+
+        // Hop 1: 10.0.0.5 -> api-gateway (10.0.1.10:8080) with pure W3C traceparent
+        let mut f1 = make_flow(
+            1,
+            [10, 0, 0, 5],
+            50100,
+            [10, 0, 1, 10],
+            8080,
+            AppProto::Http1,
+            "api-gateway",
+            0,
+            60_000_000,
+            Severity::Ok,
+            None,
+        );
+        f1.traces.push(TraceContext {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: Some("1111111111111111".to_string()),
+            parent_span_id: None,
+            sampled: Some(true),
+            format: TraceFormat::W3c,
+            trace_state: None,
+            parent_service: None,
+            parent_endpoint: None,
+            source_header: "traceparent".to_string(),
+            raw_value: "00-4bf92f3577b34da6a3ce929d0e0e4736-1111111111111111-01".to_string(),
+        });
+
+        // Hop 2: 10.0.1.10 -> order-svc (10.0.2.20:8080), nested inside Hop 1 (pure W3C, NO parent_span_id!)
+        let mut f2 = make_flow(
+            2,
+            [10, 0, 1, 10],
+            50200,
+            [10, 0, 2, 20],
+            8080,
+            AppProto::Http1,
+            "order-svc",
+            5_000_000,
+            45_000_000,
+            Severity::Ok,
+            None,
+        );
+        f2.traces.push(TraceContext {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: Some("2222222222222222".to_string()),
+            parent_span_id: None,
+            sampled: Some(true),
+            format: TraceFormat::W3c,
+            trace_state: None,
+            parent_service: None,
+            parent_endpoint: None,
+            source_header: "traceparent".to_string(),
+            raw_value: "00-4bf92f3577b34da6a3ce929d0e0e4736-2222222222222222-01".to_string(),
+        });
+
+        // Hop 3: 10.0.2.20 -> MySQL (10.0.3.30:3306) with SQLCommenter traceparent (parent_span_id = 2222...)
+        let mut f3 = make_flow(
+            3,
+            [10, 0, 2, 20],
+            50300,
+            [10, 0, 3, 30],
+            3306,
+            AppProto::MySql,
+            "10.0.3.30",
+            10_000_000,
+            25_000_000,
+            Severity::Ok,
+            None,
+        );
+        f3.traces.push(TraceContext {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: Some("3333333333333333".to_string()),
+            parent_span_id: Some("2222222222222222".to_string()),
+            sampled: Some(true),
+            format: TraceFormat::SqlCommenter,
+            trace_state: None,
+            parent_service: None,
+            parent_endpoint: None,
+            source_header: "sqlcommenter".to_string(),
+            raw_value: String::new(),
+        });
+
+        // Flow 4: OTLP passive telemetry export from 10.0.0.5 revealing `service.name = web-frontend`
+        let f4 = make_flow(
+            4,
+            [10, 0, 0, 5],
+            50400,
+            [10, 0, 9, 9],
+            4318,
+            AppProto::Http1,
+            "10.0.9.9",
+            70_000_000,
+            75_000_000,
+            Severity::Ok,
+            None,
+        );
+        let otlp_tx = ProtocolTransaction {
+            kind: ProtocolKind::Http1,
+            index: 0,
+            tag: "#1".to_string(),
+            operation: "POST".to_string(),
+            target: "/v1/traces".to_string(),
+            status_text: "200".to_string(),
+            severity: TxSeverity::Ok,
+            error_detail: None,
+            duration_ns: Some(5_000_000),
+            response_size: 2,
+            badges: Vec::new(),
+            traces: Vec::new(),
+            curl: None,
+            request: Some(ProtocolMessageSide {
+                label: "Request".to_string(),
+                summary: "POST /v1/traces".to_string(),
+                metadata: Vec::new(),
+                query_params: Vec::new(),
+                payload: decode_payload(
+                    br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"web-frontend"}}]}}]}"#,
+                    Some("application/json"),
+                ),
+                raw_text: None,
+                note: None,
+                byte_len: 120,
+                packet_ids: Vec::new(),
+                stream_range: (0, 120),
+            }),
+            response: None,
+        };
+        let mut extra = HashMap::new();
+        extra.insert(FlowId(4), vec![otlp_tx]);
+
+        let graph = build_service_topology(&[f1, f2, f3, f4], &extra, &TopologyOptions::default());
+
+        // Every single hop must now be named by its inferred OTel service rather than bare IPs!
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.source == "svc:web-frontend" && e.target == "svc:api-gateway"),
+            "expected web-frontend -> api-gateway edge, got {:?}",
+            graph.edges
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.source == "svc:api-gateway" && e.target == "svc:order-svc"),
+            "expected api-gateway -> order-svc edge, got {:?}",
+            graph.edges
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.source == "svc:order-svc" && e.target == "infra:10.0.3.30:3306"),
+            "expected order-svc -> MySQL edge, got {:?}",
+            graph.edges
+        );
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .any(|n| n.label.starts_with("OTLP Collector")),
+            "expected OTLP Collector node label"
+        );
     }
 }

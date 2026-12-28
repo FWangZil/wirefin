@@ -1,9 +1,14 @@
 //! Distributed TraceContext extraction from HTTP/gRPC/Kafka headers, SQL comments, and SIP Call-ID.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use percent_encoding::percent_decode_str;
+use serde_json::Value;
 use wirefin_core::{TraceContext, TraceFormat};
+
+use crate::payload::DecodedPayload;
+use crate::protobuf::decode_protobuf_to_json;
 
 /// Pure-Rust Base64 decoder supporting standard (`+/`) and URL-safe (`-_`) alphabets,
 /// with or without trailing `=` padding.
@@ -279,6 +284,354 @@ fn parse_aws_xray(raw: &str, source_header: String) -> Option<TraceContext> {
     })
 }
 
+fn sanitize_service_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    // Strip optional :port suffix before checking IP.
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map(|(v6, _)| v6).unwrap_or(trimmed)
+    } else if let Some((h, p)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+        && p.chars().all(|c| c.is_ascii_digit())
+    {
+        h
+    } else {
+        trimmed
+    };
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let lower = host.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "localhost"
+            | "unknown"
+            | "unknown_service"
+            | "unknown_service:java"
+            | "unknown_service:node"
+            | "unknown_service:go"
+            | "unknown_service:python"
+            | "tcp"
+            | "udp"
+            | "http"
+            | "https"
+            | "tls"
+            | "other"
+            | "null"
+            | "none"
+            | "-"
+    ) {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+fn parse_baggage_service(raw: &str) -> Option<String> {
+    // W3C Baggage format: `key1=value1;prop=val, key2=value2`
+    const PRIORITY_KEYS: &[&str] = &[
+        "service.name",
+        "otel.service.name",
+        "service_name",
+        "client.service",
+        "caller.service",
+        "source.service",
+        "caller",
+        "service",
+        "app.name",
+        "app",
+        "k8s.deployment.name",
+        "k8s.app",
+    ];
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for member in raw.split(',') {
+        let kv = member.split(';').next().unwrap_or("").trim();
+        let Some((raw_k, raw_v)) = kv.split_once('=') else {
+            continue;
+        };
+        let key = percent_decode_str(raw_k.trim())
+            .decode_utf8_lossy()
+            .trim()
+            .to_ascii_lowercase();
+        let Some(prio) = PRIORITY_KEYS.iter().position(|&p| p == key) else {
+            continue;
+        };
+        let decoded_val = percent_decode_str(raw_v.trim()).decode_utf8_lossy();
+        if let Some(clean) = sanitize_service_name(&decoded_val) {
+            found.push((prio, clean));
+        }
+    }
+    found.sort_by_key(|(prio, _)| *prio);
+    found.into_iter().next().map(|(_, s)| s)
+}
+
+fn parse_envoy_peer_metadata_service(raw: &str) -> Option<String> {
+    // Envoy/Istio `x-envoy-peer-metadata` is Base64-encoded `google.protobuf.Struct`:
+    // Struct { repeated MapEntry fields = 1; }
+    // MapEntry { string key = 1; Value value = 2; }
+    // Value { string string_value = 3; }
+    let bytes = decode_base64(raw)?;
+    let root = decode_protobuf_to_json(&bytes)?;
+    let entries = root.get("1")?;
+    let iter_slice: Vec<&Value> = match entries {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![entries],
+        _ => return None,
+    };
+    const KEYS: &[&str] = &["WORKLOAD_NAME", "APP", "NAME", "SERVICE_NAME"];
+    let mut best: Option<(usize, String)> = None;
+    for entry in iter_slice {
+        let Some(k) = entry.get("1").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(prio) = KEYS.iter().position(|&p| p.eq_ignore_ascii_case(k)) else {
+            continue;
+        };
+        let val_str = entry
+            .get("2")
+            .and_then(|v| v.get("3").or_else(|| v.get("1")))
+            .and_then(Value::as_str);
+        if let Some(s) = val_str.and_then(sanitize_service_name)
+            && best.as_ref().is_none_or(|(bp, _)| prio < *bp)
+        {
+            best = Some((prio, s));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn parse_tracestate_service(raw: &str) -> Option<String> {
+    for member in raw.split(',') {
+        let Some((k, v)) = member.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        // Match explicit service/app vendor keys such as `service=order-svc`, `otel@svc=pay-api`
+        let key_tail = key.rsplit_once('@').map(|(_, t)| t).unwrap_or(key.as_str());
+        if matches!(
+            key_tail,
+            "service" | "svc" | "service.name" | "app" | "caller"
+        ) && val.chars().any(|c| c.is_ascii_alphabetic())
+            && !is_hex(val)
+            && let Some(clean) = sanitize_service_name(val)
+        {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+/// Extracts an upstream caller service name from standard cloud-native / OpenTelemetry /
+/// service-mesh HTTP or gRPC headers (`X-Caller-Service`, `baggage`, `x-envoy-peer-metadata`,
+/// `ot-baggage-*`, `tracestate`, etc.).
+pub fn extract_caller_service_from_headers(headers: &[(String, String)]) -> Option<String> {
+    // 1. Explicit gateway / microservice caller headers
+    const EXPLICIT_HEADERS: &[&str] = &[
+        "x-caller-service",
+        "x-source-service",
+        "x-service-name",
+        "x-client-service",
+        "x-origin-service",
+        "x-from-service",
+        "x-source-app",
+        "x-app-name",
+        "x-client-name",
+        "x-consumer-username",
+    ];
+    for name in EXPLICIT_HEADERS {
+        if let Some(val) = find_header_ci(headers, name)
+            && let Some(clean) = sanitize_service_name(val)
+        {
+            return Some(clean);
+        }
+    }
+
+    // 2. W3C Baggage header (OpenTelemetry standard context propagation)
+    for (k, v) in headers {
+        if k.trim().eq_ignore_ascii_case("baggage")
+            && let Some(svc) = parse_baggage_service(v)
+        {
+            return Some(svc);
+        }
+    }
+
+    // 3. OpenTracing / Jaeger baggage prefix headers (`ot-baggage-service.name`, `uberctx-service`)
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if let Some(tail) = lower
+            .strip_prefix("ot-baggage-")
+            .or_else(|| lower.strip_prefix("uberctx-"))
+            && matches!(
+                tail,
+                "service.name" | "service_name" | "service" | "app" | "app.name" | "caller"
+            )
+            && let Some(clean) = sanitize_service_name(v)
+        {
+            return Some(clean);
+        }
+    }
+
+    // 4. Istio / Envoy peer metadata protobuf header
+    if let Some(raw_peer) = find_header_ci(headers, "x-envoy-peer-metadata")
+        && let Some(svc) = parse_envoy_peer_metadata_service(raw_peer)
+    {
+        return Some(svc);
+    }
+
+    // 5. W3C tracestate vendor service hint
+    if let Some(ts) = find_header_ci(headers, "tracestate")
+        && let Some(svc) = parse_tracestate_service(ts)
+    {
+        return Some(svc);
+    }
+
+    None
+}
+
+/// Returns `true` when an HTTP/gRPC request path targets an OpenTelemetry OTLP export endpoint
+/// (`/v1/traces`, `/v1/metrics`, `/v1/logs`, or `opentelemetry.proto.collector.*Service/Export`).
+pub fn is_otlp_export_target(target_path: &str) -> bool {
+    let path = target_path
+        .split('?')
+        .next()
+        .unwrap_or(target_path)
+        .trim()
+        .to_ascii_lowercase();
+    path.ends_with("/v1/traces")
+        || path.ends_with("/v1/metrics")
+        || path.ends_with("/v1/logs")
+        || path.contains("opentelemetry.proto.collector.")
+}
+
+fn push_unique_service(out: &mut Vec<String>, raw: &str) {
+    if let Some(clean) = sanitize_service_name(raw)
+        && !out.iter().any(|existing| existing == &clean)
+    {
+        out.push(clean);
+    }
+}
+
+fn extract_otlp_json_resource_services(root: &Value, out: &mut Vec<String>) {
+    // OTLP/HTTP JSON shape:
+    // { "resourceSpans" | "resourceMetrics" | "resourceLogs": [
+    //     { "resource": { "attributes": [
+    //         { "key": "service.name", "value": { "stringValue": "order-svc" } }
+    //     ] } }
+    // ] }
+    for key in ["resourceSpans", "resourceMetrics", "resourceLogs"] {
+        let Some(items) = root.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(attrs) = item
+                .get("resource")
+                .and_then(|r| r.get("attributes"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            let mut found_svc = false;
+            let mut fallback_k8s: Option<&str> = None;
+            for attr in attrs {
+                let Some(ak) = attr.get("key").and_then(Value::as_str) else {
+                    continue;
+                };
+                let val_str = attr
+                    .get("value")
+                    .and_then(|v| v.get("stringValue").or_else(|| v.get("string_value")))
+                    .and_then(Value::as_str);
+                if ak == "service.name"
+                    && let Some(s) = val_str
+                {
+                    push_unique_service(out, s);
+                    found_svc = true;
+                } else if matches!(
+                    ak,
+                    "k8s.deployment.name" | "k8s.statefulset.name" | "faas.name"
+                ) && fallback_k8s.is_none()
+                {
+                    fallback_k8s = val_str;
+                }
+            }
+            if !found_svc && let Some(s) = fallback_k8s {
+                push_unique_service(out, s);
+            }
+        }
+    }
+}
+
+fn extract_otlp_protobuf_resource_services(root: &Value, out: &mut Vec<String>) {
+    // Schema-less OTLP Protobuf JSON decoded by `decode_protobuf_to_json`:
+    // Export{Trace,Metrics,Logs}ServiceRequest { repeated Resource* = 1; }
+    // Resource* { Resource resource = 1; }
+    // Resource { repeated KeyValue attributes = 1; }
+    // KeyValue { string key = 1; AnyValue value = 2; }
+    // AnyValue { string string_value = 1; }
+    let Some(res_list) = root.get("1") else {
+        return;
+    };
+    let items: Vec<&Value> = match res_list {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![res_list],
+        _ => return,
+    };
+    for item in items {
+        let Some(attrs_val) = item.get("1").and_then(|res| res.get("1")) else {
+            continue;
+        };
+        let attrs: Vec<&Value> = match attrs_val {
+            Value::Array(arr) => arr.iter().collect(),
+            Value::Object(_) => vec![attrs_val],
+            _ => continue,
+        };
+        let mut found_svc = false;
+        let mut fallback_k8s: Option<&str> = None;
+        for kv in attrs {
+            let Some(ak) = kv.get("1").and_then(Value::as_str) else {
+                continue;
+            };
+            let val_str = kv.get("2").and_then(|v| v.get("1")).and_then(Value::as_str);
+            if ak == "service.name"
+                && let Some(s) = val_str
+            {
+                push_unique_service(out, s);
+                found_svc = true;
+            } else if matches!(
+                ak,
+                "k8s.deployment.name" | "k8s.statefulset.name" | "faas.name"
+            ) && fallback_k8s.is_none()
+            {
+                fallback_k8s = val_str;
+            }
+        }
+        if !found_svc && let Some(s) = fallback_k8s {
+            push_unique_service(out, s);
+        }
+    }
+}
+
+/// Passively extracts OpenTelemetry `service.name` resource attributes from OTLP/HTTP JSON,
+/// OTLP/HTTP Protobuf, or OTLP/gRPC export requests.
+pub fn extract_otlp_service_names(target_path: &str, payload: &DecodedPayload) -> Vec<String> {
+    if !is_otlp_export_target(target_path) {
+        return Vec::new();
+    }
+    let DecodedPayload::Json { value, .. } = payload else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    extract_otlp_json_resource_services(value, &mut out);
+    if out.is_empty() {
+        extract_otlp_protobuf_resource_services(value, &mut out);
+    }
+    out
+}
+
 /// Extracts all recognized distributed tracing & correlation contexts from header key-value pairs.
 ///
 /// When `source_prefix` is `Some(pfx)` (e.g. `"kafka.header."`), `source_header` is prefixed accordingly.
@@ -399,6 +752,18 @@ pub fn extract_traces_from_headers(
         });
     }
 
+    // Enrich OTel W3C / B3 / Jaeger / X-Ray / Request-Id contexts with caller service identity
+    // extracted from W3C `baggage`, explicit gateway headers, or Envoy peer metadata.
+    if !traces.is_empty()
+        && let Some(caller_svc) = extract_caller_service_from_headers(headers)
+    {
+        for ctx in &mut traces {
+            if ctx.parent_service.is_none() {
+                ctx.parent_service = Some(caller_svc.clone());
+            }
+        }
+    }
+
     dedup_traces(&mut traces);
     traces
 }
@@ -430,6 +795,16 @@ pub fn extract_traces_from_sql(sql: &str) -> Vec<TraceContext> {
             }
         }
 
+        let sql_caller = pairs.iter().find_map(|(k, v)| {
+            matches!(
+                k.as_str(),
+                "application" | "service" | "service.name" | "app" | "caller"
+            )
+            .then(|| sanitize_service_name(v))
+            .flatten()
+        });
+
+        let before_len = traces.len();
         for (k, v) in &pairs {
             match k.as_str() {
                 "traceparent" => {
@@ -485,6 +860,13 @@ pub fn extract_traces_from_sql(sql: &str) -> Vec<TraceContext> {
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(ref svc) = sql_caller {
+            for ctx in &mut traces[before_len..] {
+                if ctx.parent_service.is_none() {
+                    ctx.parent_service = Some(svc.clone());
+                }
             }
         }
     }
@@ -718,5 +1100,84 @@ mod tests {
         assert_eq!(mixed[0].format, TraceFormat::W3c);
         assert_eq!(mixed[1].format, TraceFormat::SqlCommenter);
         assert_eq!(mixed[2].format, TraceFormat::SipCallId);
+    }
+
+    #[test]
+    fn enriches_w3c_b3_and_sqlcommenter_with_baggage_caller_and_otlp_service_names() {
+        // 1. W3C traceparent + baggage service.name
+        let h_bag = vec![
+            (
+                "traceparent".to_string(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string(),
+            ),
+            (
+                "baggage".to_string(),
+                "env=prod, service.name=checkout-svc;tier=core, user=42".to_string(),
+            ),
+        ];
+        let t_bag = extract_traces_from_headers(&h_bag, None);
+        assert_eq!(t_bag.len(), 1);
+        assert_eq!(t_bag[0].format, TraceFormat::W3c);
+        assert_eq!(t_bag[0].parent_service.as_deref(), Some("checkout-svc"));
+
+        // 2. Zipkin B3 + X-Caller-Service
+        let h_b3 = vec![
+            (
+                "b3".to_string(),
+                "4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1-1111222233334444".to_string(),
+            ),
+            ("X-Caller-Service".to_string(), "api-gateway".to_string()),
+        ];
+        let t_b3 = extract_traces_from_headers(&h_b3, None);
+        assert_eq!(t_b3[0].parent_service.as_deref(), Some("api-gateway"));
+
+        // 3. SQLCommenter application='order-svc'
+        let sql = "SELECT 1 /*application='order-svc',traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'*/";
+        let t_sql = extract_traces_from_sql(sql);
+        assert_eq!(t_sql[0].parent_service.as_deref(), Some("order-svc"));
+
+        // 4. OTLP/HTTP JSON service.name extraction
+        let otlp_json = serde_json::json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        { "key": "service.name", "value": { "stringValue": "inventory-api" } },
+                        { "key": "service.version", "value": { "stringValue": "1.2.3" } }
+                    ]
+                }
+            }]
+        });
+        let p_json = DecodedPayload::Json {
+            pretty: String::new(),
+            value: otlp_json,
+            key_count: 1,
+        };
+        assert_eq!(
+            extract_otlp_service_names("/v1/traces", &p_json),
+            vec!["inventory-api"]
+        );
+
+        // 5. OTLP/gRPC Protobuf schema-less JSON service.name extraction
+        let otlp_pb = serde_json::json!({
+            "1": {
+                "1": {
+                    "1": [
+                        { "1": "service.name", "2": { "1": "payment-worker" } }
+                    ]
+                }
+            }
+        });
+        let p_pb = DecodedPayload::Json {
+            pretty: String::new(),
+            value: otlp_pb,
+            key_count: 1,
+        };
+        assert_eq!(
+            extract_otlp_service_names(
+                "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+                &p_pb
+            ),
+            vec!["payment-worker"]
+        );
     }
 }

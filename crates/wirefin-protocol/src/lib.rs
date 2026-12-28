@@ -72,7 +72,9 @@ pub use sip::{
     parse_sdp,
 };
 pub use trace::{
-    dedup_traces, extract_traces_from_headers, extract_traces_from_sql, trace_from_sip_call_id,
+    dedup_traces, extract_caller_service_from_headers, extract_otlp_service_names,
+    extract_traces_from_headers, extract_traces_from_sql, is_otlp_export_target,
+    trace_from_sip_call_id,
 };
 pub use transaction::{
     ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,
