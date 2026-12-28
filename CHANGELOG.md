@@ -5,6 +5,21 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.10] - 2026-12-28
+
+### Improvements & Fixes / 核心修复与性能优化
+- **Linux eBPF HTTPS 实时解密全栈修复（OpenSSL 1.1.1–3.5.x、Go TLS & Docker 容器穿透）**：
+  - **校准真实 OpenSSL 结构体偏移与多版本共存**：修复 OpenSSL 3.0+ 将内联 `s3` 误当指针解引用导致读取失败的根因，精准覆盖 `1.1.1` / `3.0.0–3.0.11` / `3.0.12+`（含 Ubuntu 24.04 `3.0.13`）/ `3.1.x` / `3.2.0–3.2.3` / `3.2.4+` / `3.3.2` / `3.3.3+` / `3.4.x` / `3.5.x`；自动读取同目录 `libcrypto.so` 与 `.dynstr` 识别精确小版本，并为每个 OpenSSL 版本独立分配 `probe_config` BPF Map，支持宿主机与多版本容器并发解密。
+  - **TLS 1.3 套件长度精准区分与多符号挂钩**：按协商的 `cipher_id` 自动区分 `TLS_AES_256_GCM_SHA384`（48 字节）与 `AES-128 / ChaCha20`（32 字节）密钥；同时挂钩 `SSL_do_handshake` / `SSL_write` / `SSL_write_ex` / `SSL_read` / `SSL_read_ex` 并兜底扫描宿主机默认 `libssl.so`（覆盖开抓后新起的短进程），修复握手未完成时零密钥提前写入去重 Map 导致真密钥被永久跳过的缺陷。
+  - **修复 Go TLS `x86_64` 寄存器 ABI 错位**：修正 Go 1.18+ 切片三寄存器布局（`R8` 为 `clientRandom.cap`，`secret` 位于 `R9` / `R10`），恢复 `x86_64` Go 服务无密钥解密。
+  - **Docker 容器挂载命名空间穿透**：通过 `/proc/<pid>/root/...` 解析容器 overlayfs 内的 `libssl.so` 与 Go 可执行文件，并按 `(st_dev, st_ino)` 去重挂载，直接解密容器内服务流量；单个瞬态进程挂载失败不再中断全局会话。
+- **远程 SSH eBPF 启动提速 10×（消除 5–10 秒卡顿）**：
+  - 将 `/dev/shm` 探针注入从 25+ 次串行 Base64 SSH 握手重构为 **单条压缩 SSH stdin 二进制直传**（`Compression=yes`），同时复用桌面端预探测结果，将开启 HTTPS 解密后的出流延迟由 5–10 秒压降至约 0.5 秒以内，并避免触发云服务器 `sshd` 连接速率限制。
+- **桌面端 eBPF 实时状态透明化 & 双语文档同步**：
+  - 底部状态栏即时显示 `注入 eBPF 中…`、`eBPF N hooks · K keys` 及未命中/错误告警提示，悬停查看远端探针详情并同步写入「运行日志」；同步更新中英双语 `README` 至全量新特性。
+
+---
+
 ## [v0.1.9] - 2026-12-28
 
 ### Features / 新增功能
