@@ -983,6 +983,16 @@ struct ColResizeDrag {
     sign: f32,
 }
 
+#[derive(Debug, Clone)]
+struct TraceCtxMenu {
+    pos: Point<Pixels>,
+    trace_id: String,
+    span_flow_id: Option<FlowId>,
+    span_tx_index: Option<usize>,
+    span_id: Option<String>,
+    in_waterfall: bool,
+}
+
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -1100,6 +1110,7 @@ pub(crate) struct WirefinApp {
     trace_waterfall_open: bool,
     trace_waterfall_id: Option<String>,
     trace_waterfall_show_inferred: bool,
+    trace_ctx_menu: Option<TraceCtxMenu>,
     cached_trace_list: Option<(u64, usize, usize, Vec<TraceSummary>)>,
     cached_trace_waterfall: Option<(u64, usize, usize, String, bool, Option<TraceWaterfall>)>,
     stats_open: bool,
@@ -1821,6 +1832,7 @@ impl WirefinApp {
             trace_waterfall_open: false,
             trace_waterfall_id: None,
             trace_waterfall_show_inferred: true,
+            trace_ctx_menu: None,
             cached_trace_list: None,
             cached_trace_waterfall: None,
             stats_open: false,
@@ -6158,9 +6170,22 @@ impl WirefinApp {
         }
     }
 
-    fn toggle_layer_fields(&mut self, level: LayerLevel, cx: &mut Context<Self>) {
-        if !self.toggled_layer_fields.remove(&level) {
+    fn set_layer_fields_expanded(
+        &mut self,
+        level: LayerLevel,
+        expanded: bool,
+        clear_pinned_hex: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let default_expanded = self.app_settings.expand_secondary_layer_fields;
+        if expanded == default_expanded {
+            self.toggled_layer_fields.remove(&level);
+        } else {
             self.toggled_layer_fields.insert(level);
+        }
+        if !expanded && clear_pinned_hex {
+            self.selection.pinned_hex = None;
+            self.selection.hovered_hex = None;
         }
         cx.notify();
     }
@@ -6507,6 +6532,8 @@ impl WirefinApp {
             self.ai_float_dragging = false;
             self.float_overlay.update(cx, |ov, cx| ov.cancel(cx));
             cx.notify();
+        } else if self.trace_ctx_menu.take().is_some() {
+            cx.notify();
         } else if self.open_menu.take().is_some() {
             self.flow_ctx_pos = None;
             cx.notify();
@@ -6535,6 +6562,7 @@ impl WirefinApp {
             cx.notify();
         } else if self.trace_waterfall_open {
             self.trace_waterfall_open = false;
+            self.trace_ctx_menu = None;
             cx.notify();
         } else if self.expert_info_open {
             self.expert_info_open = false;
@@ -6715,6 +6743,50 @@ impl WirefinApp {
     fn open_trace_waterfall(&mut self, trace_id: Option<String>, cx: &mut Context<Self>) {
         self.trace_waterfall_id = trace_id;
         self.trace_waterfall_open = true;
+        cx.notify();
+    }
+
+    fn jump_to_trace_span(
+        &mut self,
+        fid: FlowId,
+        tx_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_visible = self.compute_visible_flows().0.iter().any(|f| f.id == fid);
+        if !target_visible {
+            self.search_draft.clear();
+            self.filter_chips.clear();
+            self.applied_filter_chips.clear();
+            self.filter.clear_all();
+            self.search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        self.select_flow(fid, cx);
+        if let Some(ti) = tx_idx {
+            self.selected_tx_index = Some(ti);
+            self.timeflow_view_mode = "transactions";
+        }
+        self.trace_ctx_menu = None;
+        self.trace_waterfall_open = false;
+        cx.notify();
+    }
+
+    fn filter_by_trace_id(&mut self, tid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let expr = format!("trace.id == \"{tid}\"");
+        self.filter_chips.clear();
+        self.applied_filter_chips.clear();
+        self.search_draft = expr.clone();
+        self.filter.search_text = expr.clone();
+        self.df_sug_dismissed = true;
+        self.df_sug_navigated = false;
+        self.search_input.update(cx, |inp, cx| {
+            inp.set_value(expr, window, cx);
+        });
+        self.trace_ctx_menu = None;
+        self.trace_waterfall_open = false;
+        self.reconcile_selection();
         cx.notify();
     }
 
@@ -14233,9 +14305,18 @@ impl WirefinApp {
                             .bg(pal.surface)
                             .cursor_pointer()
                             .hover(|s| s.bg(pal.surface_hover))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.toggle_layer_fields(level, cx);
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_layer_fields_expanded(
+                                        level,
+                                        !details_expanded,
+                                        secondary_has_focus,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -23207,6 +23288,22 @@ impl WirefinApp {
             .overflow_y_scroll();
 
         if let Some(wf) = active_wf {
+            let tid_body_ctx = wf.trace_id.clone();
+            body = body.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.trace_ctx_menu = Some(TraceCtxMenu {
+                        pos: ev.position,
+                        trace_id: tid_body_ctx.clone(),
+                        span_flow_id: None,
+                        span_tx_index: None,
+                        span_id: None,
+                        in_waterfall: true,
+                    });
+                    cx.notify();
+                }),
+            );
             let total_ms = wf.total_duration_ms.max(0.1);
             let bar_track_w: f32 = 160.0;
 
@@ -23371,6 +23468,8 @@ impl WirefinApp {
                     pill_badge(hint, fg, bg, bd)
                 });
 
+                let wf_tid_for_row = wf.trace_id.clone();
+                let span_id_for_row = span.trace.span_id.clone();
                 body = body.child(
                     h_flex()
                         .id(("trace-span-row", idx))
@@ -23394,23 +23493,21 @@ impl WirefinApp {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let target_visible =
-                                    this.compute_visible_flows().0.iter().any(|f| f.id == fid);
-                                if !target_visible {
-                                    this.search_draft.clear();
-                                    this.filter_chips.clear();
-                                    this.applied_filter_chips.clear();
-                                    this.filter.clear_all();
-                                    this.search_input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
-                                }
-                                this.select_flow(fid, cx);
-                                if let Some(ti) = tx_idx {
-                                    this.selected_tx_index = Some(ti);
-                                    this.timeflow_view_mode = "transactions";
-                                }
-                                this.trace_waterfall_open = false;
+                                this.jump_to_trace_span(fid, tx_idx, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.trace_ctx_menu = Some(TraceCtxMenu {
+                                    pos: ev.position,
+                                    trace_id: wf_tid_for_row.clone(),
+                                    span_flow_id: Some(fid),
+                                    span_tx_index: tx_idx,
+                                    span_id: span_id_for_row.clone(),
+                                    in_waterfall: true,
+                                });
                                 cx.notify();
                             }),
                         )
@@ -23630,8 +23727,27 @@ impl WirefinApp {
                             MouseButton::Left,
                             cx.listener(move |this, _, _window, cx| {
                                 cx.stop_propagation();
+                                this.trace_ctx_menu = None;
                                 this.trace_waterfall_id = Some(tid_click.clone());
                                 cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let tid_ctx = summary.trace_id.clone();
+                                move |this, ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.trace_ctx_menu = Some(TraceCtxMenu {
+                                        pos: ev.position,
+                                        trace_id: tid_ctx.clone(),
+                                        span_flow_id: None,
+                                        span_tx_index: None,
+                                        span_id: None,
+                                        in_waterfall: false,
+                                    });
+                                    cx.notify();
+                                }
                             }),
                         )
                         .child(
@@ -23745,7 +23861,7 @@ impl WirefinApp {
             }
         }
 
-        let wf_tid_actions = active_wf.map(|w| (w.trace_id.clone(), w.inferred_available));
+        let wf_header_controls = active_wf.map(|w| (w.trace_id.clone(), w.inferred_available));
         let trace_total_count = all_traces.len();
         let footer_summary: SharedString = if let Some(wf) = active_wf {
             SharedString::from(format!(
@@ -23764,10 +23880,16 @@ impl WirefinApp {
             )
         };
 
+        let back_tip = self.t("trace.back_list");
+        let inferred_tip = self.t("trace.inferred_tip");
+        let inferred_toggle_lbl = self.t("trace.inferred_toggle");
+        let show_inferred = self.trace_waterfall_show_inferred;
+
         modal_overlay("trace-wf-backdrop", dark)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
+                    this.trace_ctx_menu = None;
                     this.trace_waterfall_open = false;
                     cx.stop_propagation();
                     cx.notify();
@@ -23775,155 +23897,105 @@ impl WirefinApp {
             )
             .child(
                 modal_card("trace-wf-card", ModalTier::Wide, pal)
-                    .child(
-                        modal_header_bar(pal)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(tokens::SPACE_0_5)
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(tokens::SPACE_2)
-                                            .min_w_0()
-                                            .child(modal_title(header_title, pal))
-                                            .when(active_wf.is_none(), |row| {
-                                                row.child(pill_badge(
-                                                    trace_total_count.to_string(),
-                                                    pal.muted,
-                                                    pal.surface,
-                                                    pal.border,
-                                                ))
-                                            }),
-                                    )
-                                    .when_some(wf_header_meta, |col, meta| {
-                                        col.child(
-                                            div()
-                                                .font_family(mono.clone())
-                                                .text_size(tokens::FONT_CAPTION)
-                                                .text_color(pal.muted)
-                                                .truncate()
-                                                .child(meta),
-                                        )
-                                    }),
-                            )
-                            .child(modal_close_btn("trace-wf-close", pal).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _window, cx| {
+                    .child({
+                        let mut hdr = modal_header_bar(pal);
+                        if let Some((ref tid, _)) = wf_header_controls {
+                            let tid_hdr_ctx = tid.clone();
+                            hdr = hdr.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                                     cx.stop_propagation();
-                                    this.trace_waterfall_open = false;
+                                    this.trace_ctx_menu = Some(TraceCtxMenu {
+                                        pos: ev.position,
+                                        trace_id: tid_hdr_ctx.clone(),
+                                        span_flow_id: None,
+                                        span_tx_index: None,
+                                        span_id: None,
+                                        in_waterfall: true,
+                                    });
                                     cx.notify();
                                 }),
-                            )),
-                    )
-                    .when_some(wf_tid_actions, |card, (tid, inferred_avail)| {
-                        let tid_copy = tid.clone();
-                        let tid_flt = tid;
-                        let inferred_lbl = if inferred_avail > 0 {
-                            format!("{} ({inferred_avail})", self.t("trace.inferred_toggle"))
-                        } else {
-                            self.t("trace.inferred_toggle").to_string()
-                        };
-                        let inferred_tip_btn = self.t("trace.inferred_tip");
-                        card.child(
-                            h_flex()
-                                .px_4()
-                                .py(tokens::SPACE_2)
-                                .gap_2()
-                                .flex_shrink_0()
-                                .items_center()
-                                .border_b_1()
-                                .border_color(pal.border)
-                                .bg(pal.workspace)
-                                .child(
-                                    toolbar_pill_btn(
-                                        "trace-wf-back",
-                                        IconName::MoveLeft,
-                                        self.t("trace.back_list"),
-                                        false,
-                                        pal.primary,
-                                        pal.primary_bg,
-                                        pal.primary_bd,
-                                        pal,
-                                    )
+                            );
+                        }
+                        hdr.when(wf_header_controls.is_some(), |bar| {
+                            bar.child(
+                                div()
+                                    .id("trace-wf-back")
+                                    .w(tokens::CLOSE_BTN_SIZE)
+                                    .h(tokens::CLOSE_BTN_SIZE)
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(tokens::RADIUS_MD)
+                                    .cursor_pointer()
+                                    .text_color(pal.muted)
+                                    .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(back_tip).build(window, cx)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _window, cx| {
                                             cx.stop_propagation();
+                                            this.trace_ctx_menu = None;
                                             this.trace_waterfall_id = None;
                                             cx.notify();
                                         }),
-                                    ),
-                                )
-                                .child(
-                                    toolbar_pill_btn(
-                                        "trace-wf-copy",
-                                        IconName::Copy,
-                                        self.t("trace.copy_id"),
-                                        false,
-                                        pal.primary,
-                                        pal.primary_bg,
-                                        pal.primary_bd,
-                                        pal,
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            copy_text_to_clipboard(&tid_copy, cx);
-                                            this.update_status = crate::tr_fmt!(
-                                                "已复制 Trace ID：{tid_copy}",
-                                                "Copied Trace ID: {tid_copy}"
-                                            );
-                                            cx.notify();
+                                    .child(wf_icon(IconName::MoveLeft, tokens::ICON_SM)),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_0_5)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(tokens::SPACE_2)
+                                        .min_w_0()
+                                        .child(modal_title(header_title, pal))
+                                        .when(active_wf.is_none(), |row| {
+                                            row.child(pill_badge(
+                                                trace_total_count.to_string(),
+                                                pal.muted,
+                                                pal.surface,
+                                                pal.border,
+                                            ))
                                         }),
-                                    ),
                                 )
-                                .child(
-                                    toolbar_pill_btn(
-                                        "trace-wf-filter",
-                                        IconName::Funnel,
-                                        self.t("trace.filter_by"),
-                                        false,
-                                        pal.primary,
-                                        pal.primary_bg,
-                                        pal.primary_bd,
-                                        pal,
+                                .when_some(wf_header_meta, |col, meta| {
+                                    col.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(meta),
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            let expr = format!("trace.id == \"{tid_flt}\"");
-                                            this.filter_chips.clear();
-                                            this.applied_filter_chips.clear();
-                                            this.search_draft = expr.clone();
-                                            this.filter.search_text = expr.clone();
-                                            this.df_sug_dismissed = true;
-                                            this.df_sug_navigated = false;
-                                            this.search_input.update(cx, |inp, cx| {
-                                                inp.set_value(expr, window, cx);
-                                            });
-                                            this.trace_waterfall_open = false;
-                                            this.reconcile_selection();
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    toolbar_pill_btn(
-                                        "trace-wf-inferred",
-                                        IconName::Layers,
-                                        inferred_lbl,
-                                        self.trace_waterfall_show_inferred,
-                                        pal.violet,
-                                        pal.violet_bg,
-                                        pal.violet_bd,
-                                        pal,
-                                    )
+                                }),
+                        )
+                        .when_some(wf_header_controls, |bar, (_, inferred_avail)| {
+                            let label_text = if inferred_avail > 0 {
+                                format!("{inferred_toggle_lbl} ({inferred_avail})")
+                            } else {
+                                inferred_toggle_lbl.to_string()
+                            };
+                            bar.child(
+                                h_flex()
+                                    .id("trace-wf-inferred-toggle")
+                                    .flex_shrink_0()
+                                    .h(tokens::CONTROL_H_SM)
+                                    .px(tokens::SPACE_2)
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .rounded(tokens::RADIUS_MD)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface_hover))
                                     .tooltip(move |window, cx| {
-                                        wf_help_tooltip(inferred_tip_btn, pal, window, cx)
+                                        wf_help_tooltip(inferred_tip, pal, window, cx)
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -23933,8 +24005,36 @@ impl WirefinApp {
                                                 !this.trace_waterfall_show_inferred;
                                             cx.notify();
                                         }),
-                                    ),
-                                ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if show_inferred {
+                                                pal.fg
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .child(SharedString::from(label_text)),
+                                    )
+                                    .child(mac_switch(
+                                        "trace-wf-inferred-switch",
+                                        show_inferred,
+                                        pal,
+                                    )),
+                            )
+                            .child(div().w(px(1.)).h(px(14.)).flex_shrink_0().bg(pal.border))
+                        })
+                        .child(
+                            modal_close_btn("trace-wf-close", pal).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.trace_ctx_menu = None;
+                                    this.trace_waterfall_open = false;
+                                    cx.notify();
+                                }),
+                            ),
                         )
                     })
                     .when_some(col_header, |card, hdr| card.child(hdr))
@@ -23969,6 +24069,7 @@ impl WirefinApp {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _window, cx| {
                                         cx.stop_propagation();
+                                        this.trace_ctx_menu = None;
                                         this.trace_waterfall_open = false;
                                         cx.notify();
                                     }),
@@ -23976,6 +24077,216 @@ impl WirefinApp {
                             ),
                     ),
             )
+    }
+
+    fn render_trace_ctx_menu(
+        &self,
+        menu: &TraceCtxMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let icon_style = |icon: IconName| MenuItemStyle {
+            icon: Some(icon),
+            reserve_icon_gutter: true,
+            ..MenuItemStyle::default()
+        };
+
+        let item_count = if menu.in_waterfall {
+            3 + usize::from(menu.span_flow_id.is_some()) + usize::from(menu.span_id.is_some())
+        } else {
+            3
+        };
+        let sep_count = if menu.in_waterfall {
+            1 + usize::from(menu.span_flow_id.is_some())
+        } else {
+            1
+        };
+        let est_w = px(208.);
+        let est_h = estimate_menu_height(item_count, sep_count);
+        let placement =
+            compute_context_menu_placement(menu.pos, window.viewport_size(), est_w, est_h);
+
+        let tid_open = menu.trace_id.clone();
+        let tid_copy = menu.trace_id.clone();
+        let tid_filter = menu.trace_id.clone();
+        let span_fid = menu.span_flow_id;
+        let span_tx = menu.span_tx_index;
+        let span_id = menu.span_id.clone();
+
+        let mut panel = menu_panel(pal, px(196.))
+            .absolute()
+            .left(placement.left)
+            .when_some(placement.top, |el, y| el.top(y))
+            .when_some(placement.bottom, |el, y| el.bottom(y));
+
+        if !menu.in_waterfall {
+            panel = panel
+                .child(
+                    menu_item_shell(
+                        "tctx-open-wf",
+                        "tctx-grp-open-wf",
+                        self.t("trace.ctx.open_waterfall"),
+                        None,
+                        mono.clone(),
+                        icon_style(IconName::Layers),
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.trace_ctx_menu = None;
+                            this.trace_waterfall_id = Some(tid_open.clone());
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(self.menu_sep(cx));
+        } else if let Some(fid) = span_fid {
+            let jump_lbl = self
+                .t("trace.ctx.jump_flow")
+                .replace("{id}", &fid.0.to_string());
+            panel = panel
+                .child(
+                    menu_item_shell(
+                        "tctx-jump-flow",
+                        "tctx-grp-jump-flow",
+                        SharedString::from(jump_lbl),
+                        None,
+                        mono.clone(),
+                        icon_style(IconName::MoveRight),
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.jump_to_trace_span(fid, span_tx, window, cx);
+                        }),
+                    ),
+                )
+                .child(self.menu_sep(cx));
+        }
+
+        panel = panel.child(
+            menu_item_shell(
+                "tctx-copy-tid",
+                "tctx-grp-copy-tid",
+                self.t("trace.copy_id"),
+                None,
+                mono.clone(),
+                icon_style(IconName::Copy),
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    cx.stop_propagation();
+                    copy_text_to_clipboard(&tid_copy, cx);
+                    this.update_status = crate::tr_fmt!(
+                        "已复制 Trace ID：{tid_copy}",
+                        "Copied Trace ID: {tid_copy}"
+                    );
+                    this.trace_ctx_menu = None;
+                    cx.notify();
+                }),
+            ),
+        );
+
+        if let Some(sid) = span_id {
+            panel = panel.child(
+                menu_item_shell(
+                    "tctx-copy-sid",
+                    "tctx-grp-copy-sid",
+                    self.t("trace.ctx.copy_span_id"),
+                    None,
+                    mono.clone(),
+                    icon_style(IconName::Copy),
+                    pal,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        copy_text_to_clipboard(&sid, cx);
+                        this.update_status =
+                            crate::tr_fmt!("已复制 Span ID：{sid}", "Copied Span ID: {sid}");
+                        this.trace_ctx_menu = None;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        panel = panel.child(
+            menu_item_shell(
+                "tctx-filter",
+                "tctx-grp-filter",
+                self.t("trace.filter_by"),
+                None,
+                mono.clone(),
+                icon_style(IconName::Funnel),
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.filter_by_trace_id(&tid_filter, window, cx);
+                }),
+            ),
+        );
+
+        if menu.in_waterfall {
+            panel = panel.child(self.menu_sep(cx)).child(
+                menu_item_shell(
+                    "tctx-back-list",
+                    "tctx-grp-back-list",
+                    self.t("trace.back_list"),
+                    None,
+                    mono,
+                    icon_style(IconName::MoveLeft),
+                    pal,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.trace_ctx_menu = None;
+                        this.trace_waterfall_id = None;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        deferred(
+            div()
+                .id("trace-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.trace_ctx_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.trace_ctx_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel),
+        )
+        .with_priority(50)
     }
 
     fn render_stats_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -26688,6 +26999,9 @@ impl Render for WirefinApp {
             .when(self.trace_waterfall_open, |this| {
                 this.child(self.render_trace_waterfall_modal(cx))
             })
+            .when_some(self.trace_ctx_menu.as_ref(), |this, menu| {
+                this.child(self.render_trace_ctx_menu(menu, window, cx))
+            })
             .when(self.expert_info_open, |this| {
                 this.child(self.render_expert_info_modal(cx))
             })
@@ -27128,7 +27442,10 @@ fn classify_field_anomaly(
     if val_l.contains("retrans") {
         return Some((false, crate::i18n::tr("重传")));
     }
-    if val_l.contains("timeout") || val_l.contains("fatal") || val_l.contains("unreachable") {
+    if (val_l.contains("timeout") && name_l != "keep-alive" && !val_l.contains("timeout="))
+        || val_l.contains("fatal")
+        || val_l.contains("unreachable")
+    {
         return Some((true, crate::i18n::tr("异常")));
     }
     if direction == Direction::Error && name_l.contains("flag") && val_l.contains("fin") {
@@ -27836,5 +28153,28 @@ mod tests {
         assert_eq!(w.get(TableColKey::TxMethod), 56.0);
         w.reset(TableColKey::TxMethod);
         assert_eq!(w.get(TableColKey::TxMethod), 108.0);
+    }
+
+    #[test]
+    fn keep_alive_timeout_header_is_not_flagged_as_error() {
+        assert!(
+            classify_field_anomaly(
+                "HTTP/1.1 (Response)",
+                "Keep-Alive",
+                "timeout=60",
+                Direction::Inbound
+            )
+            .is_none()
+        );
+        assert!(
+            classify_field_anomaly(
+                "HTTP/1.1 (Response)",
+                "Keep-Alive",
+                "timeout=5, max=100",
+                Direction::Inbound
+            )
+            .is_none()
+        );
+        assert!(classify_field_anomaly("DNS", "Status", "DNS Timeout", Direction::Error).is_some());
     }
 }
