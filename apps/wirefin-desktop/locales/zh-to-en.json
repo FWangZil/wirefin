@@ -592,5 +592,7 @@
   "已复制拓扑 Mermaid 源码到剪贴板": "Copied topology Mermaid source to clipboard",
   "多机采集节点名 (如 gw-01 / order-02)": "Multi-node capture label (e.g. gw-01 / order-02)",
   "属于集合": "in set",
-  "按采集节点名过滤": "Filter by capture node name"
+  "按采集节点名过滤": "Filter by capture node name",
+  "远程主机": "Remote host",
+  "需要 BPF/Npcap 权限才能启用本地通道": "BPF/Npcap permission is required to enable the local channel"
 }

@@ -656,6 +656,7 @@ impl WirefinShell {
         float_overlay.update(cx, |ov, _| {
             ov.app = weak_app;
         });
+
         Self {
             app,
             float_overlay,
@@ -1011,6 +1012,252 @@ struct TraceCtxMenu {
     in_waterfall: bool,
 }
 
+#[derive(Clone)]
+struct RemoteCaptureSlot {
+    id: u64,
+    enabled: bool,
+    saved_label: Option<String>,
+    host: String,
+    port: String,
+    username: String,
+    use_key: bool,
+    identity_file: String,
+    use_password: bool,
+    ssh_password: String,
+    sudo_password: String,
+    use_jump: bool,
+    jump_host: String,
+    jump_port: String,
+    jump_username: String,
+    jump_identity_file: String,
+    jump_password: String,
+    iface: String,
+    bpf_filter: String,
+    snaplen: u32,
+    priv_mode: RemotePrivilegeMode,
+    exclude_self: bool,
+    use_ssh_config: bool,
+    ebpf_enabled: bool,
+    ebpf_target_proc: String,
+    ebpf_stack: EbpfTlsStack,
+    ebpf_timeout_secs: u32,
+    ebpf_auto_inject: bool,
+    probe_result: Option<RemoteProbeResult>,
+    probe_error: Option<String>,
+}
+
+impl RemoteCaptureSlot {
+    fn new_blank(id: u64, enabled: bool) -> Self {
+        Self {
+            id,
+            enabled,
+            saved_label: None,
+            host: String::new(),
+            port: String::new(),
+            username: String::new(),
+            use_key: false,
+            identity_file: String::new(),
+            use_password: false,
+            ssh_password: String::new(),
+            sudo_password: String::new(),
+            use_jump: false,
+            jump_host: String::new(),
+            jump_port: String::new(),
+            jump_username: String::new(),
+            jump_identity_file: String::new(),
+            jump_password: String::new(),
+            iface: "any".to_string(),
+            bpf_filter: String::new(),
+            snaplen: 2048,
+            priv_mode: RemotePrivilegeMode::Auto,
+            exclude_self: true,
+            use_ssh_config: true,
+            ebpf_enabled: false,
+            ebpf_target_proc: String::new(),
+            ebpf_stack: EbpfTlsStack::Auto,
+            ebpf_timeout_secs: 300,
+            ebpf_auto_inject: true,
+            probe_result: None,
+            probe_error: None,
+        }
+    }
+
+    fn from_saved(id: u64, saved: &SavedSshHost) -> Self {
+        let resolved_jump = if !saved.jump_host.trim().is_empty() {
+            Some(SshJumpConfig {
+                host: saved.jump_host.clone(),
+                port: saved.jump_port,
+                username: (!saved.jump_username.trim().is_empty())
+                    .then(|| saved.jump_username.clone()),
+                identity_file: (!saved.jump_identity_file.trim().is_empty())
+                    .then(|| saved.jump_identity_file.clone()),
+            })
+        } else {
+            SshJumpConfig::from_spec(&saved.proxy_jump)
+        };
+        let iface = if saved.last_iface.trim().is_empty() {
+            "any".to_string()
+        } else {
+            saved.last_iface.clone()
+        };
+        let priv_mode = match saved.privilege_mode.as_str() {
+            "direct" => RemotePrivilegeMode::Direct,
+            "sudo" => RemotePrivilegeMode::Sudo,
+            _ => RemotePrivilegeMode::Auto,
+        };
+        let snaplen = if saved.ebpf_enabled { 65_535 } else { 2048 };
+        Self {
+            id,
+            enabled: false,
+            saved_label: (!saved.label.trim().is_empty()).then(|| saved.label.clone()),
+            host: saved.host.clone(),
+            port: saved.port.map(|p| p.to_string()).unwrap_or_default(),
+            username: saved.username.clone(),
+            use_key: !saved.identity_file.trim().is_empty(),
+            identity_file: saved.identity_file.clone(),
+            use_password: false,
+            ssh_password: String::new(),
+            sudo_password: String::new(),
+            use_jump: resolved_jump.is_some(),
+            jump_host: resolved_jump
+                .as_ref()
+                .map(|j| j.host.clone())
+                .unwrap_or_default(),
+            jump_port: resolved_jump
+                .as_ref()
+                .and_then(|j| j.port)
+                .map(|p| p.to_string())
+                .unwrap_or_default(),
+            jump_username: resolved_jump
+                .as_ref()
+                .and_then(|j| j.username.clone())
+                .unwrap_or_default(),
+            jump_identity_file: resolved_jump
+                .as_ref()
+                .and_then(|j| j.identity_file.clone())
+                .unwrap_or_default(),
+            jump_password: String::new(),
+            iface,
+            bpf_filter: String::new(),
+            snaplen,
+            priv_mode,
+            exclude_self: true,
+            use_ssh_config: saved.use_ssh_config,
+            ebpf_enabled: saved.ebpf_enabled,
+            ebpf_target_proc: saved.ebpf_target_proc.clone(),
+            ebpf_stack: EbpfTlsStack::from_str_lossy(&saved.ebpf_stack),
+            ebpf_timeout_secs: saved.ebpf_timeout_secs.clamp(30, 3600),
+            ebpf_auto_inject: true,
+            probe_result: None,
+            probe_error: None,
+        }
+    }
+
+    fn display_label(&self) -> String {
+        let host = self.host.trim();
+        if !host.is_empty() {
+            let mut target = SshTargetConfig::parse_target_spec(host);
+            if let Ok(p) = self.port.trim().parse::<u16>() {
+                target.port = Some(p);
+            }
+            if !self.username.trim().is_empty() {
+                target.username = Some(self.username.trim().to_string());
+            }
+            let lbl = target.effective_label();
+            if !lbl.is_empty() {
+                return lbl;
+            }
+        }
+        if let Some(ref lbl) = self.saved_label
+            && !lbl.trim().is_empty()
+        {
+            return lbl.clone();
+        }
+        format!("{} #{}", crate::i18n::tr("远程主机"), self.id)
+    }
+
+    fn build_capture_spec(&self) -> Result<(RemoteCaptureConfig, SshRuntimeAuth), String> {
+        let raw_host = self.host.trim();
+        if raw_host.is_empty() {
+            return Err(crate::i18n::tr("请先填写远端主机地址或 SSH 别名").to_string());
+        }
+        let mut target = SshTargetConfig::parse_target_spec(raw_host);
+        if !self.port.trim().is_empty() {
+            let p = self
+                .port
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid SSH port: {}", self.port.trim()))?;
+            target.port = Some(p);
+        }
+        if !self.username.trim().is_empty() {
+            target.username = Some(self.username.trim().to_string());
+        }
+        if self.use_key && !self.identity_file.trim().is_empty() {
+            target.identity_file = Some(self.identity_file.trim().to_string());
+        }
+        if self.use_jump && !self.jump_host.trim().is_empty() {
+            let mut jump = SshJumpConfig::from_spec(self.jump_host.trim())
+                .ok_or_else(|| format!("Invalid Jump Host: {}", self.jump_host.trim()))?;
+            if !self.jump_port.trim().is_empty() {
+                let jp =
+                    self.jump_port.trim().parse::<u16>().map_err(|_| {
+                        format!("Invalid Jump Host port: {}", self.jump_port.trim())
+                    })?;
+                jump.port = Some(jp);
+            }
+            if !self.jump_username.trim().is_empty() {
+                jump.username = Some(self.jump_username.trim().to_string());
+            }
+            if !self.jump_identity_file.trim().is_empty() {
+                jump.identity_file = Some(self.jump_identity_file.trim().to_string());
+            }
+            target.proxy_jump = Some(jump.to_jump_spec());
+            target.jump = Some(jump);
+        }
+        target.use_ssh_config = self.use_ssh_config;
+
+        let iface = if self.iface.trim().is_empty() {
+            "any".to_string()
+        } else {
+            self.iface.trim().to_string()
+        };
+        let ebpf_tls = if self.ebpf_enabled {
+            RemoteEbpfConfig {
+                enabled: true,
+                target_proc: self.ebpf_target_proc.trim().to_string(),
+                stack: self.ebpf_stack,
+                timeout_secs: self.ebpf_timeout_secs,
+                auto_inject: self.ebpf_auto_inject,
+                local_probe_override: None,
+                cached_capability: self.probe_result.as_ref().map(|p| p.ebpf.clone()),
+            }
+        } else {
+            RemoteEbpfConfig::default()
+        };
+
+        let cfg = RemoteCaptureConfig {
+            target,
+            iface,
+            bpf_filter: self.bpf_filter.trim().to_string(),
+            snaplen: self.snaplen,
+            max_packets: None,
+            privilege_mode: self.priv_mode,
+            exclude_ssh_session: self.exclude_self,
+            ebpf_tls,
+        };
+        let auth = SshRuntimeAuth {
+            ssh_password: (self.use_password && !self.ssh_password.is_empty())
+                .then(|| self.ssh_password.clone()),
+            sudo_password: (self.use_password && !self.sudo_password.is_empty())
+                .then(|| self.sudo_password.clone()),
+            jump_password: (self.use_jump && !self.jump_password.is_empty())
+                .then(|| self.jump_password.clone()),
+        };
+        Ok((cfg, auth))
+    }
+}
+
 struct LiveNodeWorker {
     label: String,
     iface: String,
@@ -1114,7 +1361,10 @@ pub(crate) struct WirefinApp {
     primary_capture_node_hint: Option<String>,
     pending_drop_path: Option<String>,
     node_clock_offsets: HashMap<String, i64>,
-    ssh_multi_selected: BTreeSet<String>,
+    local_channel_enabled: bool,
+    remote_slots: Vec<RemoteCaptureSlot>,
+    next_remote_slot_id: u64,
+    active_capture_slot: Option<u64>,
     last_capture_flush: Instant,
     last_captured_len: usize,
     app_settings: AppSettings,
@@ -1724,13 +1974,24 @@ impl WirefinApp {
                 if let InputEvent::Change = *event {
                     let current = this.ssh_host_input.read(cx).value().to_string();
                     if current != this.ssh_last_host_value {
-                        this.ssh_last_host_value = current;
+                        this.ssh_last_host_value = current.clone();
                         this.invalidate_ssh_probe_state();
                         this.clear_ssh_passwords(window, cx);
                         if this.ssh_iface_input.read(cx).value().trim() != "any" {
                             this.ssh_iface_input.update(cx, |inp, cx| {
                                 inp.set_value("any", window, cx);
                             });
+                        }
+                        if let Some(active_id) = this.active_capture_slot
+                            && let Some(slot) =
+                                this.remote_slots.iter_mut().find(|s| s.id == active_id)
+                        {
+                            slot.host = current;
+                            slot.iface = "any".to_string();
+                            slot.ssh_password.clear();
+                            slot.sudo_password.clear();
+                            slot.probe_result = None;
+                            slot.probe_error = None;
                         }
                         cx.notify();
                     }
@@ -1771,6 +2032,14 @@ impl WirefinApp {
             },
         )
         .detach();
+
+        let initial_remote_slots: Vec<RemoteCaptureSlot> = initial_settings
+            .saved_ssh_hosts
+            .iter()
+            .enumerate()
+            .map(|(idx, saved)| RemoteCaptureSlot::from_saved((idx + 1) as u64, saved))
+            .collect();
+        let next_remote_slot_id = (initial_remote_slots.len() as u64) + 1;
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -1855,7 +2124,10 @@ impl WirefinApp {
             primary_capture_node_hint: None,
             pending_drop_path: None,
             node_clock_offsets: HashMap::new(),
-            ssh_multi_selected: BTreeSet::new(),
+            local_channel_enabled: true,
+            remote_slots: initial_remote_slots,
+            next_remote_slot_id,
+            active_capture_slot: None,
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
             app_settings: initial_settings,
@@ -5216,9 +5488,349 @@ impl WirefinApp {
         self.app_settings.saved_ssh_hosts.insert(0, entry);
         self.app_settings.saved_ssh_hosts.truncate(12);
         let _ = self.app_settings.save();
+        self.sync_active_remote_slot_from_inputs(cx);
+        if let Some(active_id) = self.active_capture_slot
+            && let Some(slot) = self.remote_slots.iter_mut().find(|s| s.id == active_id)
+        {
+            slot.saved_label = Some(label);
+        }
         self.update_status = crate::i18n::tr("已保存 SSH 主机配置（不含密码）").to_string();
         self.ssh_probe_error = None;
         cx.notify();
+    }
+
+    fn sync_active_remote_slot_from_inputs(&mut self, cx: &Context<Self>) {
+        let Some(active_id) = self.active_capture_slot else {
+            return;
+        };
+        let Some(slot) = self.remote_slots.iter_mut().find(|s| s.id == active_id) else {
+            return;
+        };
+        slot.host = self.ssh_host_input.read(cx).value().to_string();
+        slot.port = self.ssh_port_input.read(cx).value().to_string();
+        slot.username = self.ssh_user_input.read(cx).value().to_string();
+        slot.use_key = self.ssh_use_key;
+        slot.identity_file = self.ssh_key_input.read(cx).value().to_string();
+        slot.use_password = self.ssh_use_password;
+        slot.ssh_password = self.ssh_pw_input.read(cx).value().to_string();
+        slot.sudo_password = self.ssh_sudo_pw_input.read(cx).value().to_string();
+        slot.use_jump = self.ssh_use_jump;
+        slot.jump_host = self.ssh_jump_host_input.read(cx).value().to_string();
+        slot.jump_port = self.ssh_jump_port_input.read(cx).value().to_string();
+        slot.jump_username = self.ssh_jump_user_input.read(cx).value().to_string();
+        slot.jump_identity_file = self.ssh_jump_key_input.read(cx).value().to_string();
+        slot.jump_password = self.ssh_jump_pw_input.read(cx).value().to_string();
+        slot.iface = self.ssh_iface_input.read(cx).value().to_string();
+        slot.bpf_filter = self.ssh_bpf_input.read(cx).value().to_string();
+        slot.snaplen = self.ssh_snaplen;
+        slot.priv_mode = self.ssh_priv_mode;
+        slot.exclude_self = self.ssh_exclude_self;
+        slot.use_ssh_config = self.ssh_use_config;
+        slot.ebpf_enabled = self.ssh_ebpf_enabled;
+        slot.ebpf_target_proc = self.ssh_ebpf_target_input.read(cx).value().to_string();
+        slot.ebpf_stack = self.ssh_ebpf_stack;
+        slot.ebpf_timeout_secs = self.ssh_ebpf_timeout_secs;
+        slot.ebpf_auto_inject = self.ssh_ebpf_auto_inject;
+        slot.probe_result = self.ssh_probe_result.clone();
+        slot.probe_error = self.ssh_probe_error.clone();
+    }
+
+    fn load_remote_slot_into_inputs(
+        &mut self,
+        slot_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.remote_slots.iter().find(|s| s.id == slot_id).cloned() else {
+            return;
+        };
+        // Set tracked values BEFORE set_value so Change subscriptions do not wipe this slot's state.
+        self.ssh_last_host_value = slot.host.clone();
+        self.ssh_last_jump_host_value = slot.jump_host.clone();
+        self.ssh_probing = false;
+        self.ssh_probe_result = slot.probe_result;
+        self.ssh_probe_error = slot.probe_error;
+
+        self.ssh_host_input.update(cx, |inp, cx| {
+            inp.set_value(slot.host, window, cx);
+        });
+        self.ssh_port_input.update(cx, |inp, cx| {
+            inp.set_value(slot.port, window, cx);
+        });
+        self.ssh_user_input.update(cx, |inp, cx| {
+            inp.set_value(slot.username, window, cx);
+        });
+        self.ssh_use_key = slot.use_key;
+        self.ssh_key_input.update(cx, |inp, cx| {
+            inp.set_value(slot.identity_file, window, cx);
+        });
+        self.ssh_use_password = slot.use_password;
+        self.ssh_pw_input.update(cx, |inp, cx| {
+            inp.set_value(slot.ssh_password, window, cx);
+        });
+        self.ssh_sudo_pw_input.update(cx, |inp, cx| {
+            inp.set_value(slot.sudo_password, window, cx);
+        });
+        self.ssh_use_jump = slot.use_jump;
+        self.ssh_jump_host_input.update(cx, |inp, cx| {
+            inp.set_value(slot.jump_host, window, cx);
+        });
+        self.ssh_jump_port_input.update(cx, |inp, cx| {
+            inp.set_value(slot.jump_port, window, cx);
+        });
+        self.ssh_jump_user_input.update(cx, |inp, cx| {
+            inp.set_value(slot.jump_username, window, cx);
+        });
+        self.ssh_jump_key_input.update(cx, |inp, cx| {
+            inp.set_value(slot.jump_identity_file, window, cx);
+        });
+        self.ssh_jump_pw_input.update(cx, |inp, cx| {
+            inp.set_value(slot.jump_password, window, cx);
+        });
+        let iface_val = if slot.iface.trim().is_empty() {
+            "any".to_string()
+        } else {
+            slot.iface
+        };
+        self.ssh_iface_input.update(cx, |inp, cx| {
+            inp.set_value(iface_val, window, cx);
+        });
+        self.ssh_bpf_input.update(cx, |inp, cx| {
+            inp.set_value(slot.bpf_filter, window, cx);
+        });
+        self.ssh_snaplen = slot.snaplen;
+        self.ssh_priv_mode = slot.priv_mode;
+        self.ssh_exclude_self = slot.exclude_self;
+        self.ssh_use_config = slot.use_ssh_config;
+        self.ssh_ebpf_enabled = slot.ebpf_enabled;
+        self.ssh_ebpf_target_input.update(cx, |inp, cx| {
+            inp.set_value(slot.ebpf_target_proc, window, cx);
+        });
+        self.ssh_ebpf_stack = slot.ebpf_stack;
+        self.ssh_ebpf_timeout_secs = slot.ebpf_timeout_secs;
+        self.ssh_ebpf_auto_inject = slot.ebpf_auto_inject;
+        self.active_capture_slot = Some(slot_id);
+        self.iface_picker_tab = "ssh";
+    }
+
+    fn select_capture_channel(
+        &mut self,
+        slot_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_active_remote_slot_from_inputs(cx);
+        match slot_id {
+            None => {
+                self.active_capture_slot = None;
+                self.iface_picker_tab = "local";
+                self.refresh_capture_probe(cx);
+            }
+            Some(id) => {
+                self.load_remote_slot_into_inputs(id, window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn add_remote_capture_slot(&mut self, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        self.sync_active_remote_slot_from_inputs(cx);
+        let id = self.next_remote_slot_id;
+        self.next_remote_slot_id += 1;
+        self.remote_slots
+            .push(RemoteCaptureSlot::new_blank(id, true));
+        self.load_remote_slot_into_inputs(id, window, cx);
+        cx.notify();
+        id
+    }
+
+    fn remove_remote_capture_slot(
+        &mut self,
+        slot_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_active_remote_slot_from_inputs(cx);
+        if let Some(pos) = self.remote_slots.iter().position(|s| s.id == slot_id) {
+            let removed = self.remote_slots.remove(pos);
+            if let Some(ref lbl) = removed.saved_label {
+                self.app_settings
+                    .saved_ssh_hosts
+                    .retain(|h| h.label != *lbl);
+                let _ = self.app_settings.save();
+            }
+        }
+        if self.active_capture_slot == Some(slot_id) {
+            if let Some(first_id) = self.remote_slots.first().map(|s| s.id) {
+                self.load_remote_slot_into_inputs(first_id, window, cx);
+            } else {
+                self.active_capture_slot = None;
+                self.iface_picker_tab = "local";
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_capture_modal_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_remote_slot_from_inputs(cx);
+        self.local_channel_enabled = true;
+        self.active_capture_slot = None;
+        self.iface_picker_tab = "local";
+        self.iface_picker_open = true;
+        self.refresh_capture_probe(cx);
+        let _ = window;
+    }
+
+    fn open_capture_modal_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_remote_slot_from_inputs(cx);
+        let had_any_remote_enabled = self.remote_slots.iter().any(|s| s.enabled);
+        if self.remote_slots.is_empty() {
+            let id = self.next_remote_slot_id;
+            self.next_remote_slot_id += 1;
+            self.remote_slots
+                .push(RemoteCaptureSlot::new_blank(id, true));
+            self.load_remote_slot_into_inputs(id, window, cx);
+        } else {
+            let target_id = self
+                .active_capture_slot
+                .filter(|id| self.remote_slots.iter().any(|s| s.id == *id))
+                .unwrap_or_else(|| self.remote_slots[0].id);
+            if !had_any_remote_enabled
+                && let Some(slot) = self.remote_slots.iter_mut().find(|s| s.id == target_id)
+            {
+                slot.enabled = true;
+            }
+            self.load_remote_slot_into_inputs(target_id, window, cx);
+        }
+        if !had_any_remote_enabled {
+            self.local_channel_enabled = false;
+        }
+        self.iface_picker_tab = "ssh";
+        self.iface_picker_open = true;
+        self.refresh_capture_probe(cx);
+    }
+
+    fn open_capture_modal_multi(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_remote_slot_from_inputs(cx);
+        self.capture_perm = check_capture_permission();
+        self.local_channel_enabled = self.capture_perm.is_ready();
+        if self.remote_slots.is_empty() {
+            let id = self.next_remote_slot_id;
+            self.next_remote_slot_id += 1;
+            self.remote_slots
+                .push(RemoteCaptureSlot::new_blank(id, true));
+            self.load_remote_slot_into_inputs(id, window, cx);
+        } else {
+            if !self.remote_slots.iter().any(|s| s.enabled) {
+                let enable_count = if self.local_channel_enabled { 1 } else { 2 };
+                for slot in self.remote_slots.iter_mut().take(enable_count) {
+                    slot.enabled = true;
+                }
+            }
+            let target_id = self
+                .active_capture_slot
+                .filter(|id| self.remote_slots.iter().any(|s| s.id == *id))
+                .or_else(|| self.remote_slots.iter().find(|s| s.enabled).map(|s| s.id))
+                .unwrap_or_else(|| self.remote_slots[0].id);
+            self.load_remote_slot_into_inputs(target_id, window, cx);
+        }
+        self.iface_picker_tab = "ssh";
+        self.iface_picker_open = true;
+        self.refresh_capture_probe(cx);
+    }
+
+    fn enabled_capture_channel_summary(&self, cx: &App) -> (usize, Vec<(String, Option<usize>)>) {
+        let mut items: Vec<(String, Option<usize>)> = Vec::new();
+        if self.local_channel_enabled {
+            items.push((format!("local ({})", self.selected_iface_display()), None));
+        }
+        for slot in &self.remote_slots {
+            if !slot.enabled {
+                continue;
+            }
+            let lbl = if self.active_capture_slot == Some(slot.id) {
+                let live_host = self.ssh_host_input.read(cx).value().trim().to_string();
+                if !live_host.is_empty() {
+                    let mut t = SshTargetConfig::parse_target_spec(&live_host);
+                    if let Ok(p) = self.ssh_port_input.read(cx).value().trim().parse::<u16>() {
+                        t.port = Some(p);
+                    }
+                    let u = self.ssh_user_input.read(cx).value().trim().to_string();
+                    if !u.is_empty() {
+                        t.username = Some(u);
+                    }
+                    t.effective_label()
+                } else {
+                    slot.display_label()
+                }
+            } else {
+                slot.display_label()
+            };
+            let idx = node_color_index(&lbl);
+            items.push((lbl, Some(idx)));
+        }
+        let n = items.len();
+        (n, items)
+    }
+
+    fn start_selected_channels_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_remote_slot_from_inputs(cx);
+        let mut include_local = self.local_channel_enabled;
+        let mut enabled_remotes: Vec<RemoteCaptureSlot> = self
+            .remote_slots
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+
+        // Fallback when 0 channels are explicitly checked: launch whichever channel is being edited.
+        if !include_local && enabled_remotes.is_empty() {
+            if let Some(active_id) = self.active_capture_slot
+                && let Some(slot) = self
+                    .remote_slots
+                    .iter()
+                    .find(|s| s.id == active_id)
+                    .cloned()
+            {
+                enabled_remotes.push(slot);
+            } else {
+                include_local = true;
+            }
+        }
+
+        // Validate every enabled remote slot BEFORE touching any active capture session.
+        let mut validated_remotes: Vec<(RemoteCaptureSlot, RemoteCaptureConfig, SshRuntimeAuth)> =
+            Vec::with_capacity(enabled_remotes.len());
+        for slot in enabled_remotes {
+            match slot.build_capture_spec() {
+                Ok((cfg, auth)) => validated_remotes.push((slot, cfg, auth)),
+                Err(err) => {
+                    if let Some(existing) = self.remote_slots.iter_mut().find(|s| s.id == slot.id) {
+                        existing.probe_error = Some(err.clone());
+                    }
+                    self.load_remote_slot_into_inputs(slot.id, window, cx);
+                    self.ssh_probe_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let total_channels = usize::from(include_local) + validated_remotes.len();
+        if total_channels <= 1 {
+            if include_local {
+                self.iface_picker_open = false;
+                self.start_live_capture(cx);
+            } else if let Some((slot, _, _)) = validated_remotes.into_iter().next() {
+                if self.active_capture_slot != Some(slot.id) {
+                    self.load_remote_slot_into_inputs(slot.id, window, cx);
+                }
+                self.start_remote_ssh_capture(None, cx);
+            }
+            return;
+        }
+
+        self.start_multi_channel_capture(include_local, validated_remotes, cx);
     }
 
     fn invalidate_ssh_probe_state(&mut self) {
@@ -5247,114 +5859,6 @@ impl WirefinApp {
                 inp.set_value(String::new(), window, cx);
             });
         }
-    }
-
-    fn apply_saved_ssh_host(
-        &mut self,
-        saved: SavedSshHost,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let resolved_jump = if !saved.jump_host.trim().is_empty() {
-            Some(SshJumpConfig {
-                host: saved.jump_host.clone(),
-                port: saved.jump_port,
-                username: (!saved.jump_username.trim().is_empty())
-                    .then(|| saved.jump_username.clone()),
-                identity_file: (!saved.jump_identity_file.trim().is_empty())
-                    .then(|| saved.jump_identity_file.clone()),
-            })
-        } else {
-            SshJumpConfig::from_spec(&saved.proxy_jump)
-        };
-        let jump_host_str = resolved_jump
-            .as_ref()
-            .map(|j| j.host.clone())
-            .unwrap_or_default();
-
-        // Update tracked values before set_value so Change subscriptions don't clobber last_iface.
-        self.ssh_last_host_value = saved.host.clone();
-        self.ssh_last_jump_host_value = jump_host_str.clone();
-        self.invalidate_ssh_probe_state();
-        self.clear_ssh_passwords(window, cx);
-        self.clear_ssh_jump_password(window, cx);
-
-        self.ssh_host_input.update(cx, |inp, cx| {
-            inp.set_value(saved.host.clone(), window, cx);
-        });
-        self.ssh_port_input.update(cx, |inp, cx| {
-            inp.set_value(
-                saved.port.map(|p| p.to_string()).unwrap_or_default(),
-                window,
-                cx,
-            );
-        });
-        self.ssh_user_input.update(cx, |inp, cx| {
-            inp.set_value(saved.username.clone(), window, cx);
-        });
-        self.ssh_use_key = !saved.identity_file.trim().is_empty();
-        self.ssh_key_input.update(cx, |inp, cx| {
-            inp.set_value(saved.identity_file.clone(), window, cx);
-        });
-        self.ssh_use_jump = resolved_jump.is_some();
-        self.ssh_jump_host_input.update(cx, |inp, cx| {
-            inp.set_value(jump_host_str, window, cx);
-        });
-        self.ssh_jump_port_input.update(cx, |inp, cx| {
-            inp.set_value(
-                resolved_jump
-                    .as_ref()
-                    .and_then(|j| j.port)
-                    .map(|p| p.to_string())
-                    .unwrap_or_default(),
-                window,
-                cx,
-            );
-        });
-        self.ssh_jump_user_input.update(cx, |inp, cx| {
-            inp.set_value(
-                resolved_jump
-                    .as_ref()
-                    .and_then(|j| j.username.clone())
-                    .unwrap_or_default(),
-                window,
-                cx,
-            );
-        });
-        self.ssh_jump_key_input.update(cx, |inp, cx| {
-            inp.set_value(
-                resolved_jump
-                    .as_ref()
-                    .and_then(|j| j.identity_file.clone())
-                    .unwrap_or_default(),
-                window,
-                cx,
-            );
-        });
-        let iface_val = if saved.last_iface.trim().is_empty() {
-            "any".to_string()
-        } else {
-            saved.last_iface.clone()
-        };
-        self.ssh_iface_input.update(cx, |inp, cx| {
-            inp.set_value(iface_val, window, cx);
-        });
-        self.ssh_ebpf_enabled = saved.ebpf_enabled;
-        if self.ssh_ebpf_enabled && self.ssh_snaplen < 65_535 {
-            self.ssh_snaplen = 65_535;
-        }
-        self.ssh_ebpf_target_input.update(cx, |inp, cx| {
-            inp.set_value(saved.ebpf_target_proc.clone(), window, cx);
-        });
-        self.ssh_ebpf_stack = EbpfTlsStack::from_str_lossy(&saved.ebpf_stack);
-        self.ssh_ebpf_timeout_secs = saved.ebpf_timeout_secs.clamp(30, 3600);
-        self.ssh_use_config = saved.use_ssh_config;
-        self.ssh_priv_mode = match saved.privilege_mode.as_str() {
-            "direct" => RemotePrivilegeMode::Direct,
-            "sudo" => RemotePrivilegeMode::Sudo,
-            _ => RemotePrivilegeMode::Auto,
-        };
-        cx.notify();
     }
 
     fn trigger_remote_ssh_probe(&mut self, cx: &mut Context<Self>) {
@@ -5421,8 +5925,15 @@ impl WirefinApp {
                                             ("status", "ok"),
                                         ],
                                     );
-                                    app.ssh_probe_result = Some(probe);
+                                    app.ssh_probe_result = Some(probe.clone());
                                     app.ssh_probe_error = None;
+                                    if let Some(active_id) = app.active_capture_slot
+                                        && let Some(slot) =
+                                            app.remote_slots.iter_mut().find(|s| s.id == active_id)
+                                    {
+                                        slot.probe_result = Some(probe);
+                                        slot.probe_error = None;
+                                    }
                                 }
                                 Err(err) => {
                                     let msg = err.to_string();
@@ -5432,7 +5943,13 @@ impl WirefinApp {
                                         &format!("Remote SSH host probe failed: {msg}"),
                                         &[("status", "error")],
                                     );
-                                    app.ssh_probe_error = Some(msg);
+                                    app.ssh_probe_error = Some(msg.clone());
+                                    if let Some(active_id) = app.active_capture_slot
+                                        && let Some(slot) =
+                                            app.remote_slots.iter_mut().find(|s| s.id == active_id)
+                                    {
+                                        slot.probe_error = Some(msg);
+                                    }
                                 }
                             }
                             cx.notify();
@@ -5456,65 +5973,29 @@ impl WirefinApp {
         .detach();
     }
 
-    fn saved_host_to_ssh_target(saved: &SavedSshHost) -> SshTargetConfig {
-        let resolved_jump = if !saved.jump_host.trim().is_empty() {
-            Some(SshJumpConfig {
-                host: saved.jump_host.clone(),
-                port: saved.jump_port,
-                username: (!saved.jump_username.trim().is_empty())
-                    .then(|| saved.jump_username.clone()),
-                identity_file: (!saved.jump_identity_file.trim().is_empty())
-                    .then(|| saved.jump_identity_file.clone()),
-            })
-        } else {
-            SshJumpConfig::from_spec(&saved.proxy_jump)
-        };
-        SshTargetConfig {
-            host: saved.host.clone(),
-            port: saved.port,
-            username: (!saved.username.trim().is_empty()).then(|| saved.username.clone()),
-            identity_file: (!saved.identity_file.trim().is_empty())
-                .then(|| saved.identity_file.clone()),
-            proxy_jump: resolved_jump.as_ref().map(|j| j.to_jump_spec()),
-            jump: resolved_jump,
-            use_ssh_config: saved.use_ssh_config,
-            label: (!saved.label.trim().is_empty()).then(|| saved.label.clone()),
-        }
-    }
-
-    fn start_multi_remote_ssh_capture(&mut self, cx: &mut Context<Self>) {
-        let selected_hosts: Vec<SavedSshHost> = self
-            .app_settings
-            .saved_ssh_hosts
-            .iter()
-            .filter(|h| self.ssh_multi_selected.contains(&h.label))
-            .cloned()
-            .collect();
-        if selected_hosts.len() < 2 {
-            self.start_remote_ssh_capture(None, cx);
-            return;
+    fn start_multi_channel_capture(
+        &mut self,
+        include_local: bool,
+        remotes: Vec<(RemoteCaptureSlot, RemoteCaptureConfig, SshRuntimeAuth)>,
+        cx: &mut Context<Self>,
+    ) {
+        if include_local {
+            self.capture_perm = check_capture_permission();
+            if !self.capture_perm.is_ready() {
+                self.active_capture_slot = None;
+                self.iface_picker_tab = "local";
+                self.update_status = self
+                    .capture_perm
+                    .hint()
+                    .unwrap_or(crate::i18n::tr("需要 BPF/Npcap 权限才能启用本地通道"))
+                    .to_string();
+                cx.notify();
+                return;
+            }
         }
         if self.capture_running {
             self.stop_live_capture(cx);
         }
-
-        let shared_bpf = self.ssh_bpf_input.read(cx).value().trim().to_string();
-        let shared_auth = self.build_ssh_runtime_auth_from_inputs(cx);
-        let shared_snaplen = self.ssh_snaplen;
-        let shared_exclude = self.ssh_exclude_self;
-        let shared_ebpf_enabled = self.ssh_ebpf_enabled;
-        let shared_ebpf_target = if shared_ebpf_enabled {
-            self.ssh_ebpf_target_input
-                .read(cx)
-                .value()
-                .trim()
-                .to_string()
-        } else {
-            String::new()
-        };
-        let shared_ebpf_stack = self.ssh_ebpf_stack;
-        let shared_ebpf_timeout = self.ssh_ebpf_timeout_secs;
-        let shared_ebpf_auto_inject = self.ssh_ebpf_auto_inject;
 
         if let Ok(mut buf) = self.capture_packets.lock() {
             buf.clear();
@@ -5534,51 +6015,118 @@ impl WirefinApp {
         self.loaded_raw_packets.clear();
         self.node_clock_offsets.clear();
 
-        let host_count = selected_hosts.len();
-        let mut host_names = Vec::with_capacity(host_count);
-        let mut workers = Vec::with_capacity(host_count);
+        let any_ebpf = remotes.iter().any(|(_, cfg, _)| cfg.ebpf_tls.enabled);
+        let total_channels = usize::from(include_local) + remotes.len();
+        let mut channel_names: Vec<String> = Vec::with_capacity(total_channels);
+        let mut workers: Vec<LiveNodeWorker> = Vec::with_capacity(total_channels);
 
-        for saved in selected_hosts {
-            let target = Self::saved_host_to_ssh_target(&saved);
-            let node_label = target.effective_label();
-            host_names.push(node_label.clone());
-            let iface = if saved.last_iface.trim().is_empty() {
-                "any".to_string()
-            } else {
-                saved.last_iface.clone()
-            };
-            let priv_mode = match saved.privilege_mode.as_str() {
-                "direct" => RemotePrivilegeMode::Direct,
-                "sudo" => RemotePrivilegeMode::Sudo,
-                _ => self.ssh_priv_mode,
-            };
-            let ebpf_cfg = if shared_ebpf_enabled {
-                RemoteEbpfConfig {
-                    enabled: true,
-                    target_proc: if !shared_ebpf_target.is_empty() {
-                        shared_ebpf_target.clone()
-                    } else {
-                        saved.ebpf_target_proc.clone()
-                    },
-                    stack: shared_ebpf_stack,
-                    timeout_secs: shared_ebpf_timeout,
-                    auto_inject: shared_ebpf_auto_inject,
-                    local_probe_override: None,
-                    cached_capability: None,
+        // 1. Optional Local libpcap channel worker
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if include_local {
+            let local_iface = self.selected_iface.clone();
+            let local_label = format!("local ({})", self.selected_iface_display());
+            let local_bpf = self.bpf_filter_input.read(cx).value().to_string();
+            self.bpf_filter = local_bpf.clone();
+            channel_names.push(local_label.clone());
+            self.node_clock_offsets.insert(local_label.clone(), 0);
+
+            let node_stop = Arc::new(AtomicBool::new(false));
+            let global_stop = Arc::clone(&self.capture_stop);
+            let node_pkts = Arc::new(AtomicU64::new(0));
+            let node_bytes = Arc::new(AtomicU64::new(0));
+            let node_keys = Arc::new(AtomicU64::new(0));
+            let node_ebpf_st: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let node_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let node_stopped = Arc::new(AtomicBool::new(false));
+
+            let t_stop = Arc::clone(&node_stop);
+            let t_pkts = Arc::clone(&node_pkts);
+            let t_bytes = Arc::clone(&node_bytes);
+            let t_err = Arc::clone(&node_err);
+            let t_stopped = Arc::clone(&node_stopped);
+            let shared_packets = Arc::clone(&self.capture_packets);
+            let worker_label = local_label.clone();
+            let iface_for_thread = local_iface.clone();
+
+            let handle = std::thread::spawn(move || {
+                let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
+                    iface: iface_for_thread,
+                    bpf_filter: local_bpf,
+                    ..Default::default()
+                });
+                if let Err(err) = src.start() {
+                    if let Ok(mut slot) = t_err.lock() {
+                        *slot = Some(err.to_string());
+                    }
+                    t_stopped.store(true, Ordering::Relaxed);
+                    return;
                 }
-            } else {
-                RemoteEbpfConfig::default()
-            };
-            let cfg = RemoteCaptureConfig {
-                target: target.clone(),
-                iface: iface.clone(),
-                bpf_filter: shared_bpf.clone(),
-                snaplen: shared_snaplen,
-                max_packets: None,
-                privilege_mode: priv_mode,
-                exclude_ssh_session: shared_exclude,
-                ebpf_tls: ebpf_cfg,
-            };
+                while !global_stop.load(Ordering::Relaxed) && !t_stop.load(Ordering::Relaxed) {
+                    let mut batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
+                    if !batch.is_empty() {
+                        let batch_bytes: u64 = batch.iter().map(|p| p.data.len() as u64).sum();
+                        t_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+                        t_pkts.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        for pkt in &mut batch {
+                            pkt.capture_node = Some(worker_label.clone());
+                        }
+                        if let Ok(mut buf) = shared_packets.lock() {
+                            buf.extend(batch);
+                        }
+                    }
+                    match src.status() {
+                        CaptureStatus::Running | CaptureStatus::Paused => {}
+                        CaptureStatus::Error(msg) => {
+                            if let Ok(mut slot) = t_err.lock() {
+                                *slot = Some(msg.clone());
+                            }
+                            break;
+                        }
+                        CaptureStatus::PermissionRequired { hint } => {
+                            if let Ok(mut slot) = t_err.lock() {
+                                *slot = Some(hint.clone());
+                            }
+                            break;
+                        }
+                        CaptureStatus::Stopped | CaptureStatus::Idle => break,
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                src.stop();
+                t_stopped.store(true, Ordering::Relaxed);
+            });
+
+            workers.push(LiveNodeWorker {
+                label: local_label,
+                iface: local_iface,
+                ebpf_enabled: false,
+                stop_flag: node_stop,
+                packets_count: node_pkts,
+                bytes_counter: node_bytes,
+                ebpf_keys_count: node_keys,
+                ebpf_status: node_ebpf_st,
+                error: node_err,
+                stopped: node_stopped,
+                rate_samples: VecDeque::new(),
+                bytes_per_sec: 0.0,
+                total_bytes: 0,
+                thread: Some(handle),
+            });
+        }
+
+        // 2. Remote SSH (+ optional eBPF) workers — each with independent config & auth
+        for (slot, cfg, worker_auth) in remotes {
+            let mut node_label = cfg.target.effective_label();
+            if channel_names.contains(&node_label) {
+                node_label = format!("{node_label}#{}", slot.id);
+            }
+            if let Some(off_ms) = slot.probe_result.as_ref().and_then(|p| p.clock_offset_ms) {
+                self.node_clock_offsets
+                    .insert(node_label.clone(), off_ms.saturating_mul(1_000_000));
+            }
+            channel_names.push(node_label.clone());
+            let iface = cfg.iface.clone();
+            let slot_ebpf = cfg.ebpf_tls.enabled;
 
             let node_stop = Arc::new(AtomicBool::new(false));
             let global_stop = Arc::clone(&self.capture_stop);
@@ -5598,7 +6146,6 @@ impl WirefinApp {
             let t_stopped = Arc::clone(&node_stopped);
             let shared_packets = Arc::clone(&self.capture_packets);
             let shared_keylogs = Arc::clone(&self.capture_keylogs);
-            let worker_auth = shared_auth.clone();
             let worker_label = node_label.clone();
 
             let handle = std::thread::spawn(move || {
@@ -5671,7 +6218,7 @@ impl WirefinApp {
             workers.push(LiveNodeWorker {
                 label: node_label,
                 iface,
-                ebpf_enabled: shared_ebpf_enabled,
+                ebpf_enabled: slot_ebpf,
                 stop_flag: node_stop,
                 packets_count: node_pkts,
                 bytes_counter: node_bytes,
@@ -5686,25 +6233,32 @@ impl WirefinApp {
             });
         }
 
-        let cap_label = if shared_ebpf_enabled {
-            format!("SSH+eBPF · {} nodes", host_count)
+        let cap_label = if include_local {
+            if any_ebpf {
+                format!("Local+SSH+eBPF · {} ch", total_channels)
+            } else {
+                format!("Local+SSH · {} ch", total_channels)
+            }
+        } else if any_ebpf {
+            format!("SSH+eBPF · {} nodes", total_channels)
         } else {
-            format!("SSH · {} nodes", host_count)
+            format!("SSH · {} nodes", total_channels)
         };
         audit_event(
-            "capture.ssh.multi_start",
+            "capture.multi.start",
             LogLevel::Info,
             &format!(
-                "Started multi-node SSH capture across {host_count} hosts: {}",
-                host_names.join(", ")
+                "Started multi-channel capture across {total_channels} channels: {}",
+                channel_names.join(", ")
             ),
             &[
-                ("node_count", &host_count.to_string()),
-                ("nodes", &host_names.join(",")),
+                ("channel_count", &total_channels.to_string()),
+                ("channels", &channel_names.join(",")),
                 (
-                    "ebpf_tls",
-                    if shared_ebpf_enabled { "true" } else { "false" },
+                    "include_local",
+                    if include_local { "true" } else { "false" },
                 ),
+                ("ebpf_tls", if any_ebpf { "true" } else { "false" }),
             ],
         );
 
@@ -5713,7 +6267,7 @@ impl WirefinApp {
         let cap_gen = self.capture_generation;
         self.iface_picker_open = false;
         self.ssh_probe_error = None;
-        self.active_ebpf_enabled = shared_ebpf_enabled;
+        self.active_ebpf_enabled = any_ebpf;
         self.active_ebpf_key_count = 0;
         self.active_ebpf_status = None;
         self.live_node_workers = workers;
@@ -5729,11 +6283,11 @@ impl WirefinApp {
         self.applied_filter_chips.clear();
         self.filter.clear_all();
         self.selection = SelectionState::new();
-        self.active_capture_label = Some(cap_label.clone());
+        self.active_capture_label = Some(cap_label);
         self.source_label = crate::tr_fmt!(
-            "多机实时抓包 · {} 台节点 (等待报文…)",
-            "Multi-node live capture · {} nodes (waiting…)",
-            host_count
+            "多通道实时抓包 · {} 个通道 (等待报文…)",
+            "Multi-channel live capture · {} channels (waiting…)",
+            total_channels
         );
         self.refresh_expert_counts();
         self.invalidate_deep_flow_cache();
@@ -5741,9 +6295,9 @@ impl WirefinApp {
         self.last_capture_flush = Instant::now();
         self.last_captured_len = 0;
         self.update_status = crate::tr_fmt!(
-            "正在 {} 台主机上联合抓包…",
-            "Capturing live across {} hosts…",
-            host_count
+            "正在 {} 个通道上联合抓包…",
+            "Capturing live across {} channels…",
+            total_channels
         );
 
         cx.spawn(async move |this, cx| {
@@ -5795,6 +6349,14 @@ impl WirefinApp {
                                         );
                                     }
                                     app.ssh_probe_error = Some(msg);
+                                    if app.active_capture_slot.is_none() {
+                                        app.active_capture_slot = app
+                                            .remote_slots
+                                            .iter()
+                                            .find(|s| s.enabled)
+                                            .or_else(|| app.remote_slots.first())
+                                            .map(|s| s.id);
+                                    }
                                     app.iface_picker_tab = "ssh";
                                     app.iface_picker_open = true;
                                 } else {
@@ -6116,6 +6678,14 @@ impl WirefinApp {
                                 )],
                             );
                             app.ssh_probe_error = Some(msg);
+                            if app.active_capture_slot.is_none() {
+                                app.active_capture_slot = app
+                                    .remote_slots
+                                    .iter()
+                                    .find(|s| s.enabled)
+                                    .or_else(|| app.remote_slots.first())
+                                    .map(|s| s.id);
+                            }
                             app.iface_picker_tab = "ssh";
                             app.iface_picker_open = true;
                             cx.notify();
@@ -7481,37 +8051,32 @@ impl WirefinApp {
     fn on_toggle_live_capture(
         &mut self,
         _: &ToggleLiveCapture,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.capture_running {
             self.stop_live_capture(cx);
         } else {
-            self.iface_picker_open = true;
-            self.refresh_capture_probe(cx);
+            self.open_capture_modal_local(window, cx);
         }
     }
 
     fn on_open_interface_picker(
         &mut self,
         _: &OpenInterfacePicker,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.iface_picker_tab = "local";
-        self.iface_picker_open = true;
-        self.refresh_capture_probe(cx);
+        self.open_capture_modal_local(window, cx);
     }
 
     fn on_open_remote_ssh_capture(
         &mut self,
         _: &OpenRemoteSshCapture,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.iface_picker_tab = "ssh";
-        self.iface_picker_open = true;
-        cx.notify();
+        self.open_capture_modal_remote(window, cx);
     }
 
     fn on_toggle_all_stages(
@@ -22248,17 +22813,459 @@ impl WirefinApp {
             .filter(|i| i.is_up && i.is_running)
             .count();
         let down_count = self.capture_ifaces.len().saturating_sub(up_count);
+        let is_remote_editing = self.active_capture_slot.is_some();
+        let (enabled_count, enabled_items) = self.enabled_capture_channel_summary(cx);
 
-        let mut list = v_flex()
+        let local_summary = if down_count > 0 {
+            format!("{up_count} UP · {down_count} DOWN")
+        } else {
+            format!("{up_count} UP")
+        };
+
+        // ---- Left Sidebar: Multi-Channel Capture List (Local + N Remote SSH hosts) ----
+        let is_editing_local = self.active_capture_slot.is_none();
+        let local_checked = self.local_channel_enabled;
+        let local_iface_disp = self.selected_iface_display();
+
+        let local_row = h_flex()
+            .id("cap-chan-local")
+            .w_full()
+            .px(tokens::SPACE_2)
+            .py(tokens::SPACE_2)
+            .gap(tokens::SPACE_2)
+            .items_center()
+            .rounded(tokens::RADIUS_MD)
+            .border_1()
+            .border_color(if is_editing_local {
+                pal.primary
+            } else {
+                border
+            })
+            .bg(if is_editing_local { active_bg } else { card_bg })
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.surface_hover))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.select_capture_channel(None, window, cx);
+            }))
+            .child(
+                div()
+                    .id("cap-chk-local")
+                    .w(px(15.))
+                    .h(px(15.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(tokens::RADIUS_XS)
+                    .border_1()
+                    .border_color(if local_checked {
+                        pal.primary
+                    } else {
+                        pal.border_strong
+                    })
+                    .bg(if local_checked {
+                        pal.primary
+                    } else {
+                        pal.surface
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.local_channel_enabled = !this.local_channel_enabled;
+                            cx.notify();
+                        }),
+                    )
+                    .when(local_checked, |el| {
+                        el.child(wf_icon_colored(IconName::Check, px(10.), pal.primary_fg))
+                    }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(tokens::SPACE_0_5)
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .child(wf_icon_colored(
+                                IconName::Monitor,
+                                tokens::ICON_XS,
+                                if self.capture_perm.is_ready() {
+                                    ok
+                                } else {
+                                    pal.amber
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(self.t("capture.local_host")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_1)
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(muted)
+                                    .child(SharedString::from(local_iface_disp)),
+                            )
+                            .when(!self.capture_perm.is_ready(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.amber)
+                                        .child(self.t("status.capture_perm")),
+                                )
+                            }),
+                    ),
+            );
+
+        let mut remote_list = v_flex().w_full().gap(tokens::SPACE_1_5);
+        if self.remote_slots.is_empty() {
+            remote_list = remote_list.child(
+                v_flex()
+                    .id("cap-remote-empty-add")
+                    .w_full()
+                    .px(tokens::SPACE_3)
+                    .py(tokens::SPACE_3)
+                    .gap(tokens::SPACE_1)
+                    .items_center()
+                    .rounded(tokens::RADIUS_MD)
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface_hover).border_color(pal.primary_bd))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_remote_capture_slot(window, cx);
+                    }))
+                    .child(wf_icon_colored(
+                        IconName::Plus,
+                        tokens::ICON_SM,
+                        pal.primary,
+                    ))
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(muted)
+                            .child(self.t("capture.remote_empty")),
+                    ),
+            );
+        } else {
+            for slot in &self.remote_slots {
+                let slot_id = slot.id;
+                let is_editing = self.active_capture_slot == Some(slot_id);
+                let is_checked = slot.enabled;
+
+                // Reflect live inputs immediately while editing this slot.
+                let (live_label, has_host, live_iface, live_ebpf, live_probed, live_has_err) =
+                    if is_editing {
+                        let live_host = self.ssh_host_input.read(cx).value().trim().to_string();
+                        let lbl = if !live_host.is_empty() {
+                            let mut t = SshTargetConfig::parse_target_spec(&live_host);
+                            if let Ok(p) =
+                                self.ssh_port_input.read(cx).value().trim().parse::<u16>()
+                            {
+                                t.port = Some(p);
+                            }
+                            let u = self.ssh_user_input.read(cx).value().trim().to_string();
+                            if !u.is_empty() {
+                                t.username = Some(u);
+                            }
+                            t.effective_label()
+                        } else {
+                            String::new()
+                        };
+                        let iface = {
+                            let v = self.ssh_iface_input.read(cx).value().trim().to_string();
+                            if v.is_empty() { "any".to_string() } else { v }
+                        };
+                        (
+                            lbl,
+                            !live_host.is_empty(),
+                            iface,
+                            self.ssh_ebpf_enabled,
+                            self.ssh_probe_result.is_some(),
+                            self.ssh_probe_error.is_some(),
+                        )
+                    } else {
+                        let has = !slot.host.trim().is_empty();
+                        let lbl = if has {
+                            slot.display_label()
+                        } else {
+                            String::new()
+                        };
+                        let iface = if slot.iface.trim().is_empty() {
+                            "any".to_string()
+                        } else {
+                            slot.iface.clone()
+                        };
+                        (
+                            lbl,
+                            has,
+                            iface,
+                            slot.ebpf_enabled,
+                            slot.probe_result.is_some(),
+                            slot.probe_error.is_some(),
+                        )
+                    };
+
+                let dot_col = if has_host {
+                    node_badge_colors(node_color_index(&live_label), dark).0
+                } else {
+                    muted
+                };
+                let title_text: SharedString = if has_host {
+                    SharedString::from(live_label)
+                } else {
+                    SharedString::from(self.t("capture.remote_untitled"))
+                };
+
+                remote_list = remote_list.child(
+                    h_flex()
+                        .id(("cap-chan-remote", slot_id as usize))
+                        .w_full()
+                        .px(tokens::SPACE_2)
+                        .py(tokens::SPACE_2)
+                        .gap(tokens::SPACE_2)
+                        .items_center()
+                        .rounded(tokens::RADIUS_MD)
+                        .border_1()
+                        .border_color(if is_editing { pal.primary } else { border })
+                        .bg(if is_editing { active_bg } else { card_bg })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_capture_channel(Some(slot_id), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .id(("cap-chk-remote", slot_id as usize))
+                                .w(px(15.))
+                                .h(px(15.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(tokens::RADIUS_XS)
+                                .border_1()
+                                .border_color(if is_checked {
+                                    pal.primary
+                                } else {
+                                    pal.border_strong
+                                })
+                                .bg(if is_checked { pal.primary } else { pal.surface })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(s) =
+                                            this.remote_slots.iter_mut().find(|s| s.id == slot_id)
+                                        {
+                                            s.enabled = !s.enabled;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .when(is_checked, |el| {
+                                    el.child(wf_icon_colored(
+                                        IconName::Check,
+                                        px(10.),
+                                        pal.primary_fg,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_0_5)
+                                .child(
+                                    h_flex()
+                                        .gap(tokens::SPACE_1_5)
+                                        .items_center()
+                                        .child(status_dot(dot_col))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if has_host { pal.fg } else { muted })
+                                                .child(title_text),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(tokens::SPACE_1)
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(muted)
+                                                .child(SharedString::from(live_iface)),
+                                        )
+                                        .when(live_ebpf, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(tokens::SPACE_1)
+                                                    .rounded(tokens::RADIUS_XS)
+                                                    .bg(pal.primary_bg)
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(pal.primary)
+                                                    .child("eBPF"),
+                                            )
+                                        })
+                                        .when(live_probed && !live_has_err, |el| {
+                                            el.child(wf_icon_colored(IconName::Check, px(10.), ok))
+                                        })
+                                        .when(live_has_err, |el| {
+                                            el.child(wf_icon_colored(
+                                                IconName::CircleAlert,
+                                                px(10.),
+                                                pal.red,
+                                            ))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("cap-del-remote", slot_id as usize))
+                                .flex_shrink_0()
+                                .p(px(2.))
+                                .rounded(tokens::RADIUS_XS)
+                                .text_color(pal.faint)
+                                .hover(|s| s.bg(pal.red_bg).text_color(pal.red))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_remote_capture_slot(slot_id, window, cx);
+                                    }),
+                                )
+                                .child(wf_icon(IconName::Close, tokens::ICON_XS)),
+                        ),
+                );
+            }
+        }
+
+        let sidebar = v_flex()
+            .w(px(236.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(pal.shell)
+            .border_r_1()
+            .border_color(border)
+            .child(
+                v_flex()
+                    .id("capture-channels-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_3)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(tokens::SPACE_1_5)
+                            .child(
+                                div()
+                                    .px(tokens::SPACE_0_5)
+                                    .text_size(tokens::FONT_MICRO)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(self.t("capture.section.local")),
+                            )
+                            .child(local_row),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(tokens::SPACE_1_5)
+                            .child(
+                                h_flex()
+                                    .px(tokens::SPACE_0_5)
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_MICRO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(muted)
+                                            .child(self.t("capture.section.remote")),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("cap-add-remote")
+                                            .h(px(22.))
+                                            .px(tokens::SPACE_1_5)
+                                            .gap(tokens::SPACE_1)
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_SM)
+                                            .border_1()
+                                            .border_color(pal.primary_bd)
+                                            .bg(pal.primary_bg)
+                                            .cursor_pointer()
+                                            .text_size(tokens::FONT_MICRO)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.primary)
+                                            .hover(|s| s.border_color(pal.primary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_remote_capture_slot(window, cx);
+                                            }))
+                                            .child(wf_icon(IconName::Plus, px(10.)))
+                                            .child(self.t("capture.add_remote")),
+                                    ),
+                            )
+                            .child(remote_list),
+                    ),
+            )
+            .child(
+                div()
+                    .px(tokens::SPACE_3)
+                    .py(tokens::SPACE_2)
+                    .border_t_1()
+                    .border_color(border)
+                    .text_size(tokens::FONT_MICRO)
+                    .text_color(muted)
+                    .whitespace_normal()
+                    .child(self.t("capture.sidebar_hint")),
+            );
+
+        // ---- Right Editor Pane A: Local Capture Configuration ----
+        let single_local_tip = self.t("capture.quick_single_tip");
+        let mut local_iface_list = v_flex()
             .id("iface-picker-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_3()
+            .p(tokens::SPACE_3)
             .gap_1();
 
         for (idx, iface) in self.capture_ifaces.iter().enumerate() {
             let name = iface.name.clone();
+            let name_go = name.clone();
             let label = iface.label.clone();
             let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
@@ -22269,7 +23276,7 @@ impl WirefinApp {
                 ("DOWN", pal.muted, pal.shell, pal.border)
             };
 
-            list = list.child(
+            local_iface_list = local_iface_list.child(
                 h_flex()
                     .id(("iface-row", idx))
                     .px_3()
@@ -22282,10 +23289,11 @@ impl WirefinApp {
                     .border_color(if is_sel { pal.primary } else { border })
                     .bg(if is_sel { active_bg } else { card_bg })
                     .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface_hover))
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.selected_iface = name.clone();
-                        this.iface_picker_open = false;
-                        this.start_live_capture(cx);
+                        this.local_channel_enabled = true;
+                        cx.notify();
                     }))
                     .child(
                         h_flex()
@@ -22301,6 +23309,7 @@ impl WirefinApp {
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
                                     .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.fg)
                                     .child(SharedString::from(label)),
                             ),
                     )
@@ -22325,23 +23334,42 @@ impl WirefinApp {
                                     .items_center()
                                     .justify_center()
                                     .font_family(mono.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("iface-row-go", idx))
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(tokens::RADIUS_SM)
+                                    .border_1()
+                                    .border_color(pal.green_bd)
+                                    .bg(pal.green_bg)
+                                    .text_color(pal.green)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(pal.green))
+                                    .tooltip(move |window, cx| {
+                                        wf_help_tooltip(single_local_tip, pal, window, cx)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.selected_iface = name_go.clone();
+                                            this.iface_picker_open = false;
+                                            this.start_live_capture(cx);
+                                        }),
+                                    )
+                                    .child(wf_icon(IconName::Play, tokens::ICON_XS)),
                             ),
                     ),
             );
         }
 
-        let is_ssh_tab = self.iface_picker_tab == "ssh";
-        let summary_text = if is_ssh_tab {
-            self.ssh_probe_result
-                .as_ref()
-                .map(|p| format!("{} · {} ifaces", p.hostname, p.interfaces.len()))
-                .unwrap_or_default()
-        } else if down_count > 0 {
-            format!("{up_count} UP · {down_count} DOWN")
-        } else {
-            format!("{up_count} UP")
-        };
-
+        // ---- Right Editor Pane B: Active Remote SSH Host Configuration ----
         let mut ssh_body = v_flex()
             .id("ssh-capture-scroll")
             .w_full()
@@ -22351,158 +23379,7 @@ impl WirefinApp {
             .p(tokens::SPACE_4)
             .gap(tokens::SPACE_3);
 
-        if is_ssh_tab {
-            let saved_hosts = self.app_settings.saved_ssh_hosts.clone();
-            if !saved_hosts.is_empty() {
-                let multi_sel_count = saved_hosts
-                    .iter()
-                    .filter(|h| self.ssh_multi_selected.contains(&h.label))
-                    .count();
-                let saved_hdr_label = if multi_sel_count >= 2 {
-                    self.t("ssh.saved_hosts_multi")
-                        .replace("{n}", &multi_sel_count.to_string())
-                } else {
-                    self.t("ssh.saved_hosts").to_string()
-                };
-                ssh_body = ssh_body.child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_CAPTION)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if multi_sel_count >= 2 {
-                                            pal.primary
-                                        } else {
-                                            muted
-                                        })
-                                        .child(SharedString::from(saved_hdr_label)),
-                                )
-                                .when(multi_sel_count > 0, |el| {
-                                    el.child(
-                                        div()
-                                            .id("ssh-multi-clear")
-                                            .px(tokens::SPACE_1)
-                                            .rounded(tokens::RADIUS_XS)
-                                            .cursor_pointer()
-                                            .text_size(tokens::FONT_MICRO)
-                                            .text_color(muted)
-                                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ssh_multi_selected.clear();
-                                                cx.notify();
-                                            }))
-                                            .child(self.t("ssh.multi_clear")),
-                                    )
-                                }),
-                        )
-                        .child(h_flex().gap_1().flex_wrap().children(
-                            saved_hosts.into_iter().enumerate().map(|(si, sh)| {
-                                let lbl = sh.label.clone();
-                                let lbl_toggle = lbl.clone();
-                                let lbl_del = lbl.clone();
-                                let is_checked = self.ssh_multi_selected.contains(&lbl);
-                                h_flex()
-                                    .id(("ssh-saved-chip", si))
-                                    .h(px(24.))
-                                    .pl(px(5.))
-                                    .pr(px(4.))
-                                    .gap(tokens::SPACE_1)
-                                    .items_center()
-                                    .rounded(tokens::RADIUS_SM)
-                                    .border_1()
-                                    .border_color(if is_checked { pal.primary_bd } else { border })
-                                    .bg(if is_checked { pal.primary_bg } else { card_bg })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.apply_saved_ssh_host(sh.clone(), window, cx);
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("ssh-saved-chk", si))
-                                            .w(px(14.))
-                                            .h(px(14.))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(tokens::RADIUS_XS)
-                                            .border_1()
-                                            .border_color(if is_checked {
-                                                pal.primary
-                                            } else {
-                                                pal.border_strong
-                                            })
-                                            .bg(if is_checked { pal.primary } else { pal.surface })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    if !this.ssh_multi_selected.remove(&lbl_toggle)
-                                                    {
-                                                        this.ssh_multi_selected
-                                                            .insert(lbl_toggle.clone());
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .when(is_checked, |box_el| {
-                                                box_el.child(wf_icon_colored(
-                                                    IconName::Check,
-                                                    px(10.),
-                                                    pal.primary_fg,
-                                                ))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .text_color(if is_checked {
-                                                pal.primary
-                                            } else {
-                                                pal.fg
-                                            })
-                                            .child(SharedString::from(lbl)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("ssh-saved-del", si))
-                                            .p(px(2.))
-                                            .rounded(tokens::RADIUS_XS)
-                                            .hover(|s| s.bg(pal.red_bg))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.ssh_multi_selected.remove(&lbl_del);
-                                                    this.app_settings
-                                                        .saved_ssh_hosts
-                                                        .retain(|h| h.label != lbl_del);
-                                                    let _ = this.app_settings.save();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(wf_icon_colored(
-                                                IconName::Close,
-                                                tokens::ICON_XS,
-                                                muted,
-                                            )),
-                                    )
-                            }),
-                        )),
-                );
-            }
-
+        if is_remote_editing {
             let field_lbl = |txt: &'static str| {
                 div()
                     .text_size(tokens::FONT_CAPTION)
@@ -22510,6 +23387,84 @@ impl WirefinApp {
                     .text_color(muted)
                     .child(txt)
             };
+
+            let probe_badge = self
+                .ssh_probe_result
+                .as_ref()
+                .map(|p| format!("{} · {} ifaces", p.hostname, p.interfaces.len()));
+
+            // Compact top bar for per-host SSH flags + probed summary
+            ssh_body = ssh_body.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(tokens::SPACE_2)
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_3)
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .id("ssh-toggle-excl")
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ssh_exclude_self = !this.ssh_exclude_self;
+                                        cx.notify();
+                                    }))
+                                    .child(status_dot(if self.ssh_exclude_self {
+                                        ok
+                                    } else {
+                                        muted
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(if self.ssh_exclude_self {
+                                                pal.fg
+                                            } else {
+                                                muted
+                                            })
+                                            .child(self.t("ssh.exclude_self")),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("ssh-toggle-cfg")
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ssh_use_config = !this.ssh_use_config;
+                                        cx.notify();
+                                    }))
+                                    .child(status_dot(if self.ssh_use_config { ok } else { muted }))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(if self.ssh_use_config {
+                                                pal.fg
+                                            } else {
+                                                muted
+                                            })
+                                            .child(self.t("ssh.use_config")),
+                                    ),
+                            ),
+                    )
+                    .when_some(probe_badge, |el, txt| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(muted)
+                                .child(SharedString::from(txt)),
+                        )
+                    }),
+            );
 
             let snaplen_tip = self.t("ssh.snaplen.tip");
             let snaplen_lbl = h_flex()
@@ -22681,7 +23636,7 @@ impl WirefinApp {
                         .child(field_lbl(self.t("ssh.field.bpf")))
                         .child(wf_input(&self.ssh_bpf_input)),
                 )
-                // Row 4: Apple Settings-style collapsible switches (Private Key / Passwords / Jump Host)
+                // Row 4: Apple Settings-style collapsible switches (Private Key / Passwords / Jump Host / eBPF)
                 .child(
                     v_flex()
                         .w_full()
@@ -22729,7 +23684,7 @@ impl WirefinApp {
                                 }),
                         )
                         .child(div().h(px(1.)).w_full().bg(border))
-                        // Switch 2: Password Auth (SSH + Sudo, memory-only)
+                        // Switch 2: Password Auth (SSH + Sudo, memory-only, independent per host)
                         .child(
                             v_flex()
                                 .px_3()
@@ -23293,6 +24248,7 @@ impl WirefinApp {
             }
 
             if let Some(ref probe) = self.ssh_probe_result {
+                let current_remote_iface = self.ssh_iface_input.read(cx).value().trim().to_string();
                 let tool_txt = probe
                     .capture_tool
                     .as_deref()
@@ -23382,14 +24338,16 @@ impl WirefinApp {
                 );
                 let mut rows = v_flex()
                     .id("ssh-remote-iface-list")
-                    .max_h(px(200.))
+                    .max_h(px(190.))
                     .overflow_y_scroll()
                     .gap_1();
                 for (ri, iface) in probe.interfaces.iter().enumerate() {
                     let rname = iface.name.clone();
+                    let rname_go = rname.clone();
                     let rlabel = iface.label.clone();
                     let rip = iface.primary_address().map(str::to_string);
                     let is_up = iface.is_up && iface.is_running;
+                    let is_sel = current_remote_iface == iface.name;
                     let (st_txt, b_fg, b_bg, b_bd) = if is_up {
                         ("UP", pal.green, pal.green_bg, pal.green_bd)
                     } else {
@@ -23405,15 +24363,22 @@ impl WirefinApp {
                             .items_center()
                             .rounded(tokens::RADIUS_MD)
                             .border_1()
-                            .border_color(border)
-                            .bg(card_bg)
+                            .border_color(if is_sel { pal.primary } else { border })
+                            .bg(if is_sel { active_bg } else { card_bg })
                             .cursor_pointer()
                             .hover(|s| s.bg(pal.surface_hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.ssh_iface_input.update(cx, |inp, cx| {
                                     inp.set_value(rname.clone(), window, cx);
                                 });
-                                this.start_remote_ssh_capture(Some(rname.clone()), cx);
+                                if let Some(active_id) = this.active_capture_slot
+                                    && let Some(slot) =
+                                        this.remote_slots.iter_mut().find(|s| s.id == active_id)
+                                {
+                                    slot.iface = rname.clone();
+                                    slot.enabled = true;
+                                }
+                                cx.notify();
                             }))
                             .child(
                                 h_flex()
@@ -23429,6 +24394,7 @@ impl WirefinApp {
                                             .font_family(mono.clone())
                                             .text_size(tokens::FONT_COMPACT)
                                             .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.fg)
                                             .child(SharedString::from(rlabel)),
                                     ),
                             )
@@ -23453,6 +24419,40 @@ impl WirefinApp {
                                             .items_center()
                                             .justify_center()
                                             .font_family(mono.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("ssh-remote-iface-go", ri))
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(tokens::RADIUS_SM)
+                                            .border_1()
+                                            .border_color(pal.green_bd)
+                                            .bg(pal.green_bg)
+                                            .text_color(pal.green)
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(pal.green))
+                                            .tooltip(move |window, cx| {
+                                                wf_help_tooltip(single_local_tip, pal, window, cx)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.ssh_iface_input.update(cx, |inp, cx| {
+                                                        inp.set_value(rname_go.clone(), window, cx);
+                                                    });
+                                                    this.start_remote_ssh_capture(
+                                                        Some(rname_go.clone()),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(wf_icon(IconName::Play, tokens::ICON_XS)),
                                     ),
                             ),
                     );
@@ -23462,53 +24462,263 @@ impl WirefinApp {
             }
         }
 
-        let ssh_footer = modal_footer_bar(pal)
+        let local_editor = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .child(
                 h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2()
                     .gap(tokens::SPACE_3)
+                    .justify_between()
                     .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(card_bg)
                     .child(
                         h_flex()
-                            .id("ssh-toggle-excl")
-                            .gap(tokens::SPACE_1_5)
-                            .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ssh_exclude_self = !this.ssh_exclude_self;
-                                cx.notify();
-                            }))
-                            .child(status_dot(if self.ssh_exclude_self { ok } else { muted }))
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_start()
                             .child(
                                 div()
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .text_color(if self.ssh_exclude_self { pal.fg } else { muted })
-                                    .child(self.t("ssh.exclude_self")),
+                                    .mt(px(5.))
+                                    .flex_shrink_0()
+                                    .child(status_dot(if self.capture_perm.is_ready() {
+                                        ok
+                                    } else {
+                                        pal.amber
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(muted)
+                                    .child(if self.capture_perm.is_ready() {
+                                        format!(
+                                            "{} ({})",
+                                            self.t("capture.local_ready"),
+                                            local_summary
+                                        )
+                                    } else if self.update_status.contains("ChmodBPF")
+                                        || self.update_status.contains(crate::i18n::tr("授权"))
+                                        || self.update_status.contains("BPF")
+                                    {
+                                        self.update_status.clone()
+                                    } else {
+                                        self.capture_perm
+                                            .hint()
+                                            .unwrap_or(crate::i18n::tr(
+                                                "未检测到 BPF 抓包权限，请先授权后再抓包",
+                                            ))
+                                            .to_string()
+                                    }),
                             ),
                     )
                     .child(
                         h_flex()
-                            .id("ssh-toggle-cfg")
-                            .gap(tokens::SPACE_1_5)
+                            .flex_shrink_0()
+                            .gap_1()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ssh_use_config = !this.ssh_use_config;
-                                cx.notify();
-                            }))
-                            .child(status_dot(if self.ssh_use_config { ok } else { muted }))
+                            .when(
+                                cfg!(target_os = "macos") && !self.capture_perm.is_ready(),
+                                |this| {
+                                    this.child(
+                                        action_btn_primary(
+                                            "iface-grant-bpf",
+                                            crate::i18n::tr("授权 BPF"),
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            #[cfg(target_os = "macos")]
+                                            {
+                                                match wirefin_capture::request_bpf_permission_persistent() {
+                                                    Ok(()) => {
+                                                        this.capture_perm =
+                                                            check_capture_permission();
+                                                        this.update_status = if this
+                                                            .capture_perm
+                                                            .is_ready()
+                                                        {
+                                                            crate::i18n::tr("BPF 抓包权限已就绪")
+                                                                .to_string()
+                                                        } else {
+                                                            crate::i18n::tr("已安装 ChmodBPF；请重启应用/终端（或注销重登）使 access_bpf 组生效").to_string()
+                                                        };
+                                                    }
+                                                    Err(err) => {
+                                                        this.update_status = err;
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                },
+                            )
+                            .when(
+                                cfg!(target_os = "windows") && !self.capture_perm.is_ready(),
+                                |this| {
+                                    this.child(
+                                        action_btn_primary(
+                                            "iface-download-npcap",
+                                            crate::i18n::tr("下载 Npcap"),
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(cx.listener(|_this, _, _window, cx| {
+                                            cx.open_url("https://npcap.com/#download");
+                                        })),
+                                    )
+                                },
+                            )
                             .child(
-                                div()
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .text_color(if self.ssh_use_config { pal.fg } else { muted })
-                                    .child(self.t("ssh.use_config")),
+                                action_btn_ghost(
+                                    "iface-refresh-btn",
+                                    crate::i18n::tr("刷新"),
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.refresh_capture_probe(cx);
+                                })),
                             ),
                     ),
             )
             .child(
-                h_flex()
-                    .gap(tokens::SPACE_2)
-                    .items_center()
+                v_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(pal.surface)
                     .child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .child(crate::i18n::tr(
+                                "BPF 捕获过滤器（libpcap 语法，开始抓包时生效）",
+                            )),
+                    )
+                    .child(wf_input(&self.bpf_filter_input))
+                    .child(
+                        h_flex().gap_1().flex_wrap().children(
+                            [
+                                (crate::i18n::tr("默认"), "not port 5353"),
+                                ("HTTP/S", "tcp port 80 or tcp port 443"),
+                                (crate::i18n::tr("仅 TCP"), "tcp"),
+                                (crate::i18n::tr("仅 DNS"), "port 53"),
+                                ("SIP", "port 5060 or port 5061"),
+                                (crate::i18n::tr("清空"), ""),
+                            ]
+                            .into_iter()
+                            .map(|(lbl, expr)| {
+                                div()
+                                    .id(SharedString::from(format!("bpf-preset-{lbl}")))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(tokens::RADIUS_SM)
+                                    .border_1()
+                                    .border_color(border)
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.bpf_filter = expr.to_string();
+                                            this.bpf_filter_input.update(cx, |inp, cx| {
+                                                inp.set_value(expr, window, cx);
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(lbl)
+                            }),
+                        ),
+                    ),
+            )
+            .child(local_iface_list);
+
+        // ---- Unified Modal Footer ----
+        let mut summary_row = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(tokens::SPACE_1_5)
+            .items_center()
+            .overflow_hidden();
+
+        if enabled_items.is_empty() {
+            summary_row = summary_row.child(
+                div()
+                    .truncate()
+                    .text_size(tokens::FONT_CAPTION)
+                    .text_color(muted)
+                    .child(self.t("capture.footer.none_selected")),
+            );
+        } else {
+            let max_chips = 3usize;
+            for (lbl, cidx) in enabled_items.iter().take(max_chips) {
+                let (fg, bg, bd) = match cidx {
+                    Some(i) => node_badge_colors(*i, dark),
+                    None => (pal.green, pal.green_bg, pal.green_bd),
+                };
+                summary_row = summary_row.child(
+                    h_flex()
+                        .max_w(px(148.))
+                        .h(px(22.))
+                        .px(tokens::SPACE_1_5)
+                        .gap(tokens::SPACE_1)
+                        .items_center()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(bd)
+                        .bg(bg)
+                        .child(status_dot(fg))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(fg)
+                                .child(SharedString::from(lbl.clone())),
+                        ),
+                );
+            }
+            if enabled_items.len() > max_chips {
+                let rest = enabled_items.len() - max_chips;
+                summary_row =
+                    summary_row.child(pill_badge(format!("+{rest}"), muted, pal.surface, border));
+            }
+        }
+
+        let start_lbl: SharedString = if enabled_count >= 2 {
+            SharedString::from(
+                self.t("capture.btn.start_multi")
+                    .replace("{n}", &enabled_count.to_string()),
+            )
+        } else {
+            SharedString::from(self.t("ssh.btn.start"))
+        };
+
+        let unified_footer = modal_footer_bar(pal).child(summary_row).child(
+            h_flex()
+                .flex_shrink_0()
+                .gap(tokens::SPACE_2)
+                .items_center()
+                .when(is_remote_editing, |row| {
+                    row.child(
                         action_btn_ghost("ssh-save-host-btn", self.t("ssh.save_host"), pal)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_current_ssh_host(cx);
@@ -23531,38 +24741,43 @@ impl WirefinApp {
                             }))
                         }),
                     )
-                    .child({
-                        let multi_n = self
-                            .app_settings
-                            .saved_ssh_hosts
-                            .iter()
-                            .filter(|h| self.ssh_multi_selected.contains(&h.label))
-                            .count();
-                        let start_lbl: SharedString = if multi_n >= 2 {
-                            SharedString::from(
-                                self.t("ssh.btn.start_multi")
-                                    .replace("{n}", &multi_n.to_string()),
-                            )
-                        } else {
-                            SharedString::from(self.t("ssh.btn.start"))
-                        };
-                        action_btn_primary("ssh-start-btn", start_lbl, false, pal).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if multi_n >= 2 {
-                                    this.start_multi_remote_ssh_capture(cx);
-                                } else {
-                                    this.start_remote_ssh_capture(None, cx);
-                                }
-                            }),
-                        )
-                    }),
-            );
+                })
+                .child(
+                    action_btn_primary("capture-start-btn", start_lbl, false, pal).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.start_selected_channels_capture(window, cx);
+                        }),
+                    ),
+                ),
+        );
 
-        // Keep identical Compact dimensions across Local and Remote SSH tabs so switching
-        // tabs never causes the modal window to resize or jump.
-        let card_shell = modal_card("iface-picker-card", ModalTier::Compact, pal);
+        let header_badge = if enabled_count >= 2 {
+            pill_badge(
+                self.t("capture.modal.channels_badge")
+                    .replace("{n}", &enabled_count.to_string()),
+                pal.primary,
+                pal.primary_bg,
+                pal.primary_bd,
+            )
+        } else if enabled_count == 1 {
+            pill_badge(
+                self.t("capture.modal.channel_single"),
+                pal.muted,
+                pal.surface,
+                border,
+            )
+        } else {
+            pill_badge(
+                self.t("capture.modal.channel_none"),
+                pal.amber,
+                pal.amber_bg,
+                pal.amber_bd,
+            )
+        };
 
-        modal_overlay("iface-picker-overlay", cx.theme().mode.is_dark())
+        let card_shell = modal_card("iface-picker-card", ModalTier::Standard, pal);
+
+        modal_overlay("iface-picker-overlay", dark)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -23581,45 +24796,13 @@ impl WirefinApp {
                                     .min_w_0()
                                     .gap(tokens::SPACE_2)
                                     .items_center()
-                                    .child(
-                                        segmented_track(pal)
-                                            .child(
-                                                segmented_item(
-                                                    "iface-tab-local",
-                                                    self.t("ssh.tab.local"),
-                                                    !is_ssh_tab,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.iface_picker_tab = "local";
-                                                    this.refresh_capture_probe(cx);
-                                                })),
-                                            )
-                                            .child(
-                                                segmented_item(
-                                                    "iface-tab-ssh",
-                                                    self.t("ssh.tab.remote"),
-                                                    is_ssh_tab,
-                                                    pal,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.iface_picker_tab = "ssh";
-                                                    cx.notify();
-                                                })),
-                                            ),
-                                    )
-                                    .when(!summary_text.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_family(mono.clone())
-                                                .text_size(tokens::FONT_CAPTION)
-                                                .text_color(pal.muted)
-                                                .child(SharedString::from(summary_text)),
-                                        )
-                                    }),
+                                    .child(wf_icon_colored(
+                                        IconName::Layers,
+                                        tokens::ICON_MD,
+                                        pal.primary,
+                                    ))
+                                    .child(modal_title(self.t("capture.modal.title"), pal))
+                                    .child(header_badge),
                             )
                             .child(modal_close_btn("iface-picker-close", pal).on_mouse_down(
                                 MouseButton::Left,
@@ -23630,187 +24813,25 @@ impl WirefinApp {
                                 }),
                             )),
                     )
-                    .when(is_ssh_tab, |card| card.child(ssh_body).child(ssh_footer))
-                    .when(!is_ssh_tab, |card| {
-                        card.child(
+                    .child(
                         h_flex()
+                            .flex_1()
+                            .min_h_0()
                             .w_full()
-                            .px_4()
-                            .py_2()
-                            .gap(tokens::SPACE_3)
-                            .justify_between()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(border)
-                            .bg(card_bg)
+                            .overflow_hidden()
+                            .child(sidebar)
                             .child(
-                                h_flex()
+                                v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_2()
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .mt(px(5.))
-                                            .flex_shrink_0()
-                                            .child(status_dot(if self.capture_perm.is_ready() {
-                                                ok
-                                            } else {
-                                                pal.amber
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(tokens::FONT_COMPACT)
-                                            .text_color(muted)
-                                            .child(if self.capture_perm.is_ready() {
-                                                crate::i18n::tr(
-                                                    "抓包权限已就绪，点击下方网卡立即开始抓包",
-                                                )
-                                                .to_string()
-                                            } else if self.update_status.contains("ChmodBPF")
-                                                || self
-                                                    .update_status
-                                                    .contains(crate::i18n::tr("授权"))
-                                                || self.update_status.contains("BPF")
-                                            {
-                                                self.update_status.clone()
-                                            } else {
-                                                self.capture_perm
-                                                    .hint()
-                                                    .unwrap_or(crate::i18n::tr(
-                                                        "未检测到 BPF 抓包权限，请先授权后再抓包",
-                                                    ))
-                                                    .to_string()
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .items_center()
-                                    .when(cfg!(target_os = "macos") && !self.capture_perm.is_ready(), |this| {
-                                        this.child(
-                                            action_btn_primary(
-                                                "iface-grant-bpf",
-                                                crate::i18n::tr("授权 BPF"),
-                                                false,
-                                                pal,
-                                            )
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                #[cfg(target_os = "macos")]
-                                                {
-                                                    match wirefin_capture::request_bpf_permission_persistent() {
-                                                        Ok(()) => {
-                                                            this.capture_perm = check_capture_permission();
-                                                            this.update_status = if this.capture_perm.is_ready() {
-                                                                crate::i18n::tr("BPF 抓包权限已就绪").to_string()
-                                                            } else {
-                                                                crate::i18n::tr("已安装 ChmodBPF；请重启应用/终端（或注销重登）使 access_bpf 组生效").to_string()
-                                                            };
-                                                        }
-                                                        Err(err) => {
-                                                            this.update_status = err;
-                                                        }
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                        )
-                                    })
-                                    .when(cfg!(target_os = "windows") && !self.capture_perm.is_ready(), |this| {
-                                        this.child(
-                                            action_btn_primary(
-                                                "iface-download-npcap",
-                                                crate::i18n::tr("下载 Npcap"),
-                                                false,
-                                                pal,
-                                            )
-                                            .on_click(cx.listener(|_this, _, _window, cx| {
-                                                cx.open_url("https://npcap.com/#download");
-                                            })),
-                                        )
-                                    })
-                                    .child(
-                                        action_btn_ghost(
-                                            "iface-refresh-btn",
-                                            crate::i18n::tr("刷新"),
-                                            pal,
-                                        )
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.refresh_capture_probe(cx);
-                                        })),
-                                    ),
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .bg(pal.workspace)
+                                    .when(is_remote_editing, |pane| pane.child(ssh_body))
+                                    .when(!is_remote_editing, |pane| pane.child(local_editor)),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .px_4()
-                            .py_2()
-                            .gap_1()
-                            .border_b_1()
-                            .border_color(border)
-                            .bg(pal.surface)
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(muted)
-                                            .child(crate::i18n::tr("BPF 捕获过滤器（libpcap 语法，开始抓包时生效）")),
-                                    ),
-                            )
-                            .child(wf_input(&self.bpf_filter_input))
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .flex_wrap()
-                                    .children(
-                                        [
-                                            (crate::i18n::tr("默认"), "not port 5353"),
-                                            ("HTTP/S", "tcp port 80 or tcp port 443"),
-                                            (crate::i18n::tr("仅 TCP"), "tcp"),
-                                            (crate::i18n::tr("仅 DNS"), "port 53"),
-                                            ("SIP", "port 5060 or port 5061"),
-                                            (crate::i18n::tr("清空"), ""),
-                                        ]
-                                        .into_iter()
-                                        .map(|(lbl, expr)| {
-                                            div()
-                                                .id(SharedString::from(format!("bpf-preset-{lbl}")))
-                                                .px(px(6.))
-                                                .py(px(2.))
-                                                .rounded(tokens::RADIUS_SM)
-                                                .border_1()
-                                                .border_color(border)
-                                                .text_size(tokens::FONT_MICRO)
-                                                .text_color(muted)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.bpf_filter = expr.to_string();
-                                                        this.bpf_filter_input.update(cx, |inp, cx| {
-                                                            inp.set_value(expr, window, cx);
-                                                        });
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(lbl)
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .child(list)
-                    }),
+                    .child(unified_footer),
             )
     }
 
@@ -27579,7 +28600,7 @@ impl WirefinApp {
                             let is_ssh = self
                                 .active_capture_label
                                 .as_deref()
-                                .is_some_and(|l| l.starts_with("SSH"));
+                                .is_some_and(|l| l.contains("SSH"));
                             let rate_bps = self.capture_bytes_per_sec;
                             let rate_str = format_traffic_rate(rate_bps);
                             let mbps_str = format_traffic_mbps(rate_bps);
@@ -28258,7 +29279,8 @@ impl WirefinApp {
     }
 
     fn render_empty_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = ui_palette(cx.theme().mode.is_dark());
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
 
         let mut quick_ifaces: Vec<&InterfaceInfo> = self
@@ -28291,12 +29313,11 @@ impl WirefinApp {
                     .bg(pal.surface)
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected_iface = name.clone();
                         this.capture_perm = check_capture_permission();
                         if !this.capture_perm.is_ready() {
-                            this.iface_picker_open = true;
-                            cx.notify();
+                            this.open_capture_modal_local(window, cx);
                         } else {
                             this.start_live_capture(cx);
                         }
@@ -28362,6 +29383,135 @@ impl WirefinApp {
             );
         }
 
+        let configured_remotes: Vec<String> = self
+            .remote_slots
+            .iter()
+            .filter(|s| !s.host.trim().is_empty())
+            .map(|s| s.display_label())
+            .collect();
+
+        let multi_channel_card = v_flex()
+            .id("welcome-multi-channel-card")
+            .w_full()
+            .px(tokens::SPACE_3)
+            .py(tokens::SPACE_3)
+            .gap(tokens::SPACE_2)
+            .rounded(tokens::RADIUS_LG)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.surface)
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.surface_hover).border_color(pal.primary_bd))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_capture_modal_multi(window, cx);
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(tokens::SPACE_2)
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .child(wf_icon_colored(
+                                IconName::Layers,
+                                tokens::ICON_SM,
+                                pal.primary,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(self.t("welcome.multi.title")),
+                            )
+                            .child(pill_badge(
+                                self.t("welcome.multi.badge"),
+                                pal.primary,
+                                pal.primary_bg,
+                                pal.primary_bd,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.primary)
+                            .child(self.t("welcome.multi.action")),
+                    ),
+            )
+            .when(configured_remotes.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(tokens::FONT_CAPTION)
+                        .text_color(pal.muted)
+                        .whitespace_normal()
+                        .child(self.t("welcome.multi.desc")),
+                )
+            })
+            .when(!configured_remotes.is_empty(), |card| {
+                let mut pills = h_flex().gap(tokens::SPACE_1_5).flex_wrap().items_center();
+                pills = pills.child(
+                    h_flex()
+                        .h(px(22.))
+                        .px(tokens::SPACE_1_5)
+                        .gap(tokens::SPACE_1)
+                        .items_center()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.green_bd)
+                        .bg(pal.green_bg)
+                        .child(status_dot(pal.green))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.green)
+                                .child(SharedString::from(format!(
+                                    "local ({})",
+                                    self.selected_iface_display()
+                                ))),
+                        ),
+                );
+                for lbl in configured_remotes.iter().take(3) {
+                    let (nfg, nbg, nbd) = node_badge_colors(node_color_index(lbl), dark);
+                    pills = pills.child(
+                        h_flex()
+                            .max_w(px(160.))
+                            .h(px(22.))
+                            .px(tokens::SPACE_1_5)
+                            .gap(tokens::SPACE_1)
+                            .items_center()
+                            .rounded(tokens::RADIUS_SM)
+                            .border_1()
+                            .border_color(nbd)
+                            .bg(nbg)
+                            .child(status_dot(nfg))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(nfg)
+                                    .child(SharedString::from(lbl.clone())),
+                            ),
+                    );
+                }
+                if configured_remotes.len() > 3 {
+                    pills = pills.child(pill_badge(
+                        format!("+{}", configured_remotes.len() - 3),
+                        pal.muted,
+                        pal.shell,
+                        pal.border,
+                    ));
+                }
+                card.child(pills)
+            });
+
         v_flex()
             .id("empty-workspace")
             .flex_1()
@@ -28374,7 +29524,7 @@ impl WirefinApp {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(520.))
+                    .max_w(px(580.))
                     .gap_5()
                     .child(
                         v_flex()
@@ -28392,7 +29542,7 @@ impl WirefinApp {
                                 px(48.),
                                 px(32.),
                                 tokens::SPACE_3,
-                                cx.theme().mode.is_dark(),
+                                dark,
                             )))
                             .child(
                                 div()
@@ -28412,6 +29562,8 @@ impl WirefinApp {
                                     .mt_2()
                                     .gap(tokens::SPACE_3)
                                     .items_center()
+                                    .flex_wrap()
+                                    .justify_center()
                                     .child(
                                         h_flex()
                                             .id("empty-start-capture")
@@ -28440,6 +29592,28 @@ impl WirefinApp {
                                     )
                                     .child(
                                         h_flex()
+                                            .id("empty-remote-ssh")
+                                            .h(tokens::CONTROL_H_MD)
+                                            .px(tokens::SPACE_3)
+                                            .items_center()
+                                            .gap(tokens::SPACE_1_5)
+                                            .rounded(tokens::RADIUS_MD)
+                                            .border_1()
+                                            .border_color(pal.primary_bd)
+                                            .bg(pal.primary_bg)
+                                            .cursor_pointer()
+                                            .text_size(tokens::FONT_BODY)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.primary)
+                                            .hover(|s| s.border_color(pal.primary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_capture_modal_remote(window, cx);
+                                            }))
+                                            .child(wf_icon(IconName::Layers, tokens::ICON_SM))
+                                            .child(self.t("welcome.multi_remote")),
+                                    )
+                                    .child(
+                                        h_flex()
                                             .id("empty-open-file")
                                             .h(tokens::CONTROL_H_MD)
                                             .px(tokens::SPACE_3)
@@ -28462,33 +29636,6 @@ impl WirefinApp {
                                             }))
                                             .child(wf_icon(IconName::FolderOpen, tokens::ICON_SM))
                                             .child(self.t("welcome.open_file")),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .id("empty-remote-ssh")
-                                            .h(tokens::CONTROL_H_MD)
-                                            .px(tokens::SPACE_3)
-                                            .items_center()
-                                            .gap(tokens::SPACE_1_5)
-                                            .rounded(tokens::RADIUS_MD)
-                                            .border_1()
-                                            .border_color(pal.border)
-                                            .bg(pal.surface)
-                                            .cursor_pointer()
-                                            .text_size(tokens::FONT_BODY)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.fg)
-                                            .hover(|s| {
-                                                s.bg(pal.surface_hover)
-                                                    .border_color(pal.border_strong)
-                                            })
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.iface_picker_tab = "ssh";
-                                                this.iface_picker_open = true;
-                                                cx.notify();
-                                            }))
-                                            .child(wf_icon(IconName::Globe, tokens::ICON_SM))
-                                            .child(self.t("welcome.remote_ssh")),
                                     ),
                             ),
                     )
@@ -28512,15 +29659,15 @@ impl WirefinApp {
                                             .text_size(tokens::FONT_COMPACT)
                                             .text_color(pal.brand)
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.iface_picker_open = true;
-                                                this.refresh_capture_probe(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_capture_modal_local(window, cx);
                                             }))
                                             .child(self.t("welcome.all_ifaces")),
                                     ),
                             )
                             .child(iface_list),
-                    ),
+                    )
+                    .child(multi_channel_card),
             )
     }
 }
