@@ -92,7 +92,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake dpkg \
+            pkg-config cmake dpkg clang \
             libpcap-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
@@ -110,6 +110,19 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p wirefin-cli -p wirefin-desktop
+
+      - name: Build Linux eBPF TLS probe (wirefin-ebpf + CO-RE BPF object)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p wirefin-ebpf
+          TARGET_ARCH_DEF="__TARGET_ARCH_x86"
+          if [[ "${{ matrix.deb_arch }}" == "arm64" ]]; then
+            TARGET_ARCH_DEF="__TARGET_ARCH_arm64"
+          fi
+          mkdir -p target/ebpf
+          clang -O2 -g -target bpf -D"${TARGET_ARCH_DEF}" \
+            -c crates/wirefin-ebpf/ebpf/wirefin_tls.bpf.c \
+            -o target/ebpf/wirefin_tls.bpf.o
 
       - name: Package Windows setup.exe installer & portable zip
         if: runner.os == 'Windows'
@@ -165,6 +178,8 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/wirefin" dist/
           cp "target/${{ matrix.target }}/release/wirefin-desktop" dist/
+          cp "target/${{ matrix.target }}/release/wirefin-ebpf" dist/
+          cp target/ebpf/wirefin_tls.bpf.o dist/
           cp scripts/install-mcp.sh dist/
           cp packaging/linux/wirefin.desktop dist/
           cp assets/brand/wirefin-icon-ui-512.png dist/wirefin.png

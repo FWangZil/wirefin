@@ -12,13 +12,14 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use wirefin_analyzer::{
     analyze_packets, build_demo_packets, format_flow_report, read_capture_with_secrets,
-    write_pcapng,
+    write_pcapng, write_pcapng_with_dsb,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
 use wirefin_capture::{
-    OpenSshCliTransport, RemoteCaptureConfig, RemotePacketSource, RemotePrivilegeMode,
-    SshRuntimeAuth, SshTargetConfig, check_capture_permission, probe_remote_host,
+    EbpfTlsStack, OpenSshCliTransport, RemoteCaptureConfig, RemoteEbpfConfig, RemotePacketSource,
+    RemotePrivilegeMode, SshRuntimeAuth, SshTargetConfig, check_capture_permission,
+    discover_local_ebpf_probe, probe_remote_host,
 };
 use wirefin_core::{
     LogLevel, Severity, audit_event, audit_log_path, init_default_logger, log_dir_path,
@@ -238,6 +239,27 @@ enum Commands {
         /// 远端 SSH 抓包时不自动排除当前 SSH 连接（谨慎使用，易产生回声流量）
         #[arg(long)]
         no_exclude_ssh: bool,
+        /// 启用远端 Linux eBPF uprobe 无密钥解密 HTTPS（默认关闭，仅在显式开启时启用并按需注入 /dev/shm）
+        #[arg(long)]
+        ebpf_tls: bool,
+        /// eBPF 解密目标进程（PID 或进程名，如 nginx / 1234；留空自动扫描 OpenSSL/Go 进程）
+        #[arg(long)]
+        ebpf_target: Option<String>,
+        /// eBPF 目标 TLS 栈：auto | openssl | go
+        #[arg(long, default_value = "auto")]
+        ebpf_stack: String,
+        /// eBPF 自动熔断超时秒数（30–3600，默认 300s，超时自动卸载 uprobe）
+        #[arg(long, default_value_t = 300)]
+        ebpf_timeout: u32,
+        /// 可选：本地 wirefin-ebpf Linux 探针二进制路径（用于向远端 /dev/shm 临时注入）
+        #[arg(long)]
+        ebpf_probe: Option<PathBuf>,
+        /// 禁用向远端 /dev/shm 自动临时注入探针（仅复用远端已安装的 wirefin-ebpf / ecapture）
+        #[arg(long)]
+        ebpf_no_inject: bool,
+        /// 导出 --out .pcapng 时将本次 eBPF 提取的 TLS 密钥嵌入 DSB 块（默认关闭，防密钥随文件外泄）
+        #[arg(long)]
+        embed_keylog: bool,
     },
     /// 启动 headless MCP Server（支持免启动 stdio 与仅回环 HTTP 双模式，暴露 18 个深度取证与无头抓包工具），或安装/管理本机客户端配置。
     Mcp {
@@ -448,8 +470,23 @@ fn main() {
             snaplen,
             max_packets,
             no_exclude_ssh,
+            ebpf_tls,
+            ebpf_target,
+            ebpf_stack,
+            ebpf_timeout,
+            ebpf_probe,
+            ebpf_no_inject,
+            embed_keylog,
         } => {
             if let Some(ssh_spec) = ssh.as_deref() {
+                let ebpf_cfg = RemoteEbpfConfig {
+                    enabled: ebpf_tls,
+                    target_proc: ebpf_target.unwrap_or_default(),
+                    stack: EbpfTlsStack::from_str_lossy(&ebpf_stack),
+                    timeout_secs: ebpf_timeout,
+                    auto_inject: !ebpf_no_inject,
+                    local_probe_override: ebpf_probe,
+                };
                 run_remote_ssh_capture(
                     ssh_spec,
                     ssh_port,
@@ -467,6 +504,8 @@ fn main() {
                         RemotePrivilegeMode::Auto
                     },
                     !no_exclude_ssh,
+                    ebpf_cfg,
+                    embed_keylog,
                     out.as_ref(),
                 )
             } else {
@@ -989,12 +1028,14 @@ fn run_interfaces(
         } else {
             "non-root (needs CAP_NET_RAW or sudo)"
         };
+        let local_ebpf_ready = discover_local_ebpf_probe(&probe.ebpf.arch, None).is_some();
         eprintln!(
-            "Remote host: {} ({}) | tool={} | privilege={}",
+            "Remote host: {} ({}) | tool={} | privilege={} | ebpf={}",
             probe.hostname,
             probe.os_hint,
             probe.capture_tool.as_deref().unwrap_or("missing tcpdump"),
-            priv_note
+            priv_note,
+            probe.ebpf.readiness_summary(local_ebpf_ready),
         );
         probe.interfaces
     } else {
@@ -1044,10 +1085,16 @@ fn run_remote_ssh_capture(
     max_packets: Option<u64>,
     privilege_mode: RemotePrivilegeMode,
     exclude_ssh_session: bool,
+    ebpf_tls: RemoteEbpfConfig,
+    embed_keylog: bool,
     out: Option<&PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let target = build_cli_ssh_target(ssh_spec, ssh_port, ssh_key, ssh_jump, use_ssh_config);
     let label = target.effective_label();
+    let ebpf_enabled = ebpf_tls.enabled;
+    let ebpf_stack_str = ebpf_tls.stack.as_str().to_string();
+    let ebpf_target_str = ebpf_tls.target_proc.clone();
+    let ebpf_timeout_str = ebpf_tls.effective_timeout_secs().to_string();
     let cfg = RemoteCaptureConfig {
         target,
         iface: iface.to_string(),
@@ -1056,6 +1103,7 @@ fn run_remote_ssh_capture(
         max_packets,
         privilege_mode,
         exclude_ssh_session,
+        ebpf_tls,
     };
     let auth = cli_ssh_auth_from_env();
     let transport = Arc::new(OpenSshCliTransport::new());
@@ -1072,20 +1120,43 @@ fn run_remote_ssh_capture(
                 "has_jump",
                 if ssh_jump.is_some() { "true" } else { "false" },
             ),
+            ("ebpf_tls", if ebpf_enabled { "true" } else { "false" }),
         ],
     );
+    if ebpf_enabled {
+        audit_event(
+            "capture.ssh.ebpf.start",
+            LogLevel::Info,
+            &format!("CLI enabled eBPF TLS decryption on {label} ({iface})"),
+            &[
+                ("host", &label),
+                ("stack", &ebpf_stack_str),
+                ("target_proc", &ebpf_target_str),
+                ("timeout_secs", &ebpf_timeout_str),
+            ],
+        );
+    }
     let mut source = RemotePacketSource::new(transport, cfg, auth);
     source.start()?;
+    let engine_note = source
+        .active_ebpf_engine()
+        .map(|e| format!(", ebpf={}", e.label()))
+        .unwrap_or_default();
     eprintln!(
-        "Capturing remotely over SSH on {label} ({iface}) for {}s (snaplen={snaplen}B, exclude_ssh={exclude_ssh_session})...",
+        "Capturing remotely over SSH on {label} ({iface}) for {}s (snaplen={snaplen}B, exclude_ssh={exclude_ssh_session}{engine_note})...",
         duration_secs.max(1)
     );
 
     let deadline = Instant::now() + Duration::from_secs(duration_secs.max(1));
     let mut packets = Vec::new();
+    let mut keylog_lines = Vec::new();
     let mut capture_error: Option<String> = None;
     while Instant::now() < deadline {
         let batch = source.poll_batch(256);
+        let new_keys = source.poll_keylog_lines();
+        if !new_keys.is_empty() {
+            keylog_lines.extend(new_keys);
+        }
         let was_empty = batch.is_empty();
         if !was_empty {
             packets.extend(batch);
@@ -1112,6 +1183,7 @@ fn run_remote_ssh_capture(
             CaptureStatus::Stopped | CaptureStatus::Idle => break,
         }
     }
+    keylog_lines.extend(source.poll_keylog_lines());
     source.stop();
 
     if let Some(err) = capture_error {
@@ -1127,6 +1199,17 @@ fn run_remote_ssh_capture(
         eprintln!("Warning: remote capture stopped early on '{label}:{iface}': {err}");
     }
 
+    if ebpf_enabled {
+        audit_event(
+            "capture.ssh.ebpf.stop",
+            LogLevel::Info,
+            &format!("CLI stopped eBPF TLS decryption on {label} ({iface})"),
+            &[
+                ("host", &label),
+                ("keys_extracted", &keylog_lines.len().to_string()),
+            ],
+        );
+    }
     audit_event(
         "capture.ssh.stop",
         LogLevel::Info,
@@ -1135,14 +1218,29 @@ fn run_remote_ssh_capture(
             ("host", &label),
             ("iface", iface),
             ("packets", &packets.len().to_string()),
+            ("ebpf_keys", &keylog_lines.len().to_string()),
         ],
     );
-    eprintln!(
-        "Captured {} remote packets from {label}:{iface}.",
-        packets.len()
-    );
+    if ebpf_enabled {
+        eprintln!(
+            "Captured {} remote packets from {label}:{iface} (eBPF extracted {} TLS keylog entries).",
+            packets.len(),
+            keylog_lines.len()
+        );
+    } else {
+        eprintln!(
+            "Captured {} remote packets from {label}:{iface}.",
+            packets.len()
+        );
+    }
     if let Some(path) = out {
-        let bytes = write_pcapng(&packets);
+        let embedded = embed_keylog && !keylog_lines.is_empty();
+        let bytes = if embedded {
+            let joined = keylog_lines.join("\n");
+            write_pcapng_with_dsb(&packets, Some(&joined))
+        } else {
+            write_pcapng(&packets)
+        };
         fs::write(path, bytes)?;
         let fname = path
             .file_name()
@@ -1150,15 +1248,27 @@ fn run_remote_ssh_capture(
             .unwrap_or("capture.pcapng");
         audit_event(
             "capture.file.export",
-            LogLevel::Info,
+            if embedded {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            },
             &format!("CLI exported remote capture to {fname}"),
             &[
                 ("file", fname),
                 ("packets", &packets.len().to_string()),
-                ("dsb_embedded", "false"),
+                ("dsb_embedded", if embedded { "true" } else { "false" }),
             ],
         );
-        eprintln!("Saved capture to {}", path.display());
+        eprintln!(
+            "Saved capture to {}{}",
+            path.display(),
+            if embedded {
+                " (with embedded TLS keylog DSB)"
+            } else {
+                ""
+            }
+        );
     }
     let flows = analyze_packets(&packets);
     print!("{}", format_flow_report(&flows));

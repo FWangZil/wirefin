@@ -3,6 +3,7 @@
 //! Uses strictly non-interactive `ssh -T` execution with optional ephemeral
 //! `SSH_ASKPASS` helpers (deleted immediately on drop; passwords never hit disk).
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -14,12 +15,12 @@ use std::time::{Duration, Instant};
 
 use wirefin_core::CoreError;
 
+use crate::ebpf_remote::StderrKeylogRouter;
 use crate::remote::{
     RemoteCaptureStream, RemoteExecTransport, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
     posix_shell_quote,
 };
 
-const STDERR_TAIL_CAP: usize = 4096;
 static ASKPASS_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Default `RemoteExecTransport` backed by the system `ssh` / `ssh.exe` binary.
@@ -266,20 +267,6 @@ impl Drop for EphemeralAskpass {
     }
 }
 
-fn append_stderr_tail(tail: &Arc<Mutex<String>>, chunk: &[u8]) {
-    if let Ok(mut s) = tail.lock() {
-        let text = String::from_utf8_lossy(chunk);
-        s.push_str(&text);
-        if s.len() > STDERR_TAIL_CAP {
-            let mut cut = s.len() - STDERR_TAIL_CAP;
-            while !s.is_char_boundary(cut) {
-                cut += 1;
-            }
-            s.drain(..cut);
-        }
-    }
-}
-
 impl RemoteExecTransport for OpenSshCliTransport {
     fn exec_once(
         &self,
@@ -412,21 +399,34 @@ impl RemoteExecTransport for OpenSshCliTransport {
             .ok_or_else(|| CoreError::InvalidPacket("ssh stdout pipe unavailable".to_string()))?;
         let stderr = child.stderr.take();
         let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let keylog_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let ebpf_status = Arc::new(Mutex::new(None));
 
         if let Some(mut err_pipe) = stderr {
             let tail_clone = Arc::clone(&stderr_tail);
+            let keylog_clone = Arc::clone(&keylog_queue);
+            let status_clone = Arc::clone(&ebpf_status);
             thread::Builder::new()
                 .name("wirefin-ssh-stderr".to_string())
                 .spawn(move || {
+                    let mut router = StderrKeylogRouter::new();
                     let mut buf = [0u8; 1024];
                     loop {
                         match err_pipe.read(&mut buf) {
                             Ok(0) => break,
-                            Ok(n) => append_stderr_tail(&tail_clone, &buf[..n]),
+                            Ok(n) => {
+                                router.push_chunk(
+                                    &buf[..n],
+                                    &tail_clone,
+                                    &keylog_clone,
+                                    &status_clone,
+                                );
+                            }
                             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         }
                     }
+                    router.flush(&tail_clone, &keylog_clone, &status_clone);
                 })
                 .ok();
         }
@@ -440,6 +440,8 @@ impl RemoteExecTransport for OpenSshCliTransport {
         Ok(RemoteCaptureStream {
             reader: Box::new(stdout),
             stderr_tail,
+            keylog_queue,
+            ebpf_status,
             stop_fn,
         })
     }

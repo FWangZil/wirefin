@@ -26,7 +26,10 @@ const PCAPNG_BOM_BE: [u8; 4] = [0x1a, 0x2b, 0x3c, 0x4d];
 const BLOCK_TYPE_IDB: u32 = 0x0000_0001;
 const BLOCK_TYPE_SPB: u32 = 0x0000_0003;
 const BLOCK_TYPE_EPB: u32 = 0x0000_0006;
+const BLOCK_TYPE_DSB: u32 = 0x0000_000a;
 const BLOCK_TYPE_SHB: u32 = 0x0a0d_0d0a;
+
+const DSB_SECRETS_TYPE_TLS_KEY_LOG: u32 = 0x544c_534b; // "TLSK"
 
 const IDB_OPT_IF_TSRESOL: u16 = 9;
 
@@ -136,6 +139,7 @@ pub struct StreamingPcapReader<R: Read> {
     next_id: u64,
     iface_label: Option<String>,
     format: StreamFormat,
+    pending_keylogs: Vec<String>,
 }
 
 impl<R: Read> StreamingPcapReader<R> {
@@ -146,7 +150,13 @@ impl<R: Read> StreamingPcapReader<R> {
             next_id: start_packet_id,
             iface_label,
             format: StreamFormat::Uninitialized,
+            pending_keylogs: Vec::new(),
         }
+    }
+
+    /// Drains any TLS keylog lines extracted from PCAPNG Decryption Secrets Blocks (DSB).
+    pub fn drain_keylog_secrets(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_keylogs)
     }
 
     /// Returns `true` once a valid PCAP or PCAPNG stream header has been parsed.
@@ -497,8 +507,33 @@ impl<R: Read> StreamingPcapReader<R> {
                         iface: self.iface_label.clone(),
                     }));
                 }
+                BLOCK_TYPE_DSB => {
+                    let mut body = vec![0u8; body_len];
+                    read_exact_required(&mut self.reader, &mut body)?;
+                    skip_bytes(&mut self.reader, 4)?; // trailing total length
+
+                    if body.len() >= 8 {
+                        let secrets_type = order.read_u32(&body[0..4]);
+                        let secrets_len = order.read_u32(&body[4..8]) as usize;
+                        if secrets_type == DSB_SECRETS_TYPE_TLS_KEY_LOG
+                            && 8 + secrets_len <= body.len()
+                        {
+                            let raw = String::from_utf8_lossy(&body[8..8 + secrets_len]);
+                            for line in raw.lines() {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty()
+                                    && !trimmed.starts_with('#')
+                                    && trimmed.split_whitespace().count() >= 3
+                                {
+                                    self.pending_keylogs.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 _ => {
-                    // ISB, NRB, DSB, custom blocks, etc.: cleanly skip body + trailing len.
+                    // ISB, NRB, custom blocks, etc.: cleanly skip body + trailing len.
                     skip_bytes(&mut self.reader, body_len + 4)?;
                 }
             }
@@ -780,6 +815,64 @@ mod tests {
     #[test]
     fn empty_stream_returns_clean_eof() {
         let mut reader = StreamingPcapReader::new(Cursor::new(Vec::<u8>::new()), 1, None);
+        assert!(reader.next_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn extracts_tls_keylogs_from_pcapng_dsb_block() {
+        let mut out = Vec::new();
+
+        // SHB (LE)
+        let mut shb = Vec::new();
+        shb.extend_from_slice(&PCAPNG_BOM_LE);
+        shb.extend_from_slice(&1u16.to_le_bytes());
+        shb.extend_from_slice(&0u16.to_le_bytes());
+        shb.extend_from_slice(&(-1i64).to_le_bytes());
+        push_block(&mut out, BLOCK_TYPE_SHB, &shb);
+
+        // IDB 0: Ethernet
+        let mut idb = Vec::new();
+        idb.extend_from_slice(&1u16.to_le_bytes());
+        idb.extend_from_slice(&0u16.to_le_bytes());
+        idb.extend_from_slice(&65535u32.to_le_bytes());
+        push_block(&mut out, BLOCK_TYPE_IDB, &idb);
+
+        // DSB with TLSK secrets (includes comment and blank line that should be ignored)
+        let keylog_text = b"# TLS keylog comment\n\nCLIENT_RANDOM aabb ccdd\nSERVER_HANDSHAKE_TRAFFIC_SECRET 1122 3344\n";
+        let mut dsb = Vec::new();
+        dsb.extend_from_slice(&DSB_SECRETS_TYPE_TLS_KEY_LOG.to_le_bytes());
+        dsb.extend_from_slice(&(keylog_text.len() as u32).to_le_bytes());
+        dsb.extend_from_slice(keylog_text);
+        let pad = (4 - (keylog_text.len() % 4)) % 4;
+        dsb.extend(std::iter::repeat_n(0u8, pad));
+        push_block(&mut out, BLOCK_TYPE_DSB, &dsb);
+
+        // EPB following DSB
+        let payload = b"tls";
+        let mut epb = Vec::new();
+        epb.extend_from_slice(&0u32.to_le_bytes());
+        epb.extend_from_slice(&0u32.to_le_bytes());
+        epb.extend_from_slice(&100u32.to_le_bytes());
+        epb.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        epb.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        epb.extend_from_slice(payload);
+        epb.push(0); // pad to 4 bytes
+        push_block(&mut out, BLOCK_TYPE_EPB, &epb);
+
+        let mut reader = StreamingPcapReader::new(Cursor::new(out), 1, Some("eth0".into()));
+        let pkt = reader.next_packet().unwrap().unwrap();
+        assert_eq!(pkt.id, PacketId(1));
+        assert_eq!(pkt.data.as_ref(), b"tls");
+
+        let secrets = reader.drain_keylog_secrets();
+        assert_eq!(
+            secrets,
+            vec![
+                "CLIENT_RANDOM aabb ccdd".to_string(),
+                "SERVER_HANDSHAKE_TRAFFIC_SECRET 1122 3344".to_string()
+            ]
+        );
+        assert!(reader.drain_keylog_secrets().is_empty());
         assert!(reader.next_packet().unwrap().is_none());
     }
 }

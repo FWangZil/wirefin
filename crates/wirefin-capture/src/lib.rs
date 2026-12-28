@@ -1,5 +1,6 @@
 //! Cross-platform packet capture abstraction, native live backends, replay source, and batch coalescing.
 
+pub mod ebpf_remote;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod macos;
 pub mod pcap_stream;
@@ -13,6 +14,10 @@ pub mod ssh_cli;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use ebpf_remote::{
+    EbpfEngineKind, EbpfTlsStack, RemoteEbpfCapability, RemoteEbpfConfig, StderrKeylogRouter,
+    default_local_ebpf_probe_hint, discover_local_ebpf_probe,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use macos::{LibpcapSource, list_live_interfaces};
 pub use pcap_stream::StreamingPcapReader;

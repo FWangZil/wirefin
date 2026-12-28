@@ -1,0 +1,20 @@
+[package]
+name = "wirefin-ebpf"
+version = "0.1.7"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+description = "Linux eBPF uprobe TLS key-extraction sidecar and offline ELF inspector for Wirefin"
+
+[lib]
+name = "wirefin_ebpf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wirefin-ebpf"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "allow"

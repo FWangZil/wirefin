@@ -1,0 +1,22 @@
+//! Wirefin Linux eBPF uprobe HTTPS key-extraction crate.
+//!
+//! Provides:
+//! - [`offsets`]: OpenSSL / BoringSSL struct offset profiles for x86_64 and aarch64.
+//! - [`elf_inspect`]: Pure-Rust ELF64 + Go `.gopclntab` parser for offline/online symbol lookup.
+//! - [`keylog`]: Ring-buffer wire-format decoder, NSS keylog formatter, and bounded deduplicator.
+//! - [`linux_runtime`]: Cross-platform runtime planning + Linux `/proc` scanner, BPF loader, and uprobe runner.
+
+pub mod elf_inspect;
+pub mod keylog;
+pub mod linux_runtime;
+pub mod offsets;
+
+pub use elf_inspect::{GoTlsElfProbe, OpenSslElfProbe, inspect_go_elf, inspect_openssl_elf};
+pub use keylog::{
+    KEYLOG_COMM_LEN, KEYLOG_EVENT_SIZE, KEYLOG_LABEL_MAX, KEYLOG_RANDOM_LEN, KEYLOG_SECRET_MAX,
+    KeyLogDeduplicator, KeyLogEvent, WIREFIN_EBPF_STATUS_PREFIX, WIREFIN_KEYLOG_PREFIX,
+};
+pub use linux_runtime::{
+    ProbeRuntimePlan, ProbeTarget, TargetStack, kernel_supports_ebpf_ringbuf, parse_kernel_release,
+};
+pub use offsets::{Arch, PROBE_CONFIG_SIZE, SslStructOffsets, resolve_openssl_offsets};

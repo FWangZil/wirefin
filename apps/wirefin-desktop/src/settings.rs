@@ -76,6 +76,14 @@ fn default_ssh_priv_mode() -> String {
     "auto".to_string()
 }
 
+fn default_ebpf_stack() -> String {
+    "auto".to_string()
+}
+
+fn default_ebpf_timeout_secs() -> u32 {
+    300
+}
+
 /// Saved remote SSH capture host profile (strictly metadata only; passwords are NEVER saved).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedSshHost {
@@ -103,6 +111,14 @@ pub struct SavedSshHost {
     pub last_iface: String,
     #[serde(default = "default_ssh_priv_mode")]
     pub privilege_mode: String,
+    #[serde(default)]
+    pub ebpf_enabled: bool,
+    #[serde(default)]
+    pub ebpf_target_proc: String,
+    #[serde(default = "default_ebpf_stack")]
+    pub ebpf_stack: String,
+    #[serde(default = "default_ebpf_timeout_secs")]
+    pub ebpf_timeout_secs: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +286,10 @@ mod tests {
                 use_ssh_config: true,
                 last_iface: "eth0".to_string(),
                 privilege_mode: "auto".to_string(),
+                ebpf_enabled: false,
+                ebpf_target_proc: String::new(),
+                ebpf_stack: "auto".to_string(),
+                ebpf_timeout_secs: 300,
             }],
             redact_pii: false,
         };

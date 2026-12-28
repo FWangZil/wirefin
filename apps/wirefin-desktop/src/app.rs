@@ -43,9 +43,10 @@ use wirefin_analyzer::{
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, CaptureStatus, DEFAULT_MAX_BATCH_SIZE, PacketSource};
 use wirefin_capture::{
-    InterfaceInfo, OpenSshCliTransport, PermissionState, RemoteCaptureConfig, RemotePacketSource,
-    RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
-    check_capture_permission, default_interfaces, probe_remote_host,
+    EbpfTlsStack, InterfaceInfo, OpenSshCliTransport, PermissionState, RemoteCaptureConfig,
+    RemoteEbpfConfig, RemotePacketSource, RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig,
+    SshRuntimeAuth, SshTargetConfig, check_capture_permission, default_interfaces,
+    discover_local_ebpf_probe, probe_remote_host,
 };
 use wirefin_core::{
     AppProto, AuditRecord, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId,
@@ -951,6 +952,8 @@ pub(crate) struct WirefinApp {
     capture_rollback: Option<CaptureRollbackSnapshot>,
     capture_stop: Arc<AtomicBool>,
     capture_packets: Arc<Mutex<Vec<RawPacket>>>,
+    capture_keylogs: Arc<Mutex<Vec<String>>>,
+    capture_ebpf_status: Arc<Mutex<Option<String>>>,
     capture_error: Arc<Mutex<Option<String>>>,
     capture_thread: Option<std::thread::JoinHandle<()>>,
     last_capture_flush: Instant,
@@ -1016,6 +1019,14 @@ pub(crate) struct WirefinApp {
     ssh_priv_mode: RemotePrivilegeMode,
     ssh_exclude_self: bool,
     ssh_use_config: bool,
+    ssh_ebpf_enabled: bool,
+    ssh_ebpf_target_input: Entity<InputState>,
+    ssh_ebpf_stack: EbpfTlsStack,
+    ssh_ebpf_timeout_secs: u32,
+    ssh_ebpf_auto_inject: bool,
+    active_ebpf_enabled: bool,
+    active_ebpf_key_count: usize,
+    active_ebpf_status: Option<String>,
     ssh_probing: bool,
     ssh_probe_result: Option<RemoteProbeResult>,
     ssh_probe_error: Option<String>,
@@ -1521,6 +1532,9 @@ impl WirefinApp {
         let ssh_bpf_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.field.bpf_ph"))
         });
+        let ssh_ebpf_target_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.ebpf.target_ph"))
+        });
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -1591,6 +1605,8 @@ impl WirefinApp {
             capture_rollback: None,
             capture_stop: Arc::new(AtomicBool::new(false)),
             capture_packets: Arc::new(Mutex::new(Vec::new())),
+            capture_keylogs: Arc::new(Mutex::new(Vec::new())),
+            capture_ebpf_status: Arc::new(Mutex::new(None)),
             capture_error: Arc::new(Mutex::new(None)),
             capture_thread: None,
             last_capture_flush: Instant::now(),
@@ -1656,6 +1672,14 @@ impl WirefinApp {
             ssh_priv_mode: RemotePrivilegeMode::Auto,
             ssh_exclude_self: true,
             ssh_use_config: true,
+            ssh_ebpf_enabled: false,
+            ssh_ebpf_target_input,
+            ssh_ebpf_stack: EbpfTlsStack::Auto,
+            ssh_ebpf_timeout_secs: 300,
+            ssh_ebpf_auto_inject: true,
+            active_ebpf_enabled: false,
+            active_ebpf_key_count: 0,
+            active_ebpf_status: None,
             ssh_probing: false,
             ssh_probe_result: None,
             ssh_probe_error: None,
@@ -4608,6 +4632,15 @@ impl WirefinApp {
                 iface
             },
             privilege_mode: priv_str.to_string(),
+            ebpf_enabled: self.ssh_ebpf_enabled,
+            ebpf_target_proc: self
+                .ssh_ebpf_target_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            ebpf_stack: self.ssh_ebpf_stack.as_str().to_string(),
+            ebpf_timeout_secs: self.ssh_ebpf_timeout_secs,
         };
         self.app_settings
             .saved_ssh_hosts
@@ -4704,6 +4737,12 @@ impl WirefinApp {
         self.ssh_iface_input.update(cx, |inp, cx| {
             inp.set_value(saved.last_iface.clone(), window, cx);
         });
+        self.ssh_ebpf_enabled = saved.ebpf_enabled;
+        self.ssh_ebpf_target_input.update(cx, |inp, cx| {
+            inp.set_value(saved.ebpf_target_proc.clone(), window, cx);
+        });
+        self.ssh_ebpf_stack = EbpfTlsStack::from_str_lossy(&saved.ebpf_stack);
+        self.ssh_ebpf_timeout_secs = saved.ebpf_timeout_secs.clamp(30, 3600);
         self.ssh_use_config = saved.use_ssh_config;
         self.ssh_priv_mode = match saved.privilege_mode.as_str() {
             "direct" => RemotePrivilegeMode::Direct,
@@ -4831,6 +4870,28 @@ impl WirefinApp {
             RemotePrivilegeMode::Direct => "direct",
             RemotePrivilegeMode::Sudo => "sudo",
         };
+        let ebpf_enabled = self.ssh_ebpf_enabled;
+        let ebpf_target_proc = if ebpf_enabled {
+            self.ssh_ebpf_target_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let ebpf_cfg = if ebpf_enabled {
+            RemoteEbpfConfig {
+                enabled: true,
+                target_proc: ebpf_target_proc.clone(),
+                stack: self.ssh_ebpf_stack,
+                timeout_secs: self.ssh_ebpf_timeout_secs,
+                auto_inject: self.ssh_ebpf_auto_inject,
+                local_probe_override: None,
+            }
+        } else {
+            RemoteEbpfConfig::default()
+        };
         audit_event(
             "capture.ssh.start",
             LogLevel::Info,
@@ -4850,8 +4911,30 @@ impl WirefinApp {
                         "true"
                     },
                 ),
+                ("ebpf_tls", if ebpf_enabled { "true" } else { "false" }),
             ],
         );
+        if ebpf_enabled {
+            audit_event(
+                "capture.ssh.ebpf.start",
+                LogLevel::Info,
+                &format!("Enabled eBPF TLS decryption on {label} ({iface})"),
+                &[
+                    ("host", &target.host),
+                    ("stack", self.ssh_ebpf_stack.as_str()),
+                    ("target_proc", &ebpf_target_proc),
+                    ("timeout_secs", &self.ssh_ebpf_timeout_secs.to_string()),
+                    (
+                        "auto_inject",
+                        if self.ssh_ebpf_auto_inject {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    ),
+                ],
+            );
+        }
         let cfg = RemoteCaptureConfig {
             target,
             iface: iface.clone(),
@@ -4860,10 +4943,17 @@ impl WirefinApp {
             max_packets: None,
             privilege_mode: self.ssh_priv_mode,
             exclude_ssh_session: self.ssh_exclude_self,
+            ebpf_tls: ebpf_cfg,
         };
 
         if let Ok(mut buf) = self.capture_packets.lock() {
             buf.clear();
+        }
+        if let Ok(mut kl) = self.capture_keylogs.lock() {
+            kl.clear();
+        }
+        if let Ok(mut st) = self.capture_ebpf_status.lock() {
+            *st = None;
         }
         if let Ok(mut err) = self.capture_error.lock() {
             *err = None;
@@ -4871,6 +4961,8 @@ impl WirefinApp {
         self.capture_stop.store(false, Ordering::Relaxed);
         let stop = Arc::clone(&self.capture_stop);
         let packets = Arc::clone(&self.capture_packets);
+        let keylogs = Arc::clone(&self.capture_keylogs);
+        let ebpf_status_slot = Arc::clone(&self.capture_ebpf_status);
         let err_slot = Arc::clone(&self.capture_error);
 
         let handle = std::thread::spawn(move || {
@@ -4882,12 +4974,28 @@ impl WirefinApp {
                 }
                 return;
             }
+            if let Some(engine) = src.active_ebpf_engine()
+                && let Ok(mut st) = ebpf_status_slot.lock()
+            {
+                *st = Some(format!("engine:{}", engine.label()));
+            }
             while !stop.load(Ordering::Relaxed) {
                 let batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
                 if !batch.is_empty()
                     && let Ok(mut buf) = packets.lock()
                 {
                     buf.extend(batch);
+                }
+                let new_keys = src.poll_keylog_lines();
+                if !new_keys.is_empty()
+                    && let Ok(mut kl) = keylogs.lock()
+                {
+                    kl.extend(new_keys);
+                }
+                if let Some(status_txt) = src.ebpf_status()
+                    && let Ok(mut st) = ebpf_status_slot.lock()
+                {
+                    *st = Some(status_txt);
                 }
                 match src.status() {
                     CaptureStatus::Running | CaptureStatus::Paused => {}
@@ -4907,15 +5015,28 @@ impl WirefinApp {
                 }
                 std::thread::sleep(Duration::from_millis(60));
             }
+            let trailing_keys = src.poll_keylog_lines();
+            if !trailing_keys.is_empty()
+                && let Ok(mut kl) = keylogs.lock()
+            {
+                kl.extend(trailing_keys);
+            }
             src.stop();
         });
 
-        let cap_label = format!("SSH · {label} ({iface})");
+        let cap_label = if ebpf_enabled {
+            format!("SSH+eBPF · {label} ({iface})")
+        } else {
+            format!("SSH · {label} ({iface})")
+        };
         self.snapshot_capture_for_rollback();
         self.capture_generation = self.capture_generation.wrapping_add(1);
         let cap_gen = self.capture_generation;
         self.iface_picker_open = false;
         self.ssh_probe_error = None;
+        self.active_ebpf_enabled = ebpf_enabled;
+        self.active_ebpf_key_count = 0;
+        self.active_ebpf_status = None;
         self.flows.clear();
         self.embedded_keylog = None;
         self.flow_sslkeylogs.clear();
@@ -4965,6 +5086,9 @@ impl WirefinApp {
                                 let _ = handle.join();
                             }
                             app.capture_running = false;
+                            let was_ebpf = app.active_ebpf_enabled;
+                            app.active_ebpf_enabled = false;
+                            app.active_ebpf_status = None;
                             if !app.restore_capture_rollback() {
                                 app.source_label =
                                     crate::tr_fmt!("抓包失败 · {msg}", "Capture failed · {msg}");
@@ -4972,7 +5096,11 @@ impl WirefinApp {
                             app.update_status =
                                 crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
                             audit_event(
-                                "capture.ssh.error",
+                                if was_ebpf {
+                                    "capture.ssh.ebpf.error"
+                                } else {
+                                    "capture.ssh.error"
+                                },
                                 LogLevel::Error,
                                 &format!("Remote SSH capture failed: {msg}"),
                                 &[(
@@ -4986,7 +5114,9 @@ impl WirefinApp {
                             cx.notify();
                             return false;
                         }
-                        if app.flush_captured_packets_live() {
+                        let keys_updated = app.drain_live_ebpf_keylogs();
+                        let pkts_updated = app.flush_captured_packets_live();
+                        if pkts_updated || keys_updated {
                             app.last_capture_flush = Instant::now();
                             cx.notify();
                         }
@@ -4994,7 +5124,18 @@ impl WirefinApp {
                             if let Some(handle) = app.capture_thread.take() {
                                 let _ = handle.join();
                             }
+                            let _ = app.drain_live_ebpf_keylogs();
                             app.capture_running = false;
+                            if app.active_ebpf_enabled {
+                                audit_event(
+                                    "capture.ssh.ebpf.stop",
+                                    LogLevel::Info,
+                                    "Remote eBPF TLS capture ended",
+                                    &[("keys_extracted", &app.active_ebpf_key_count.to_string())],
+                                );
+                                app.active_ebpf_enabled = false;
+                                app.active_ebpf_status = None;
+                            }
                             if app.flows.is_empty() {
                                 let _ = app.restore_capture_rollback();
                             }
@@ -5012,6 +5153,42 @@ impl WirefinApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn drain_live_ebpf_keylogs(&mut self) -> bool {
+        let mut changed = false;
+        if let Ok(mut st_guard) = self.capture_ebpf_status.lock()
+            && let Some(st) = st_guard.take()
+            && self.active_ebpf_status.as_deref() != Some(st.as_str())
+        {
+            self.active_ebpf_status = Some(st);
+            changed = true;
+        }
+        let drained: Vec<String> = self
+            .capture_keylogs
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default();
+        if drained.is_empty() {
+            return changed;
+        }
+        let joined = drained.join("\n");
+        let parsed = parse_sslkeylog_text(&joined, "ebpf-live");
+        if parsed.entry_count > 0 {
+            match &mut self.embedded_keylog {
+                Some(existing) => existing.merge_from(&parsed),
+                None => self.embedded_keylog = Some(parsed),
+            }
+            self.active_ebpf_key_count = self
+                .embedded_keylog
+                .as_ref()
+                .map(|l| l.entry_count)
+                .unwrap_or(0);
+            self.invalidate_deep_flow_cache();
+            self.sync_live_mcp_snapshot();
+            changed = true;
+        }
+        changed
     }
 
     fn stop_live_capture(&mut self, cx: &mut Context<Self>) {
@@ -5035,7 +5212,24 @@ impl WirefinApp {
             cx.notify();
             return;
         }
+        let _ = self.drain_live_ebpf_keylogs();
         self.flush_captured_packets();
+        if self.active_ebpf_enabled {
+            audit_event(
+                "capture.ssh.ebpf.stop",
+                LogLevel::Info,
+                "Stopped remote eBPF TLS decryption",
+                &[
+                    (
+                        "target",
+                        self.active_capture_label.as_deref().unwrap_or("ssh"),
+                    ),
+                    ("keys_extracted", &self.active_ebpf_key_count.to_string()),
+                ],
+            );
+            self.active_ebpf_enabled = false;
+            self.active_ebpf_status = None;
+        }
         let pkt_n = self
             .capture_packets
             .lock()
@@ -5163,8 +5357,13 @@ impl WirefinApp {
                 .active_capture_label
                 .as_deref()
                 .unwrap_or(iface_disp.as_str());
+            let ebpf_suffix = if self.active_ebpf_enabled {
+                format!(" · eBPF {} keys", self.active_ebpf_key_count)
+            } else {
+                String::new()
+            };
             format!(
-                "{prefix}{active_disp} {} ({count} pkts)",
+                "{prefix}{active_disp} {} ({count} pkts{ebpf_suffix})",
                 self.t("status.capture_running")
             )
         } else if self.capture_perm.is_ready() {
@@ -5816,6 +6015,9 @@ impl WirefinApp {
         });
         self.ssh_bpf_input.update(cx, |inp, cx| {
             inp.set_placeholder(i18n::t(lang, "ssh.field.bpf_ph"), window, cx);
+        });
+        self.ssh_ebpf_target_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ssh.ebpf.target_ph"), window, cx);
         });
     }
 
@@ -21076,7 +21278,276 @@ impl WirefinApp {
                                             ),
                                     )
                                 }),
-                        ),
+                        )
+                        .child(div().h(px(1.)).w_full().bg(border))
+                        // Switch 4: Optional Linux eBPF uprobe HTTPS decryption (OFF by default)
+                        .child({
+                            let ebpf_tip = self.t("ssh.ebpf.tip");
+                            let probed_ebpf_summary = self.ssh_probe_result.as_ref().map(|p| {
+                                let local_ok =
+                                    discover_local_ebpf_probe(&p.ebpf.arch, None).is_some();
+                                (
+                                    p.ebpf.can_run(local_ok),
+                                    p.ebpf.readiness_summary(local_ok),
+                                )
+                            });
+                            v_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(wf_icon_colored(
+                                                    IconName::Lock,
+                                                    tokens::ICON_XS,
+                                                    if self.ssh_ebpf_enabled {
+                                                        pal.primary
+                                                    } else {
+                                                        muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_COMPACT)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.fg)
+                                                        .child(self.t("ssh.toggle.ebpf")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("ssh-ebpf-tip")
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_color(muted)
+                                                        .hover(|s| s.text_color(pal.fg))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(ebpf_tip).build(window, cx)
+                                                        })
+                                                        .child(wf_icon(
+                                                            IconName::CircleQuestionMark,
+                                                            tokens::ICON_XS,
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            mac_switch("ssh-sw-ebpf", self.ssh_ebpf_enabled, pal)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_ebpf_enabled = !this.ssh_ebpf_enabled;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(self.ssh_ebpf_enabled, |el| {
+                                    el.child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_end()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(
+                                                                self.t("ssh.ebpf.target"),
+                                                            ))
+                                                            .child(wf_input(
+                                                                &self.ssh_ebpf_target_input,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_shrink_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(
+                                                                self.t("ssh.ebpf.stack"),
+                                                            ))
+                                                            .child(
+                                                                segmented_track(pal)
+                                                                    .child(
+                                                                        segmented_item(
+                                                                            "ssh-ebpf-stack-auto",
+                                                                            self.t("ssh.ebpf.stack.auto"),
+                                                                            self.ssh_ebpf_stack
+                                                                                == EbpfTlsStack::Auto,
+                                                                            pal,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.ssh_ebpf_stack =
+                                                                                    EbpfTlsStack::Auto;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                    .child(
+                                                                        segmented_item(
+                                                                            "ssh-ebpf-stack-ssl",
+                                                                            "OpenSSL",
+                                                                            self.ssh_ebpf_stack
+                                                                                == EbpfTlsStack::OpenSsl,
+                                                                            pal,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.ssh_ebpf_stack =
+                                                                                    EbpfTlsStack::OpenSsl;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                    .child(
+                                                                        segmented_item(
+                                                                            "ssh-ebpf-stack-go",
+                                                                            "Go",
+                                                                            self.ssh_ebpf_stack
+                                                                                == EbpfTlsStack::GoTls,
+                                                                            pal,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.ssh_ebpf_stack =
+                                                                                    EbpfTlsStack::GoTls;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_shrink_0()
+                                                            .gap_1()
+                                                            .child(field_lbl(
+                                                                self.t("ssh.ebpf.timeout"),
+                                                            ))
+                                                            .child(
+                                                                segmented_track(pal)
+                                                                    .child(
+                                                                        segmented_item(
+                                                                            "ssh-ebpf-t-120",
+                                                                            "2m",
+                                                                            self.ssh_ebpf_timeout_secs
+                                                                                == 120,
+                                                                            pal,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.ssh_ebpf_timeout_secs = 120;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                    .child(
+                                                                        segmented_item(
+                                                                            "ssh-ebpf-t-300",
+                                                                            "5m",
+                                                                            self.ssh_ebpf_timeout_secs
+                                                                                == 300,
+                                                                            pal,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.ssh_ebpf_timeout_secs = 300;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                    .child(
+                                                                        segmented_item(
+                                                                            "ssh-ebpf-t-600",
+                                                                            "10m",
+                                                                            self.ssh_ebpf_timeout_secs
+                                                                                == 600,
+                                                                            pal,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.ssh_ebpf_timeout_secs = 600;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        h_flex()
+                                                            .id("ssh-ebpf-toggle-inject")
+                                                            .gap(tokens::SPACE_1_5)
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.ssh_ebpf_auto_inject =
+                                                                        !this.ssh_ebpf_auto_inject;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(status_dot(
+                                                                if self.ssh_ebpf_auto_inject {
+                                                                    ok
+                                                                } else {
+                                                                    muted
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(tokens::FONT_MICRO)
+                                                                    .text_color(
+                                                                        if self.ssh_ebpf_auto_inject
+                                                                        {
+                                                                            pal.fg
+                                                                        } else {
+                                                                            muted
+                                                                        },
+                                                                    )
+                                                                    .child(self.t(
+                                                                        "ssh.ebpf.auto_inject",
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .when_some(
+                                                        probed_ebpf_summary,
+                                                        |row, (ready, summary)| {
+                                                            row.child(pill_badge(
+                                                                summary,
+                                                                if ready {
+                                                                    pal.green
+                                                                } else {
+                                                                    pal.amber
+                                                                },
+                                                                if ready {
+                                                                    pal.green_bg
+                                                                } else {
+                                                                    pal.amber_bg
+                                                                },
+                                                                if ready {
+                                                                    pal.green_bd
+                                                                } else {
+                                                                    pal.amber_bd
+                                                                },
+                                                            ))
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                })
+                        }),
                 );
 
             if let Some(ref err) = self.ssh_probe_error {
@@ -21150,7 +21621,29 @@ impl WirefinApp {
                                     pal.blue,
                                     pal.blue_bg,
                                     pal.blue_bd,
-                                )),
+                                ))
+                                .when(probe.ebpf.is_linux, |el| {
+                                    let local_ok =
+                                        discover_local_ebpf_probe(&probe.ebpf.arch, None).is_some();
+                                    let ebpf_ok = probe.ebpf.can_run(local_ok);
+                                    let badge_txt = if probe.ebpf.remote_wirefin_ebpf.is_some() {
+                                        "eBPF:wirefin"
+                                    } else if probe.ebpf.remote_ecapture.is_some() {
+                                        "eBPF:ecapture"
+                                    } else if ebpf_ok {
+                                        "eBPF:inject"
+                                    } else if probe.ebpf.btf_available {
+                                        "BTF"
+                                    } else {
+                                        "no-BTF"
+                                    };
+                                    el.child(pill_badge(
+                                        badge_txt.to_string(),
+                                        if ebpf_ok { pal.green } else { pal.amber },
+                                        if ebpf_ok { pal.green_bg } else { pal.amber_bg },
+                                        if ebpf_ok { pal.green_bd } else { pal.amber_bd },
+                                    ))
+                                }),
                         ),
                 );
                 let mut rows = v_flex()

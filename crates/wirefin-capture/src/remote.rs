@@ -13,6 +13,11 @@ use std::time::Duration;
 
 use wirefin_core::{CoreError, RawPacket};
 
+use crate::ebpf_remote::{
+    EbpfEngineKind, MAX_KEYLOG_QUEUE_LINES, RemoteEbpfCapability, RemoteEbpfConfig,
+    build_remote_ebpf_capture_command, cleanup_remote_temp_file, default_local_ebpf_probe_hint,
+    discover_local_ebpf_probe, inject_ebpf_probe_to_shm, parse_kernel_version_ok,
+};
 use crate::pcap_stream::StreamingPcapReader;
 use crate::platform::InterfaceInfo;
 use crate::source::{CaptureStatus, PacketSource};
@@ -209,6 +214,7 @@ pub struct RemoteCaptureConfig {
     pub max_packets: Option<u64>,
     pub privilege_mode: RemotePrivilegeMode,
     pub exclude_ssh_session: bool,
+    pub ebpf_tls: RemoteEbpfConfig,
 }
 
 impl Default for RemoteCaptureConfig {
@@ -221,6 +227,7 @@ impl Default for RemoteCaptureConfig {
             max_packets: None,
             privilege_mode: RemotePrivilegeMode::Auto,
             exclude_ssh_session: true,
+            ebpf_tls: RemoteEbpfConfig::default(),
         }
     }
 }
@@ -234,12 +241,15 @@ pub struct RemoteProbeResult {
     pub is_root: bool,
     pub can_sudo_nopasswd: bool,
     pub interfaces: Vec<InterfaceInfo>,
+    pub ebpf: RemoteEbpfCapability,
 }
 
 /// Active streaming handle returned by [`RemoteExecTransport::spawn_capture_stream`].
 pub struct RemoteCaptureStream {
     pub reader: Box<dyn Read + Send>,
     pub stderr_tail: Arc<Mutex<String>>,
+    pub keylog_queue: Arc<Mutex<VecDeque<String>>>,
+    pub ebpf_status: Arc<Mutex<Option<String>>>,
     pub stop_fn: Box<dyn FnOnce() + Send>,
 }
 
@@ -304,6 +314,13 @@ pub fn build_remote_probe_command() -> String {
     [
         "printf 'WF_HOST:%s\\n' \"$(hostname 2>/dev/null || uname -n)\"",
         "printf 'WF_OS:%s %s\\n' \"$(uname -s 2>/dev/null)\" \"$(uname -r 2>/dev/null)\"",
+        "printf 'WF_ARCH:%s\\n' \"$(uname -m 2>/dev/null)\"",
+        "printf 'WF_KERNEL:%s\\n' \"$(uname -r 2>/dev/null)\"",
+        "if [ -r /sys/kernel/btf/vmlinux ]; then printf 'WF_BTF:yes\\n'; else printf 'WF_BTF:no\\n'; fi",
+        "if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'WF_SHM:yes\\n'; else printf 'WF_SHM:no\\n'; fi",
+        "WF_WE=$(command -v wirefin-ebpf 2>/dev/null || true); printf 'WF_WF_EBPF:%s\\n' \"$WF_WE\"",
+        "WF_EC=$(command -v ecapture 2>/dev/null || true); printf 'WF_ECAPTURE:%s\\n' \"$WF_EC\"",
+        "WF_SSL=\"\"; for p in /lib/x86_64-linux-gnu/libssl.so.3 /usr/lib/x86_64-linux-gnu/libssl.so.3 /lib/aarch64-linux-gnu/libssl.so.3 /usr/lib/aarch64-linux-gnu/libssl.so.3 /usr/lib64/libssl.so.3 /usr/lib/libssl.so.3 /lib/x86_64-linux-gnu/libssl.so.1.1 /usr/lib64/libssl.so.1.1; do if [ -f \"$p\" ]; then WF_SSL=\"$p\"; break; fi; done; printf 'WF_LIBSSL:%s\\n' \"$WF_SSL\"",
         "printf 'WF_UID:%s\\n' \"$(id -u 2>/dev/null)\"",
         "WF_TD=$(command -v tcpdump 2>/dev/null || true); [ -z \"$WF_TD\" ] && [ -x /usr/sbin/tcpdump ] && WF_TD=/usr/sbin/tcpdump; [ -z \"$WF_TD\" ] && [ -x /sbin/tcpdump ] && WF_TD=/sbin/tcpdump; printf 'WF_TCPDUMP:%s\\n' \"$WF_TD\"",
         "WF_DC=$(command -v dumpcap 2>/dev/null || true); printf 'WF_DUMPCAP:%s\\n' \"$WF_DC\"",
@@ -319,6 +336,13 @@ pub fn build_remote_probe_command() -> String {
 pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
     let mut hostname = String::new();
     let mut os_hint = String::new();
+    let mut arch = String::new();
+    let mut kernel_release = String::new();
+    let mut btf_available = false;
+    let mut shm_writable = false;
+    let mut remote_wirefin_ebpf: Option<String> = None;
+    let mut remote_ecapture: Option<String> = None;
+    let mut libssl_path: Option<String> = None;
     let mut is_root = false;
     let mut tcpdump_path = String::new();
     let mut dumpcap_path = String::new();
@@ -371,6 +395,23 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
             hostname = val.trim().to_string();
         } else if let Some(val) = trimmed.strip_prefix("WF_OS:") {
             os_hint = val.trim().to_string();
+        } else if let Some(val) = trimmed.strip_prefix("WF_ARCH:") {
+            arch = val.trim().to_string();
+        } else if let Some(val) = trimmed.strip_prefix("WF_KERNEL:") {
+            kernel_release = val.trim().to_string();
+        } else if let Some(val) = trimmed.strip_prefix("WF_BTF:") {
+            btf_available = val.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = trimmed.strip_prefix("WF_SHM:") {
+            shm_writable = val.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = trimmed.strip_prefix("WF_WF_EBPF:") {
+            let v = val.trim();
+            remote_wirefin_ebpf = (!v.is_empty()).then(|| v.to_string());
+        } else if let Some(val) = trimmed.strip_prefix("WF_ECAPTURE:") {
+            let v = val.trim();
+            remote_ecapture = (!v.is_empty()).then(|| v.to_string());
+        } else if let Some(val) = trimmed.strip_prefix("WF_LIBSSL:") {
+            let v = val.trim();
+            libssl_path = (!v.is_empty()).then(|| v.to_string());
         } else if let Some(val) = trimmed.strip_prefix("WF_UID:") {
             is_root = val.trim() == "0";
         } else if let Some(val) = trimmed.strip_prefix("WF_TCPDUMP:") {
@@ -550,6 +591,25 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
         rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
     });
 
+    let is_linux = os_hint.to_ascii_lowercase().contains("linux");
+    if kernel_release.is_empty()
+        && let Some((_, rest)) = os_hint.split_once(' ')
+    {
+        kernel_release = rest.trim().to_string();
+    }
+    let kernel_supported = is_linux && parse_kernel_version_ok(&kernel_release);
+    let ebpf = RemoteEbpfCapability {
+        is_linux,
+        arch,
+        kernel_release,
+        kernel_supported,
+        btf_available,
+        shm_writable,
+        remote_wirefin_ebpf,
+        remote_ecapture,
+        libssl_path,
+    };
+
     RemoteProbeResult {
         hostname,
         os_hint,
@@ -557,6 +617,7 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
         is_root,
         can_sudo_nopasswd,
         interfaces,
+        ebpf,
     }
 }
 
@@ -677,6 +738,9 @@ pub struct RemotePacketSource {
     status: CaptureStatus,
     shared_status: Arc<Mutex<CaptureStatus>>,
     queue: Arc<Mutex<VecDeque<RawPacket>>>,
+    keylog_queue: Arc<Mutex<VecDeque<String>>>,
+    ebpf_status: Arc<Mutex<Option<String>>>,
+    active_ebpf_engine: Option<EbpfEngineKind>,
     stop_flag: Arc<AtomicBool>,
     stop_fn: Option<Box<dyn FnOnce() + Send>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -697,10 +761,32 @@ impl RemotePacketSource {
             status: CaptureStatus::Idle,
             shared_status: Arc::new(Mutex::new(CaptureStatus::Idle)),
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            keylog_queue: Arc::new(Mutex::new(VecDeque::new())),
+            ebpf_status: Arc::new(Mutex::new(None)),
+            active_ebpf_engine: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
             stop_fn: None,
             reader_thread: None,
         }
+    }
+
+    /// Drains any live TLS keylog lines extracted via PCAPNG DSB or remote eBPF stderr.
+    pub fn poll_keylog_lines(&self) -> Vec<String> {
+        if let Ok(mut q) = self.keylog_queue.lock() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Returns the most recent eBPF lifecycle status message emitted by the remote probe.
+    pub fn ebpf_status(&self) -> Option<String> {
+        self.ebpf_status.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// Returns the active eBPF engine strategy when `ebpf_tls.enabled` is active.
+    pub fn active_ebpf_engine(&self) -> Option<EbpfEngineKind> {
+        self.active_ebpf_engine
     }
 
     fn sync_status(&mut self) {
@@ -723,27 +809,127 @@ impl PacketSource for RemotePacketSource {
             RemotePrivilegeMode::Auto | RemotePrivilegeMode::Sudo
         ) && self.auth.sudo_password.is_some();
 
-        let command = build_remote_capture_command(&self.config, use_sudo_pw)?;
+        let mut injected_path: Option<String> = None;
+        let command = if self.config.ebpf_tls.enabled {
+            let probe =
+                probe_remote_host(self.transport.as_ref(), &self.config.target, &self.auth)?;
+            if !probe.ebpf.is_linux || !probe.ebpf.kernel_supported || !probe.ebpf.btf_available {
+                return Err(CoreError::InvalidPacket(format!(
+                    "remote eBPF TLS decryption unavailable: {}",
+                    probe.ebpf.readiness_summary(false)
+                )));
+            }
+            let (engine, engine_bin) = if let Some(ref bin) = probe.ebpf.remote_wirefin_ebpf {
+                (EbpfEngineKind::RemoteWirefinEbpf, bin.clone())
+            } else if let Some(ref bin) = probe.ebpf.remote_ecapture {
+                (EbpfEngineKind::RemoteEcapture, bin.clone())
+            } else if self.config.ebpf_tls.auto_inject {
+                if !probe.ebpf.shm_writable {
+                    return Err(CoreError::InvalidPacket(
+                        "remote eBPF TLS decryption unavailable: no remote engine found and /dev/shm is not writable"
+                            .to_string(),
+                    ));
+                }
+                let local_probe = discover_local_ebpf_probe(
+                    &probe.ebpf.arch,
+                    self.config.ebpf_tls.local_probe_override.as_deref(),
+                )
+                .ok_or_else(|| {
+                    let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
+                    CoreError::InvalidPacket(format!(
+                        "remote eBPF TLS decryption unavailable: {} (expected local probe at '{}')",
+                        probe.ebpf.readiness_summary(false),
+                        hint.display()
+                    ))
+                })?;
+                let tag = format!("{}-{}", std::process::id(), self.config.iface);
+                let remote_bin = inject_ebpf_probe_to_shm(
+                    self.transport.as_ref(),
+                    &self.config.target,
+                    &self.auth,
+                    &local_probe,
+                    &tag,
+                )?;
+                injected_path = Some(remote_bin.clone());
+                (EbpfEngineKind::InjectedWirefinEbpf, remote_bin)
+            } else {
+                let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
+                return Err(CoreError::InvalidPacket(format!(
+                    "remote eBPF TLS decryption unavailable: {} (auto-inject disabled; expected probe at '{}')",
+                    probe.ebpf.readiness_summary(false),
+                    hint.display()
+                )));
+            };
+            self.active_ebpf_engine = Some(engine);
+            match build_remote_ebpf_capture_command(
+                &self.config,
+                use_sudo_pw,
+                engine,
+                &engine_bin,
+                injected_path.as_deref(),
+            ) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    if let Some(ref path) = injected_path {
+                        cleanup_remote_temp_file(
+                            self.transport.as_ref(),
+                            &self.config.target,
+                            &self.auth,
+                            path,
+                        );
+                    }
+                    self.active_ebpf_engine = None;
+                    return Err(err);
+                }
+            }
+        } else {
+            self.active_ebpf_engine = None;
+            build_remote_capture_command(&self.config, use_sudo_pw)?
+        };
+
         let initial_stdin = if use_sudo_pw {
             self.auth.sudo_password.as_ref().map(|p| format!("{p}\n"))
         } else {
             None
         };
 
-        let stream = self.transport.spawn_capture_stream(
+        let stream = match self.transport.spawn_capture_stream(
             &self.config.target,
             &self.auth,
             &command,
             initial_stdin,
-        )?;
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref path) = injected_path {
+                    cleanup_remote_temp_file(
+                        self.transport.as_ref(),
+                        &self.config.target,
+                        &self.auth,
+                        path,
+                    );
+                }
+                self.active_ebpf_engine = None;
+                return Err(err);
+            }
+        };
 
         self.stop_flag.store(false, Ordering::SeqCst);
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
         }
+        if let Ok(mut kq) = self.keylog_queue.lock() {
+            kq.clear();
+        }
+        if let Ok(mut st) = self.ebpf_status.lock() {
+            *st = None;
+        }
+        self.keylog_queue = Arc::clone(&stream.keylog_queue);
+        self.ebpf_status = Arc::clone(&stream.ebpf_status);
 
         let stop_flag = Arc::clone(&self.stop_flag);
         let queue = Arc::clone(&self.queue);
+        let keylog_queue = Arc::clone(&self.keylog_queue);
         let shared_status = Arc::clone(&self.shared_status);
         let iface_label = Some(format!(
             "{}:{}",
@@ -764,6 +950,20 @@ impl PacketSource for RemotePacketSource {
             .spawn(move || {
                 let mut pcap = StreamingPcapReader::new(reader, 1, iface_label);
                 let mut count: u64 = 0;
+
+                let drain_dsb_keylogs = |pcap: &mut StreamingPcapReader<Box<dyn Read + Send>>| {
+                    let secrets = pcap.drain_keylog_secrets();
+                    if !secrets.is_empty()
+                        && let Ok(mut kq) = keylog_queue.lock()
+                    {
+                        for line in secrets {
+                            if kq.len() >= MAX_KEYLOG_QUEUE_LINES {
+                                kq.pop_front();
+                            }
+                            kq.push_back(line);
+                        }
+                    }
+                };
 
                 let read_stderr_settled = |tail: &Arc<Mutex<String>>, wait_if_empty: bool| {
                     let read_now = || {
@@ -792,6 +992,7 @@ impl PacketSource for RemotePacketSource {
                     }
                     match pcap.next_packet() {
                         Ok(Some(pkt)) => {
+                            drain_dsb_keylogs(&mut pcap);
                             count = count.saturating_add(1);
                             if let Ok(mut q) = queue.lock() {
                                 if q.len() >= MAX_QUEUE_PACKETS {
@@ -801,6 +1002,7 @@ impl PacketSource for RemotePacketSource {
                             }
                         }
                         Ok(None) => {
+                            drain_dsb_keylogs(&mut pcap);
                             if stop_flag.load(Ordering::SeqCst) {
                                 break;
                             }
@@ -822,6 +1024,7 @@ impl PacketSource for RemotePacketSource {
                             break;
                         }
                         Err(err) => {
+                            drain_dsb_keylogs(&mut pcap);
                             if stop_flag.load(Ordering::SeqCst) {
                                 break;
                             }
@@ -925,6 +1128,8 @@ mod tests {
             Ok(RemoteCaptureStream {
                 reader: Box::new(Cursor::new(self.stdout.clone())),
                 stderr_tail: Arc::new(Mutex::new(self.stderr.clone())),
+                keylog_queue: Arc::new(Mutex::new(VecDeque::new())),
+                ebpf_status: Arc::new(Mutex::new(None)),
                 stop_fn: Box::new(|| {}),
             })
         }
@@ -1010,6 +1215,7 @@ mod tests {
             max_packets: Some(100),
             privilege_mode: RemotePrivilegeMode::Sudo,
             exclude_ssh_session: true,
+            ebpf_tls: RemoteEbpfConfig::default(),
         };
         let cmd = build_remote_capture_command(&cfg, true).unwrap();
         assert!(cmd.contains("sudo -S -p ''"));
@@ -1116,6 +1322,169 @@ WF_TCPDUMP_D_END
             "expected early empty EOF before PCAP header to report Error, got {:?}",
             src.status()
         );
+        src.stop();
+    }
+
+    #[test]
+    fn parse_remote_probe_output_extracts_ebpf_capabilities() {
+        let linux_ready = "\
+WF_HOST:prod-01
+WF_OS:Linux 6.1.0-18-amd64
+WF_ARCH:x86_64
+WF_KERNEL:6.1.0-18-amd64
+WF_BTF:yes
+WF_SHM:yes
+WF_WF_EBPF:/usr/local/bin/wirefin-ebpf
+WF_ECAPTURE:
+WF_LIBSSL:/usr/lib/x86_64-linux-gnu/libssl.so.3
+";
+        let res = parse_remote_probe_output(linux_ready);
+        assert!(res.ebpf.is_linux);
+        assert_eq!(res.ebpf.arch, "x86_64");
+        assert_eq!(res.ebpf.kernel_release, "6.1.0-18-amd64");
+        assert!(res.ebpf.kernel_supported);
+        assert!(res.ebpf.btf_available);
+        assert!(res.ebpf.shm_writable);
+        assert_eq!(
+            res.ebpf.remote_wirefin_ebpf.as_deref(),
+            Some("/usr/local/bin/wirefin-ebpf")
+        );
+        assert!(res.ebpf.can_run(false));
+
+        let old_linux = "\
+WF_HOST:legacy-01
+WF_OS:Linux 4.19.0-21-amd64
+WF_ARCH:x86_64
+WF_KERNEL:4.19.0-21-amd64
+WF_BTF:no
+WF_SHM:yes
+";
+        let res_old = parse_remote_probe_output(old_linux);
+        assert!(res_old.ebpf.is_linux);
+        assert!(!res_old.ebpf.kernel_supported);
+        assert!(!res_old.ebpf.btf_available);
+        assert!(!res_old.ebpf.can_run(true));
+
+        let darwin = "\
+WF_HOST:mac-01
+WF_OS:Darwin 23.5.0
+WF_ARCH:arm64
+WF_KERNEL:23.5.0
+WF_BTF:no
+WF_SHM:no
+";
+        let res_mac = parse_remote_probe_output(darwin);
+        assert!(!res_mac.ebpf.is_linux);
+        assert!(!res_mac.ebpf.kernel_supported);
+        assert!(!res_mac.ebpf.can_run(true));
+    }
+
+    struct MockEbpfTransport {
+        probe_stdout: String,
+        pcap_bytes: Vec<u8>,
+        stderr_chunks: Vec<Vec<u8>>,
+        last_spawn_cmd: Mutex<Option<String>>,
+    }
+
+    impl RemoteExecTransport for MockEbpfTransport {
+        fn exec_once(
+            &self,
+            _target: &SshTargetConfig,
+            _auth: &SshRuntimeAuth,
+            _remote_command: &str,
+            _timeout: Duration,
+        ) -> Result<(i32, String, String), CoreError> {
+            Ok((0, self.probe_stdout.clone(), String::new()))
+        }
+
+        fn spawn_capture_stream(
+            &self,
+            _target: &SshTargetConfig,
+            _auth: &SshRuntimeAuth,
+            remote_command: &str,
+            _initial_stdin: Option<String>,
+        ) -> Result<RemoteCaptureStream, CoreError> {
+            *self.last_spawn_cmd.lock().unwrap() = Some(remote_command.to_string());
+            let stderr_tail = Arc::new(Mutex::new(String::new()));
+            let keylog_queue = Arc::new(Mutex::new(VecDeque::new()));
+            let ebpf_status = Arc::new(Mutex::new(None));
+
+            let mut router = crate::ebpf_remote::StderrKeylogRouter::new();
+            for chunk in &self.stderr_chunks {
+                router.push_chunk(chunk, &stderr_tail, &keylog_queue, &ebpf_status);
+            }
+            router.flush(&stderr_tail, &keylog_queue, &ebpf_status);
+
+            Ok(RemoteCaptureStream {
+                reader: Box::new(Cursor::new(self.pcap_bytes.clone())),
+                stderr_tail,
+                keylog_queue,
+                ebpf_status,
+                stop_fn: Box::new(|| {}),
+            })
+        }
+    }
+
+    #[test]
+    fn remote_packet_source_with_ebpf_streams_packets_and_keylogs() {
+        let probe_stdout = "\
+WF_HOST:web-ebpf
+WF_OS:Linux 6.1.0-18-amd64
+WF_ARCH:x86_64
+WF_KERNEL:6.1.0-18-amd64
+WF_BTF:yes
+WF_SHM:yes
+WF_WF_EBPF:/usr/local/bin/wirefin-ebpf
+WF_UID:0
+"
+        .to_string();
+        let transport = Arc::new(MockEbpfTransport {
+            probe_stdout,
+            pcap_bytes: sample_classic_pcap(),
+            stderr_chunks: vec![
+                b"WF_EBPF_STATUS:started:wirefin-ebpf\n".to_vec(),
+                b"WF_KEYLOG:CLIENT_RANDOM aa11 bb22\n".to_vec(),
+            ],
+            last_spawn_cmd: Mutex::new(None),
+        });
+        let mut cfg = RemoteCaptureConfig {
+            target: SshTargetConfig::parse_target_spec("root@192.0.2.10"),
+            iface: "eth0".into(),
+            ..RemoteCaptureConfig::default()
+        };
+        cfg.ebpf_tls.enabled = true;
+        cfg.ebpf_tls.target_proc = "nginx".into();
+
+        let mut src = RemotePacketSource::new(
+            Arc::clone(&transport) as Arc<dyn RemoteExecTransport>,
+            cfg,
+            SshRuntimeAuth::default(),
+        );
+        src.start().unwrap();
+        assert_eq!(
+            src.active_ebpf_engine(),
+            Some(EbpfEngineKind::RemoteWirefinEbpf)
+        );
+        assert_eq!(src.ebpf_status().as_deref(), Some("started:wirefin-ebpf"));
+
+        let mut received = Vec::new();
+        for _ in 0..50 {
+            received.extend(src.poll_batch(16));
+            if received.len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(received.len(), 2);
+
+        let keylogs = src.poll_keylog_lines();
+        assert_eq!(keylogs, vec!["CLIENT_RANDOM aa11 bb22".to_string()]);
+        assert!(src.poll_keylog_lines().is_empty());
+
+        let cmd = transport.last_spawn_cmd.lock().unwrap().clone().unwrap();
+        assert!(cmd.contains("/usr/local/bin/wirefin-ebpf"));
+        assert!(cmd.contains("--comm 'nginx'"));
+
         src.stop();
     }
 }

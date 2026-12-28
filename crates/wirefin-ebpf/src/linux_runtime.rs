@@ -1,0 +1,849 @@
+//! Cross-platform runtime planning and Linux eBPF uprobe execution engine.
+
+use std::path::PathBuf;
+
+/// TLS runtime stack filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetStack {
+    All,
+    OpenSsl,
+    Go,
+}
+
+impl TargetStack {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "auto" => Some(Self::All),
+            "openssl" | "boringssl" | "ssl" => Some(Self::OpenSsl),
+            "go" | "golang" | "go-tls" => Some(Self::Go),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::OpenSsl => "openssl",
+            Self::Go => "go",
+        }
+    }
+}
+
+/// CLI / caller target configuration for `wirefin-ebpf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub pid: Option<u32>,
+    pub comm: Option<String>,
+    pub stack: TargetStack,
+    pub timeout_secs: u32,
+    pub bpf_obj: Option<PathBuf>,
+    pub format_wirefin: bool,
+}
+
+impl Default for ProbeTarget {
+    fn default() -> Self {
+        Self {
+            pid: None,
+            comm: None,
+            stack: TargetStack::All,
+            timeout_secs: 0,
+            bpf_obj: None,
+            format_wirefin: true,
+        }
+    }
+}
+
+/// Cross-platform summary of a planned probe attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRuntimePlan {
+    pub stack: &'static str,
+    pub binary_path: PathBuf,
+    pub symbol_name: &'static str,
+    pub file_offset: u64,
+    pub pid_filter: u32,
+    pub profile: String,
+}
+
+/// Parses a Linux kernel release string (e.g. `"5.15.0-105-generic"`, `"6.8.12"`) into `(major, minor)`.
+pub fn parse_kernel_release(rel: &str) -> Option<(u32, u32)> {
+    let mut parts = rel.trim().split(['.', '-', '+', '_']);
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Returns `true` if the kernel release supports `BPF_MAP_TYPE_RINGBUF` (Linux ≥ 5.8).
+pub fn kernel_supports_ebpf_ringbuf(rel: &str) -> bool {
+    parse_kernel_release(rel).is_some_and(|v| v >= (5, 8))
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use super::*;
+    use crate::elf_inspect::{inspect_go_elf, inspect_openssl_elf, parse_elf64};
+    use crate::keylog::{
+        KEYLOG_EVENT_SIZE, KeyLogDeduplicator, KeyLogEvent, WIREFIN_EBPF_STATUS_PREFIX,
+    };
+    use std::collections::HashSet;
+    use std::ffi::{CStr, CString};
+    use std::fs;
+    use std::io::{self, Write};
+    use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const SYS_BPF: c_long = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            321
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            280
+        }
+    };
+    const SYS_PERF_EVENT_OPEN: c_long = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            298
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            241
+        }
+    };
+
+    const BPF_MAP_CREATE: u32 = 0;
+    const BPF_MAP_UPDATE_ELEM: u32 = 2;
+    const BPF_PROG_LOAD: u32 = 5;
+
+    const BPF_MAP_TYPE_ARRAY: u32 = 2;
+    const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+    const BPF_MAP_TYPE_RINGBUF: u32 = 27;
+    const BPF_PROG_TYPE_KPROBE: u32 = 2;
+    const BPF_ANY: u64 = 0;
+
+    const PERF_EVENT_IOC_ENABLE: c_ulong = 0x2400;
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const MAP_SHARED: c_int = 1;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+    const SIGHUP: c_int = 1;
+
+    const BPF_RINGBUF_BUSY_BIT: u32 = 1 << 31;
+    const BPF_RINGBUF_DISCARD_BIT: u32 = 1 << 30;
+    const BPF_RINGBUF_HDR_SZ: usize = 8;
+
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_stop_signal(_sig: c_int) {
+        STOP_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn close(fd: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn uname(buf: *mut UtsName) -> c_int;
+    }
+
+    #[repr(C)]
+    struct UtsName {
+        sysname: [c_char; 65],
+        nodename: [c_char; 65],
+        release: [c_char; 65],
+        version: [c_char; 65],
+        machine: [c_char; 65],
+        domainname: [c_char; 65],
+    }
+
+    /// Snapshot of Linux kernel / BTF / capability / target readiness.
+    #[derive(Debug, Clone)]
+    pub struct LinuxEnvReport {
+        pub kernel_release: String,
+        pub ringbuf_supported: bool,
+        pub btf_available: bool,
+        pub has_cap_bpf: bool,
+        pub has_cap_sys_admin: bool,
+        pub targets: Vec<DiscoveredTarget>,
+    }
+
+    /// Discovered OpenSSL/BoringSSL library or Go executable in `/proc`.
+    #[derive(Debug, Clone)]
+    pub struct DiscoveredTarget {
+        pub stack: &'static str,
+        pub binary_path: PathBuf,
+        pub symbol_name: &'static str,
+        pub file_offset: u64,
+        pub profile: String,
+        pub is_ssl_log_secret: bool,
+        pub config_bytes: Option<[u8; crate::offsets::PROBE_CONFIG_SIZE]>,
+    }
+
+    /// Checks kernel release, BTF availability, capabilities, and scans `/proc`.
+    pub fn check_linux_environment(target: &ProbeTarget) -> LinuxEnvReport {
+        let kernel_release = read_kernel_release().unwrap_or_else(|| "unknown".to_string());
+        let ringbuf_supported = kernel_supports_ebpf_ringbuf(&kernel_release);
+        let btf_available = Path::new("/sys/kernel/btf/vmlinux").exists();
+        let (has_cap_bpf, has_cap_sys_admin) = read_effective_caps();
+        let targets = scan_linux_targets(target);
+        LinuxEnvReport {
+            kernel_release,
+            ringbuf_supported,
+            btf_available,
+            has_cap_bpf,
+            has_cap_sys_admin,
+            targets,
+        }
+    }
+
+    fn read_kernel_release() -> Option<String> {
+        unsafe {
+            let mut uts: UtsName = std::mem::zeroed();
+            if uname(&mut uts) != 0 {
+                return None;
+            }
+            let s = CStr::from_ptr(uts.release.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            Some(s)
+        }
+    }
+
+    fn read_effective_caps() -> (bool, bool) {
+        let Ok(status) = fs::read_to_string("/proc/self/status") else {
+            return (false, false);
+        };
+        for line in status.lines() {
+            if let Some(hex) = line.strip_prefix("CapEff:") {
+                if let Ok(mask) = u64::from_str_radix(hex.trim(), 16) {
+                    const CAP_SYS_ADMIN_BIT: u64 = 1 << 21;
+                    const CAP_BPF_BIT: u64 = 1 << 39;
+                    return ((mask & CAP_BPF_BIT) != 0, (mask & CAP_SYS_ADMIN_BIT) != 0);
+                }
+            }
+        }
+        (false, false)
+    }
+
+    /// Scans `/proc/<pid>/maps` and `/proc/<pid>/exe` for attachable OpenSSL/BoringSSL and Go binaries.
+    pub fn scan_linux_targets(target: &ProbeTarget) -> Vec<DiscoveredTarget> {
+        let mut seen_bins = HashSet::<PathBuf>::new();
+        let mut results = Vec::new();
+        let pid_filter = target.pid.unwrap_or(0);
+
+        let pids: Vec<u32> = if let Some(pid) = target.pid {
+            vec![pid]
+        } else {
+            let Ok(entries) = fs::read_dir("/proc") else {
+                return results;
+            };
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                .collect()
+        };
+
+        for pid in pids {
+            if let Some(ref want_comm) = target.comm {
+                let comm_path = format!("/proc/{pid}/comm");
+                let Ok(comm) = fs::read_to_string(comm_path) else {
+                    continue;
+                };
+                if !comm.trim().eq_ignore_ascii_case(want_comm.trim()) {
+                    continue;
+                }
+            }
+
+            if matches!(target.stack, TargetStack::All | TargetStack::OpenSsl) {
+                let maps_path = format!("/proc/{pid}/maps");
+                if let Ok(maps) = fs::read_to_string(maps_path) {
+                    for line in maps.lines() {
+                        let Some(path_str) = line.split_whitespace().last() else {
+                            continue;
+                        };
+                        if !path_str.contains("libssl.so") || !path_str.starts_with('/') {
+                            continue;
+                        }
+                        let path = PathBuf::from(path_str);
+                        if !seen_bins.insert(path.clone()) {
+                            continue;
+                        }
+                        if let Ok(bytes) = fs::read(&path) {
+                            if let Ok(probe) = inspect_openssl_elf(&bytes) {
+                                if let Some((sym, offset, is_log_secret)) = probe.preferred_hook() {
+                                    results.push(DiscoveredTarget {
+                                        stack: "openssl",
+                                        binary_path: path,
+                                        symbol_name: sym,
+                                        file_offset: offset,
+                                        profile: probe.profile_name.to_string(),
+                                        is_ssl_log_secret: is_log_secret,
+                                        config_bytes: Some(
+                                            probe.offsets.to_config_bytes(pid_filter),
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if matches!(target.stack, TargetStack::All | TargetStack::Go) {
+                let exe_path = format!("/proc/{pid}/exe");
+                if let Ok(resolved) = fs::read_link(exe_path) {
+                    if seen_bins.insert(resolved.clone()) {
+                        if let Ok(bytes) = fs::read(&resolved) {
+                            if let Ok(probe) = inspect_go_elf(&bytes) {
+                                results.push(DiscoveredTarget {
+                                    stack: "go-tls",
+                                    binary_path: resolved,
+                                    symbol_name: probe.symbol_name,
+                                    file_offset: probe.write_key_log_offset,
+                                    profile: probe
+                                        .go_version
+                                        .unwrap_or_else(|| "Go TLS".to_string()),
+                                    is_ssl_log_secret: false,
+                                    config_bytes: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    struct OwnedFd(c_int);
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    close(self.0);
+                }
+            }
+        }
+    }
+
+    struct RingBufConsumer {
+        _map_fd: OwnedFd,
+        consumer_ptr: *mut c_void,
+        producer_ptr: *mut c_void,
+        page_size: usize,
+        data_size: usize,
+        mask: u64,
+    }
+
+    impl Drop for RingBufConsumer {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.consumer_ptr.is_null() && self.consumer_ptr != MAP_FAILED {
+                    munmap(self.consumer_ptr, self.page_size);
+                }
+                if !self.producer_ptr.is_null() && self.producer_ptr != MAP_FAILED {
+                    munmap(self.producer_ptr, self.page_size + self.data_size * 2);
+                }
+            }
+        }
+    }
+
+    impl RingBufConsumer {
+        fn open(map_fd: c_int, data_size: usize) -> Result<Self, String> {
+            let page_size = 4096usize;
+            unsafe {
+                let consumer_ptr = mmap(
+                    std::ptr::null_mut(),
+                    page_size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    map_fd,
+                    0,
+                );
+                if consumer_ptr == MAP_FAILED {
+                    return Err(format!(
+                        "mmap consumer page failed: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                let producer_ptr = mmap(
+                    std::ptr::null_mut(),
+                    page_size + data_size * 2,
+                    PROT_READ,
+                    MAP_SHARED,
+                    map_fd,
+                    page_size as i64,
+                );
+                if producer_ptr == MAP_FAILED {
+                    munmap(consumer_ptr, page_size);
+                    return Err(format!(
+                        "mmap producer pages failed: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                Ok(Self {
+                    _map_fd: OwnedFd(map_fd),
+                    consumer_ptr,
+                    producer_ptr,
+                    page_size,
+                    data_size,
+                    mask: (data_size - 1) as u64,
+                })
+            }
+        }
+
+        fn drain<F: FnMut(&[u8])>(&self, mut on_record: F) {
+            unsafe {
+                let cons_pos_ptr = self.consumer_ptr as *mut u64;
+                let prod_pos_ptr = self.producer_ptr as *const u64;
+                let data_base = (self.producer_ptr as *const u8).add(self.page_size);
+
+                let mut cons_pos = std::ptr::read_volatile(cons_pos_ptr);
+                let prod_pos = std::ptr::read_volatile(prod_pos_ptr);
+
+                while cons_pos < prod_pos {
+                    let off = (cons_pos & self.mask) as usize;
+                    let hdr_ptr = data_base.add(off) as *const u32;
+                    let len = std::ptr::read_volatile(hdr_ptr);
+                    if (len & BPF_RINGBUF_BUSY_BIT) != 0 {
+                        break;
+                    }
+                    let rec_len =
+                        (len & !(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT)) as usize;
+                    let step = ((rec_len + BPF_RINGBUF_HDR_SZ + 7) & !7) as u64;
+                    if (len & BPF_RINGBUF_DISCARD_BIT) == 0 && rec_len >= KEYLOG_EVENT_SIZE {
+                        let payload = std::slice::from_raw_parts(
+                            data_base.add(off + BPF_RINGBUF_HDR_SZ),
+                            rec_len,
+                        );
+                        on_record(payload);
+                    }
+                    cons_pos = cons_pos.wrapping_add(step);
+                }
+                std::ptr::write_volatile(cons_pos_ptr, cons_pos);
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfMapCreateAttr {
+        map_type: u32,
+        key_size: u32,
+        value_size: u32,
+        max_entries: u32,
+        map_flags: u32,
+        inner_map_fd: u32,
+        numa_node: u32,
+        map_name: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfMapUpdateAttr {
+        map_fd: u32,
+        pad0: u32,
+        key: u64,
+        value: u64,
+        flags: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfProgLoadAttr {
+        prog_type: u32,
+        insn_cnt: u32,
+        insns: u64,
+        license: u64,
+        log_level: u32,
+        log_size: u32,
+        log_buf: u64,
+        kern_version: u32,
+        prog_flags: u32,
+        prog_name: [u8; 16],
+        prog_ifindex: u32,
+        expected_attach_type: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PerfEventAttr {
+        attr_type: u32,
+        size: u32,
+        config: u64,
+        sample_period: u64,
+        sample_type: u64,
+        read_format: u64,
+        flags: u64,
+        wakeup_events: u32,
+        bp_type: u32,
+        uprobe_path: u64,
+        probe_offset: u64,
+        bp_len: u64,
+        branch_sample_type: u64,
+        sample_regs_user: u64,
+        sample_stack_user: u32,
+        clockid: i32,
+        sample_regs_intr: u64,
+        aux_watermark: u32,
+        sample_max_stack: u16,
+        reserved2: u16,
+    }
+
+    fn bpf_map_create(
+        map_type: u32,
+        key_size: u32,
+        value_size: u32,
+        max_entries: u32,
+        name: &str,
+    ) -> Result<c_int, String> {
+        let mut attr = BpfMapCreateAttr {
+            map_type,
+            key_size,
+            value_size,
+            max_entries,
+            map_flags: 0,
+            inner_map_fd: 0,
+            numa_node: 0,
+            map_name: [0u8; 16],
+        };
+        let nb = name.as_bytes();
+        let copy_len = nb.len().min(15);
+        attr.map_name[..copy_len].copy_from_slice(&nb[..copy_len]);
+        let fd = unsafe {
+            syscall(
+                SYS_BPF,
+                BPF_MAP_CREATE as c_long,
+                &attr as *const _ as c_long,
+                std::mem::size_of::<BpfMapCreateAttr>() as c_long,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "BPF_MAP_CREATE({name}) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(fd as c_int)
+    }
+
+    fn bpf_map_update_elem(map_fd: c_int, key: &[u8], value: &[u8]) -> Result<(), String> {
+        let attr = BpfMapUpdateAttr {
+            map_fd: map_fd as u32,
+            pad0: 0,
+            key: key.as_ptr() as u64,
+            value: value.as_ptr() as u64,
+            flags: BPF_ANY,
+        };
+        let ret = unsafe {
+            syscall(
+                SYS_BPF,
+                BPF_MAP_UPDATE_ELEM as c_long,
+                &attr as *const _ as c_long,
+                std::mem::size_of::<BpfMapUpdateAttr>() as c_long,
+            )
+        };
+        if ret < 0 {
+            return Err(format!(
+                "BPF_MAP_UPDATE_ELEM failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn bpf_prog_load(name: &str, insns: &[u8]) -> Result<OwnedFd, String> {
+        let license = CString::new("Dual BSD/GPL").expect("static license");
+        let mut log_buf = vec![0u8; 16 * 1024];
+        let mut attr = BpfProgLoadAttr {
+            prog_type: BPF_PROG_TYPE_KPROBE,
+            insn_cnt: (insns.len() / 8) as u32,
+            insns: insns.as_ptr() as u64,
+            license: license.as_ptr() as u64,
+            log_level: 1,
+            log_size: log_buf.len() as u32,
+            log_buf: log_buf.as_mut_ptr() as u64,
+            kern_version: 0,
+            prog_flags: 0,
+            prog_name: [0u8; 16],
+            prog_ifindex: 0,
+            expected_attach_type: 0,
+        };
+        let nb = name.as_bytes();
+        let copy_len = nb.len().min(15);
+        attr.prog_name[..copy_len].copy_from_slice(&nb[..copy_len]);
+        let fd = unsafe {
+            syscall(
+                SYS_BPF,
+                BPF_PROG_LOAD as c_long,
+                &attr as *const _ as c_long,
+                std::mem::size_of::<BpfProgLoadAttr>() as c_long,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            let log_end = log_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(log_buf.len());
+            let verifier = String::from_utf8_lossy(&log_buf[..log_end]);
+            return Err(format!("BPF_PROG_LOAD({name}) failed: {err}\n{verifier}"));
+        }
+        Ok(OwnedFd(fd as c_int))
+    }
+
+    fn read_uprobe_pmu_type() -> Result<u32, String> {
+        let text = fs::read_to_string("/sys/bus/event_source/devices/uprobe/type")
+            .map_err(|e| format!("Failed reading uprobe PMU type: {e}"))?;
+        text.trim()
+            .parse::<u32>()
+            .map_err(|e| format!("Invalid uprobe PMU type: {e}"))
+    }
+
+    fn attach_uprobe(
+        uprobe_type: u32,
+        prog_fd: c_int,
+        binary_path: &Path,
+        file_offset: u64,
+        pid: Option<u32>,
+    ) -> Result<OwnedFd, String> {
+        let path_c = CString::new(binary_path.to_string_lossy().as_bytes())
+            .map_err(|_| "Invalid binary path containing NUL".to_string())?;
+        let mut attr: PerfEventAttr = unsafe { std::mem::zeroed() };
+        attr.attr_type = uprobe_type;
+        attr.size = std::mem::size_of::<PerfEventAttr>() as u32;
+        attr.uprobe_path = path_c.as_ptr() as u64;
+        attr.probe_offset = file_offset;
+
+        let pid_arg = pid.map(|p| p as c_int).unwrap_or(-1);
+        let cpu_arg: c_int = if pid.is_some() { -1 } else { 0 };
+        let perf_fd = unsafe {
+            syscall(
+                SYS_PERF_EVENT_OPEN,
+                &attr as *const _ as c_long,
+                pid_arg as c_long,
+                cpu_arg as c_long,
+                -1 as c_long,
+                0 as c_long,
+            )
+        };
+        if perf_fd < 0 {
+            return Err(format!(
+                "perf_event_open uprobe failed for {}: {}",
+                binary_path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+        let owned = OwnedFd(perf_fd as c_int);
+        const PERF_EVENT_IOC_SET_BPF: c_ulong = 0x4004_2408;
+        unsafe {
+            if ioctl(owned.0, PERF_EVENT_IOC_SET_BPF, prog_fd) < 0 {
+                return Err(format!(
+                    "PERF_EVENT_IOC_SET_BPF failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            if ioctl(owned.0, PERF_EVENT_IOC_ENABLE, 0) < 0 {
+                return Err(format!(
+                    "PERF_EVENT_IOC_ENABLE failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(owned)
+    }
+
+    /// Runs the Linux eBPF uprobe capture loop until signal or `timeout_secs`.
+    pub fn run_live_capture(target: &ProbeTarget) -> Result<(), String> {
+        let env = check_linux_environment(target);
+        if !env.ringbuf_supported {
+            return Err(format!(
+                "Linux kernel {} is older than 5.8 (BPF_MAP_TYPE_RINGBUF required)",
+                env.kernel_release
+            ));
+        }
+        if !env.has_cap_bpf && !env.has_cap_sys_admin {
+            return Err("Insufficient privileges: CAP_BPF or CAP_SYS_ADMIN required".to_string());
+        }
+        let bpf_obj_path = target
+            .bpf_obj
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("target/ebpf/wirefin_tls.bpf.o"));
+        let obj_bytes = fs::read(&bpf_obj_path).map_err(|e| {
+            format!(
+                "Failed to read BPF object {}: {e} (build with scripts/build-ebpf.sh)",
+                bpf_obj_path.display()
+            )
+        })?;
+        let obj_elf = parse_elf64(&obj_bytes)?;
+        let uprobe_pmu = read_uprobe_pmu_type()?;
+
+        if env.targets.is_empty() {
+            println!("{WIREFIN_EBPF_STATUS_PREFIX}no-targets");
+            return Err(
+                "No matching OpenSSL/BoringSSL or Go TLS targets found in /proc".to_string(),
+            );
+        }
+
+        // Create kernel maps matching ebpf/wirefin_tls.bpf.c
+        let ringbuf_size = 256 * 1024usize;
+        let ringbuf_fd = bpf_map_create(
+            BPF_MAP_TYPE_RINGBUF,
+            0,
+            0,
+            ringbuf_size as u32,
+            "keylog_events",
+        )?;
+        let cfg_fd = OwnedFd(bpf_map_create(
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            crate::offsets::PROBE_CONFIG_SIZE as u32,
+            1,
+            "probe_config",
+        )?);
+        let _seen_fd = OwnedFd(bpf_map_create(
+            BPF_MAP_TYPE_LRU_HASH,
+            36,
+            1,
+            8192,
+            "seen_secrets",
+        )?);
+
+        // Populate initial config with target PID and first OpenSSL profile if present
+        let mut cfg_bytes = [0u8; crate::offsets::PROBE_CONFIG_SIZE];
+        if let Some(pid) = target.pid {
+            cfg_bytes[0..4].copy_from_slice(&pid.to_le_bytes());
+        }
+        if let Some(first_ssl) = env.targets.iter().find_map(|t| t.config_bytes) {
+            cfg_bytes = first_ssl;
+        }
+        bpf_map_update_elem(cfg_fd.0, &0u32.to_le_bytes(), &cfg_bytes)?;
+
+        // Load BPF programs and attach uprobes
+        let mut _progs = Vec::new();
+        let mut _links = Vec::new();
+        for disc in &env.targets {
+            let section_name = if disc.stack == "go-tls" {
+                "uprobe/go_tls_write_key_log"
+            } else if disc.is_ssl_log_secret {
+                "uprobe/ssl_log_secret"
+            } else {
+                "uprobe/ssl_master_key"
+            };
+            let Some(insns) = obj_elf.section_bytes(section_name) else {
+                continue;
+            };
+            if insns.len() < 8 || insns.len() % 8 != 0 {
+                continue;
+            }
+            let prog = bpf_prog_load(disc.symbol_name, insns)?;
+            let link = attach_uprobe(
+                uprobe_pmu,
+                prog.0,
+                &disc.binary_path,
+                disc.file_offset,
+                target.pid,
+            )?;
+            _progs.push(prog);
+            _links.push(link);
+            println!(
+                "{WIREFIN_EBPF_STATUS_PREFIX}attached stack={} sym={} path={} offset=0x{:x}",
+                disc.stack,
+                disc.symbol_name,
+                disc.binary_path.display(),
+                disc.file_offset
+            );
+        }
+        let _ = io::stdout().flush();
+
+        if _links.is_empty() {
+            return Err("No uprobes could be attached from the supplied BPF object".to_string());
+        }
+
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        unsafe {
+            signal(SIGINT, handle_stop_signal);
+            signal(SIGTERM, handle_stop_signal);
+            signal(SIGHUP, handle_stop_signal);
+        }
+
+        let consumer = RingBufConsumer::open(ringbuf_fd, ringbuf_size)?;
+        let mut dedup = KeyLogDeduplicator::default();
+        let start = Instant::now();
+        let deadline = if target.timeout_secs > 0 {
+            Some(Duration::from_secs(u64::from(target.timeout_secs)))
+        } else {
+            None
+        };
+
+        println!("{WIREFIN_EBPF_STATUS_PREFIX}ready hooks={}", _links.len());
+        let _ = io::stdout().flush();
+
+        while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            consumer.drain(|raw| {
+                if let Some(evt) = KeyLogEvent::from_ringbuf_bytes(raw) {
+                    if let Some(nss) = evt.to_nss_line() {
+                        if dedup.insert_if_new(&nss) {
+                            if target.format_wirefin {
+                                println!("{}{nss}", crate::keylog::WIREFIN_KEYLOG_PREFIX);
+                            } else {
+                                println!("{nss}");
+                            }
+                            let _ = io::stdout().flush();
+                        }
+                    }
+                }
+            });
+            if let Some(limit) = deadline {
+                if start.elapsed() >= limit {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        println!("{WIREFIN_EBPF_STATUS_PREFIX}stopped");
+        let _ = io::stdout().flush();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kernel_releases_and_ringbuf_support() {
+        assert_eq!(parse_kernel_release("5.15.0-105-generic"), Some((5, 15)));
+        assert_eq!(parse_kernel_release("6.8.12"), Some((6, 8)));
+        assert_eq!(parse_kernel_release("5.7.19"), Some((5, 7)));
+        assert!(!kernel_supports_ebpf_ringbuf("5.7.19"));
+        assert!(kernel_supports_ebpf_ringbuf("5.8.0"));
+        assert!(kernel_supports_ebpf_ringbuf("6.1.0-21-amd64"));
+        assert!(!kernel_supports_ebpf_ringbuf("invalid"));
+    }
+
+    #[test]
+    fn parses_target_stack_aliases() {
+        assert_eq!(TargetStack::parse("all"), Some(TargetStack::All));
+        assert_eq!(TargetStack::parse("openssl"), Some(TargetStack::OpenSsl));
+        assert_eq!(TargetStack::parse("boringssl"), Some(TargetStack::OpenSsl));
+        assert_eq!(TargetStack::parse("go-tls"), Some(TargetStack::Go));
+        assert_eq!(TargetStack::parse("unknown"), None);
+    }
+}
