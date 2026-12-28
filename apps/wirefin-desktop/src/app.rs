@@ -19926,35 +19926,25 @@ impl WirefinApp {
 
                 let switch_row = |id: &'static str,
                                   title: &'static str,
-                                  desc: &'static str,
                                   checked: bool,
                                   on_toggle: Box<
                     dyn Fn(&mut WirefinApp, &mut Context<WirefinApp>),
                 >| {
                     h_flex()
                         .px_4()
-                        .py_3()
+                        .py(tokens::SPACE_2)
+                        .min_h(px(38.))
                         .gap(tokens::SPACE_3)
                         .justify_between()
                         .items_center()
                         .child(
-                            v_flex()
+                            div()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(tokens::SPACE_0_5)
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_BODY)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.fg)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_CAPTION)
-                                        .text_color(muted)
-                                        .child(desc),
-                                ),
+                                .text_size(tokens::FONT_BODY)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.fg)
+                                .child(title),
                         )
                         .child(mac_switch(id, checked, pal).on_click(cx.listener(
                             move |this, _, _window, cx| {
@@ -20100,7 +20090,6 @@ impl WirefinApp {
                             .child(switch_row(
                                 "sec-sw-ai-redact",
                                 self.t("security.ai_redact"),
-                                self.t("security.ai_redact_desc"),
                                 self.ai_settings.redaction_enabled,
                                 Box::new(|this, cx| {
                                     this.ai_settings.redaction_enabled =
@@ -20137,7 +20126,6 @@ impl WirefinApp {
                             .child(switch_row(
                                 "sec-sw-pii-redact",
                                 self.t("security.pii_redact"),
-                                self.t("security.pii_redact_desc"),
                                 self.app_settings.redact_pii,
                                 Box::new(|this, cx| {
                                     this.toggle_pii_redaction(cx);
@@ -20148,7 +20136,6 @@ impl WirefinApp {
                             .child(switch_row(
                                 "sec-sw-mcp-redact",
                                 self.t("security.mcp_redact"),
-                                self.t("security.mcp_redact_desc"),
                                 self.mcp_local_settings.redact_secrets,
                                 Box::new(|this, cx| {
                                     this.toggle_mcp_redact_secrets(cx);
@@ -20282,7 +20269,7 @@ impl WirefinApp {
                             .child(
                                 v_flex()
                                     .id("sec-audit-scroll")
-                                    .max_h(px(260.))
+                                    .max_h(px(320.))
                                     .overflow_y_scroll()
                                     .child(audit_list),
                             ),
