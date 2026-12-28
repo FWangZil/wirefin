@@ -1,6 +1,7 @@
 //! Reader -> bounded queue -> rolling history + analysis -> UI deltas.
 //! The reader never waits for dissection, process lookup, filesystem or GPUI.
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -19,6 +20,7 @@ use crate::history::Store;
 #[derive(Default)]
 struct Shared {
     background: AtomicBool,
+    captured_bytes: AtomicU64,
     queue_bytes: AtomicUsize,
     lost: AtomicU64,
     pending: Mutex<Vec<Update>>,
@@ -50,9 +52,43 @@ pub struct Update {
     pub changes: FlowChanges,
 }
 
+/// Sample on the existing UI timer even when idle analysis publishes less often.
+/// The counter and its window follow the session across capture rollback.
+#[derive(Default)]
+pub struct Traffic {
+    samples: VecDeque<(Instant, u64)>,
+    pub total: u64,
+    pub bytes_per_sec: f64,
+}
+
+impl Traffic {
+    fn observe(&mut self, now: Instant, total: u64, running: bool) {
+        self.total = total;
+        if !running {
+            self.bytes_per_sec = 0.;
+            self.samples.clear();
+            return;
+        }
+        self.samples.push_back((now, total));
+        while self.samples.len() > 2
+            && now.saturating_duration_since(self.samples[1].0) >= Duration::from_secs(2)
+        {
+            self.samples.pop_front();
+        }
+        let (start, previous) = self.samples[0];
+        let dt = now.saturating_duration_since(start).as_secs_f64();
+        self.bytes_per_sec = if dt >= 0.05 {
+            total.saturating_sub(previous) as f64 / dt
+        } else {
+            0.
+        };
+    }
+}
+
 #[derive(Default)]
 pub struct Live {
     shared: Arc<Shared>,
+    pub traffic: Traffic,
     pub metrics: Metrics,
     pub diagnostics: std::collections::HashMap<wirefin_core::FlowId, (usize, usize, usize)>,
 }
@@ -64,6 +100,7 @@ struct Batch {
 }
 
 pub struct Feed {
+    local: bool,
     shared: Arc<Shared>,
     sender: Option<SyncSender<Batch>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -72,7 +109,8 @@ pub struct Feed {
 
 impl Live {
     pub fn start(local: bool, archive: Option<Store>) -> (Self, Feed) {
-        let live = Self::default();
+        let mut live = Self::default();
+        live.sample_traffic(true);
         let shared = live.shared.clone();
         let output = shared.clone();
         let (sender, rx) = mpsc::sync_channel(128);
@@ -80,6 +118,7 @@ impl Live {
         (
             live,
             Feed {
+                local,
                 shared,
                 sender: Some(sender),
                 worker: Some(worker),
@@ -88,6 +127,13 @@ impl Live {
         )
     }
 
+    pub fn sample_traffic(&mut self, running: bool) {
+        self.traffic.observe(
+            Instant::now(),
+            self.shared.captured_bytes.load(Relaxed),
+            running,
+        );
+    }
     pub fn set_background(&self, background: bool) {
         self.shared.background.store(background, Relaxed);
     }
@@ -98,16 +144,26 @@ impl Live {
 }
 
 impl Feed {
+    // The SSH stream also contains capture headers and framing.
+    pub fn set_remote_bytes(&self, total: u64) {
+        self.shared.captured_bytes.store(total, Relaxed);
+    }
+
     pub fn send(&mut self, packets: Vec<RawPacket>, drops: Option<u32>) {
         let kernel = drops.map(|n| {
             self.kernel += n.wrapping_sub(self.kernel as u32) as u64;
             self.kernel
         });
         let n = packets.len();
-        let bytes = packets
-            .iter()
-            .map(|p| p.data.len() + std::mem::size_of::<RawPacket>())
-            .sum();
+        let captured: usize = packets.iter().map(|p| p.data.len()).sum();
+        let bytes = captured + n * std::mem::size_of::<RawPacket>();
+        // Local capture counts captured bytes before any queue loss, including
+        // both interfaces. Remote readers supply their own stream counter.
+        if self.local {
+            self.shared
+                .captured_bytes
+                .fetch_add(captured as u64, Relaxed);
+        }
         let prev = self.shared.queue_bytes.fetch_add(bytes, Relaxed);
         if prev + bytes > QUEUE_BYTES
             || self
@@ -279,10 +335,31 @@ fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, mut archive: Option<Store
 mod tests {
     use super::*;
     #[test]
+    fn throughput_tracks_two_seconds_and_keeps_final_total() {
+        let mut traffic = Traffic::default();
+        let start = Instant::now();
+        for (secs, bytes, rate) in [
+            (0, 0, 0.),
+            (1, 1024, 1024.),
+            (2, 4096, 2048.),
+            (3, 4096, 1536.),
+            (5, 4096, 0.),
+        ] {
+            traffic.observe(start + Duration::from_secs(secs), bytes, true);
+            assert_eq!(traffic.bytes_per_sec, rate);
+        }
+        traffic.observe(start + Duration::from_secs(6), 8192, false);
+        assert_eq!(traffic.total, 8192);
+        assert_eq!(traffic.bytes_per_sec, 0.);
+        assert!(traffic.samples.is_empty());
+    }
+
+    #[test]
     fn full_reader_queue_counts_drops_without_blocking() {
         let (sender, rx) = mpsc::sync_channel(1);
         let shared = Arc::new(Shared::default());
         let mut feed = Feed {
+            local: true,
             shared: shared.clone(),
             sender: Some(sender),
             worker: None,
@@ -292,6 +369,10 @@ mod tests {
         feed.send(packets.clone(), Some(u32::MAX));
         let queued = shared.queue_bytes.load(Relaxed);
         feed.send(packets.clone(), Some(2));
+        assert_eq!(
+            shared.captured_bytes.load(Relaxed),
+            2 * packets.iter().map(|p| p.data.len() as u64).sum::<u64>()
+        );
         assert_eq!(feed.kernel, u32::MAX as u64 + 3);
         assert_eq!(shared.lost.load(Relaxed), packets.len() as u64);
         assert_eq!(shared.queue_bytes.load(Relaxed), queued);
@@ -323,9 +404,12 @@ mod tests {
         let (mut live, mut feed) = Live::start(false, Some(store));
         let demo = wirefin_analyzer::build_demo_packets();
         live.set_background(true);
+        feed.set_remote_bytes(123456);
         feed.send(demo.clone(), Some(3));
         feed.send(demo.clone(), Some(4));
         drop(feed);
+        live.sample_traffic(false);
+        assert_eq!(live.traffic.total, 123456);
         let updates = live.drain();
         let last = &updates.last().unwrap().metrics;
         assert_eq!(last.total, 2 * demo.len() as u64);

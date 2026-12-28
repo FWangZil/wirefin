@@ -207,7 +207,7 @@ pub fn validate_target_proc(raw: &str) -> Result<&str, CoreError> {
         return Ok("");
     }
     if trimmed.len() > 64 {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "invalid eBPF target process length ({}): must be <= 64 chars",
             trimmed.len()
         )));
@@ -216,7 +216,7 @@ pub fn validate_target_proc(raw: &str) -> Result<&str, CoreError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-'))
     {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "invalid characters in eBPF target process: '{trimmed}'"
         )));
     }
@@ -405,19 +405,19 @@ pub fn inject_ebpf_probe_to_shm(
     session_tag: &str,
 ) -> Result<String, CoreError> {
     let bytes = fs::read(local_probe).map_err(|err| {
-        CoreError::InvalidPacket(format!(
+        CoreError::Capture(format!(
             "failed to read local eBPF probe '{}': {err}",
             local_probe.display()
         ))
     })?;
     if bytes.is_empty() {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "local eBPF probe '{}' is empty",
             local_probe.display()
         )));
     }
     if bytes.len() > MAX_PROBE_BINARY_BYTES {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "local eBPF probe '{}' exceeds max size ({} > {MAX_PROBE_BINARY_BYTES} bytes)",
             local_probe.display(),
             bytes.len()
@@ -432,7 +432,7 @@ pub fn inject_ebpf_probe_to_shm(
     let init_cmd = format!("umask 077 && : > {quoted_path}");
     let (code, _out, err) = transport.exec_once(target, auth, &init_cmd, INJECT_CMD_TIMEOUT)?;
     if code != 0 {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "failed to initialize remote RAM probe '{remote_path}': {}",
             if err.trim().is_empty() {
                 format!("exit status {code}")
@@ -451,7 +451,7 @@ pub fn inject_ebpf_probe_to_shm(
             Ok((0, _, _)) => {}
             Ok((c, _, e)) => {
                 cleanup_remote_temp_file(transport, target, auth, &remote_path);
-                return Err(CoreError::InvalidPacket(format!(
+                return Err(CoreError::Capture(format!(
                     "failed transferring eBPF probe chunk {idx} to '{remote_path}': {}",
                     if e.trim().is_empty() {
                         format!("exit status {c}")
@@ -474,7 +474,7 @@ pub fn inject_ebpf_probe_to_shm(
             let remote_len = stdout.trim().parse::<usize>().unwrap_or(0);
             if remote_len != bytes.len() {
                 cleanup_remote_temp_file(transport, target, auth, &remote_path);
-                return Err(CoreError::InvalidPacket(format!(
+                return Err(CoreError::Capture(format!(
                     "eBPF probe size mismatch on remote '{remote_path}': expected {} bytes, got {remote_len}",
                     bytes.len()
                 )));
@@ -482,7 +482,7 @@ pub fn inject_ebpf_probe_to_shm(
         }
         Ok((c, _, e)) => {
             cleanup_remote_temp_file(transport, target, auth, &remote_path);
-            return Err(CoreError::InvalidPacket(format!(
+            return Err(CoreError::Capture(format!(
                 "failed to finalize remote eBPF probe '{remote_path}': {}",
                 if e.trim().is_empty() {
                     format!("exit status {c}")
@@ -876,7 +876,7 @@ mod tests {
             _remote_command: &str,
             _initial_stdin: Option<String>,
         ) -> Result<crate::remote::RemoteCaptureStream, CoreError> {
-            Err(CoreError::InvalidPacket("unused".into()))
+            Err(CoreError::Capture("unused".into()))
         }
     }
 

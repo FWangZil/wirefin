@@ -5,6 +5,31 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.9] - 2026-12-28
+
+### Features / 新增功能
+- **跨流分布式 Trace 瀑布深度升级（Enhanced Cross-Flow Trace Waterfall & APM Observability）**：
+  - **SkyWalking `sw8` 层级与服务拓扑推导**：支持从 `sw8` 头部解析调用方/目标服务拓扑（展示 `caller → target`、`entry=...` 与保留 `:span_idx` 的短 Span ID），并基于时间包含与服务切换自动构建嵌套调用树。
+  - **空白耗时标注与同主机时间窗 DB/Redis/DNS 弱关联**：在瀑布时间轴中自动标注 Span 间空白耗时（`≥2ms`），并支持按同主机活跃时间窗关联未携带 Trace 头的 MySQL / PostgreSQL / Oracle / Redis / DNS / Kafka 下游流（桌面端、MCP 与 CLI 全链路支持，标题栏一键开关）。
+- **底部状态栏实时回流流量与速率监控（Live SSH Return Traffic & Throughput Indicator）**：
+  - 实时统计 SSH 远程抓包的实际回流流量与 2 秒滑动速率（同步展示 `B/s–MB/s`、累计字节，悬停显示 `Mbps` 换算与截断/BPF 调优提示），并根据带宽负载自动变色预警（`≥2 MB/s` 琥珀、`≥10 MB/s` 红色）；本地抓包同步显示实时捕获速率与总量。
+- **事务与报文表格列宽自由拖动（Draggable Table Column Resizing）**：
+  - 中栏事务列表与报文列表支持鼠标拖拽表头分隔线实时调整列宽，双击分隔线一键复位默认宽度，并加宽默认方法/事务列与单行不折行徽章展示。
+
+### Improvements & Fixes / 体验优化与修复
+- **Trace 追踪列表与瀑布性能、视觉及交互重构**：
+  - `list_all_traces` 改为单次预解包 `O(F)` 且跳过列表摘要弱关联扫描，桌面端新增 Trace 列表与瀑布缓存，彻底消除滚动与悬停丢帧卡顿。
+  - 为 Trace 弹窗补齐同心圆角底栏修复底角裁切，新增固定不随滚动的列表表头（`协议 | Trace ID / 入口接口 | 状态 | 总耗时`），移除冗重注释与顶部四按钮工具条，将返回箭头与轻量 `关联 DB/Redis/DNS` 开关融入标题栏，并在列表与瀑布视图统一提供原生右键菜单（查看调用瀑布 / 跳转到会话 / 复制 Trace ID / 复制 Span ID / 按此 Trace 过滤 / 返回全部 Trace）。
+- **L7 次要字段收起与异常误报修复**：
+  - 根治选中 L7 次要字段（如 `Connection`）后 `secondary_has_focus` 锁死展开态导致「收起次要字段」偶尔点击无反应的问题，并改用即时响应的 `on_mouse_down`。
+  - 修复正常 HTTP 响应头 `Keep-Alive: timeout=60` 因含 `timeout` 子串被误判为红色「异常」的问题。
+- **抓包诊断与界面细节对齐**：
+  - 新增 `CoreError::Capture` 移除 SSH 报错中误导性的 `invalid packet:` 前缀，补充常见 SSH 故障的中英文排查说明卡片。
+  - 将帧概览中在远端抓包场景易产生歧义的「出站 / 入站」改为无歧义的角色标注 **「请求 (`Client → Server`) / 响应 (`Server → Client`)」**。
+  - 对齐左栏 `FLOWS` 排序按钮为与 `报文` / `事务` 一致的 `12px` 字号与 Lucide 图标；底部状态栏精简为仅展示 MCP 真实启停状态（`MCP 就绪` / `MCP 未启用`，不再展示 `stdio`），点击直达 MCP 设置。
+
+---
+
 ## [v0.1.8] - 2026-12-28
 
 ### Features / 新增功能

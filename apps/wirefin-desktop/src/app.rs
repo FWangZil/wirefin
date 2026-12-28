@@ -38,8 +38,9 @@ use wirefin_ai::{
     run_http_request_stream, save_settings, strip_wirefin_tool_calls, sync_installed_cli_agents,
 };
 use wirefin_analyzer::{
-    analyze_packets, build_trace_waterfall, list_all_traces, read_capture_with_secrets,
-    write_pcapng,
+    TraceSpanCorrelation, TraceSummary, TraceWaterfall, analyze_packets,
+    build_trace_waterfall_with_options, format_short_span_id, list_all_traces,
+    read_capture_with_secrets, write_pcapng,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureStatus, DEFAULT_MAX_BATCH_SIZE, PacketSource};
@@ -882,6 +883,118 @@ struct CaptureRollbackSnapshot {
     pinned_flows: BTreeSet<FlowId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableColKey {
+    TxTag,
+    TxMethod,
+    TxStatus,
+    TxSize,
+    TxDuration,
+    PktSeq,
+    PktTime,
+    PktLen,
+    PktDelta,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TableColWidths {
+    tx_tag: f32,
+    tx_method: f32,
+    tx_status: f32,
+    tx_size: f32,
+    tx_duration: f32,
+    pkt_seq: f32,
+    pkt_time: f32,
+    pkt_len: f32,
+    pkt_delta: f32,
+}
+
+impl Default for TableColWidths {
+    fn default() -> Self {
+        Self {
+            tx_tag: 68.0,
+            tx_method: 108.0,
+            tx_status: 80.0,
+            tx_size: 64.0,
+            tx_duration: 126.0,
+            pkt_seq: 52.0,
+            pkt_time: 74.0,
+            pkt_len: 52.0,
+            pkt_delta: 126.0,
+        }
+    }
+}
+
+impl TableColWidths {
+    fn get(&self, col: TableColKey) -> f32 {
+        match col {
+            TableColKey::TxTag => self.tx_tag,
+            TableColKey::TxMethod => self.tx_method,
+            TableColKey::TxStatus => self.tx_status,
+            TableColKey::TxSize => self.tx_size,
+            TableColKey::TxDuration => self.tx_duration,
+            TableColKey::PktSeq => self.pkt_seq,
+            TableColKey::PktTime => self.pkt_time,
+            TableColKey::PktLen => self.pkt_len,
+            TableColKey::PktDelta => self.pkt_delta,
+        }
+    }
+
+    fn bounds(col: TableColKey) -> (f32, f32) {
+        match col {
+            TableColKey::TxTag => (44.0, 220.0),
+            TableColKey::TxMethod => (56.0, 260.0),
+            TableColKey::TxStatus => (56.0, 200.0),
+            TableColKey::TxSize => (44.0, 160.0),
+            TableColKey::TxDuration => (96.0, 260.0),
+            TableColKey::PktSeq => (36.0, 120.0),
+            TableColKey::PktTime => (52.0, 180.0),
+            TableColKey::PktLen => (36.0, 120.0),
+            TableColKey::PktDelta => (96.0, 260.0),
+        }
+    }
+
+    fn set_clamped(&mut self, col: TableColKey, width: f32) {
+        let (min_w, max_w) = Self::bounds(col);
+        let clamped = width.clamp(min_w, max_w);
+        match col {
+            TableColKey::TxTag => self.tx_tag = clamped,
+            TableColKey::TxMethod => self.tx_method = clamped,
+            TableColKey::TxStatus => self.tx_status = clamped,
+            TableColKey::TxSize => self.tx_size = clamped,
+            TableColKey::TxDuration => self.tx_duration = clamped,
+            TableColKey::PktSeq => self.pkt_seq = clamped,
+            TableColKey::PktTime => self.pkt_time = clamped,
+            TableColKey::PktLen => self.pkt_len = clamped,
+            TableColKey::PktDelta => self.pkt_delta = clamped,
+        }
+    }
+
+    fn reset(&mut self, col: TableColKey) {
+        let def = Self::default();
+        self.set_clamped(col, def.get(col));
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColResizeDrag {
+    col: TableColKey,
+    start_x: f32,
+    start_w: f32,
+    /// `+1.0` when dragging right widens the column (left-anchored); `-1.0` for right-anchored columns.
+    sign: f32,
+}
+
+#[derive(Debug, Clone)]
+struct TraceCtxMenu {
+    pos: Point<Pixels>,
+    trace_id: String,
+    span_flow_id: Option<FlowId>,
+    span_tx_index: Option<usize>,
+    span_id: Option<String>,
+    in_waterfall: bool,
+}
+
 pub(crate) struct WirefinApp {
     window_active: bool,
     last_capture_input: Instant,
@@ -988,6 +1101,8 @@ pub(crate) struct WirefinApp {
     collapsed_flow_groups: BTreeSet<String>,
     timeflow_view_mode: &'static str,
     timeflow_hide_pure_ack: bool,
+    col_widths: TableColWidths,
+    active_col_resize: Option<ColResizeDrag>,
     selected_tx_index: Option<usize>,
     payload_side_override: Option<bool>,
     decrypt_cache_epoch: u64,
@@ -996,6 +1111,10 @@ pub(crate) struct WirefinApp {
     expert_info_filter: Option<ExpertSeverity>,
     trace_waterfall_open: bool,
     trace_waterfall_id: Option<String>,
+    trace_waterfall_show_inferred: bool,
+    trace_ctx_menu: Option<TraceCtxMenu>,
+    cached_trace_list: Option<(u64, usize, usize, Vec<TraceSummary>)>,
+    cached_trace_waterfall: Option<(u64, usize, usize, String, bool, Option<TraceWaterfall>)>,
     stats_open: bool,
     stats_show_endpoints: bool,
     expert_info_scope: AnalysisScope,
@@ -1732,6 +1851,8 @@ impl WirefinApp {
             collapsed_flow_groups: BTreeSet::new(),
             timeflow_view_mode: "packets",
             timeflow_hide_pure_ack: false,
+            col_widths: TableColWidths::default(),
+            active_col_resize: None,
             selected_tx_index: None,
             payload_side_override: None,
             decrypt_cache_epoch: 0,
@@ -1740,6 +1861,10 @@ impl WirefinApp {
             expert_info_filter: None,
             trace_waterfall_open: false,
             trace_waterfall_id: None,
+            trace_waterfall_show_inferred: true,
+            trace_ctx_menu: None,
+            cached_trace_list: None,
+            cached_trace_waterfall: None,
             stats_open: false,
             stats_show_endpoints: false,
             expert_info_scope: AnalysisScope::All,
@@ -1838,6 +1963,8 @@ impl WirefinApp {
     fn invalidate_deep_flow_cache(&mut self) {
         self.decrypt_cache_epoch = self.decrypt_cache_epoch.wrapping_add(1);
         self.cached_deep_flow = None;
+        self.cached_trace_list = None;
+        self.cached_trace_waterfall = None;
         self.sync_live_mcp_snapshot();
     }
 
@@ -2117,6 +2244,55 @@ impl WirefinApp {
         let tls_dec = self.decrypt_flow_effective(&self.flows[flow_idx]);
         let deep = analyze_flow_deep(&self.flows[flow_idx], tls_dec.as_ref());
         self.cached_deep_flow = Some((fid, pkt_count, epoch, deep));
+    }
+
+    fn ensure_trace_modal_cached(&mut self) {
+        if !self.trace_waterfall_open {
+            return;
+        }
+        let epoch = self.decrypt_cache_epoch;
+        let flow_count = self.flows.len();
+        let pkt_count: usize = self.flows.iter().map(|f| f.packet_count()).sum();
+        let mut extra_txs: Option<HashMap<FlowId, Vec<ProtocolTransaction>>> = None;
+
+        if let Some(tid) = self.trace_waterfall_id.clone() {
+            let show_inf = self.trace_waterfall_show_inferred;
+            let hit =
+                self.cached_trace_waterfall
+                    .as_ref()
+                    .is_some_and(|(ce, cf, cp, ctid, cinf, _)| {
+                        *ce == epoch
+                            && *cf == flow_count
+                            && *cp == pkt_count
+                            && *ctid == tid
+                            && *cinf == show_inf
+                    });
+            if !hit {
+                let extra = extra_txs.get_or_insert_with(|| self.decrypted_txs_for_traces());
+                let wf = build_trace_waterfall_with_options(&self.flows, &tid, extra, show_inf);
+                self.cached_trace_waterfall =
+                    Some((epoch, flow_count, pkt_count, tid, show_inf, wf));
+            }
+        }
+
+        let need_list = self.trace_waterfall_id.is_none()
+            || self
+                .cached_trace_waterfall
+                .as_ref()
+                .is_none_or(|(_, _, _, _, _, wf)| wf.is_none());
+        if need_list {
+            let hit = self
+                .cached_trace_list
+                .as_ref()
+                .is_some_and(|(ce, cf, cp, _)| {
+                    *ce == epoch && *cf == flow_count && *cp == pkt_count
+                });
+            if !hit {
+                let extra = extra_txs.get_or_insert_with(|| self.decrypted_txs_for_traces());
+                let traces = list_all_traces(&self.flows, extra);
+                self.cached_trace_list = Some((epoch, flow_count, pkt_count, traces));
+            }
+        }
     }
 
     fn current_flow_deep(&self) -> Option<&FlowDeepAnalysis> {
@@ -5183,6 +5359,7 @@ impl WirefinApp {
             }
             while !stop.load(Ordering::Relaxed) {
                 let batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
+                feed.set_remote_bytes(src.bytes_received());
                 let idle = batch.is_empty();
                 if !idle {
                     feed.send(batch, None);
@@ -5218,6 +5395,7 @@ impl WirefinApp {
                     std::thread::sleep(Duration::from_millis(16));
                 }
             }
+            feed.set_remote_bytes(src.bytes_received());
             let trailing_keys = src.poll_keylog_lines();
             if !trailing_keys.is_empty()
                 && let Ok(mut kl) = keylogs.lock()
@@ -5484,6 +5662,7 @@ impl WirefinApp {
 
     fn flush_captured_packets_live(&mut self) -> bool {
         self.update_live_activity();
+        self.live.sample_traffic(self.capture_running);
         let updates = self.live.drain();
         if updates.is_empty() {
             return false;
@@ -6064,9 +6243,22 @@ impl WirefinApp {
         }
     }
 
-    fn toggle_layer_fields(&mut self, level: LayerLevel, cx: &mut Context<Self>) {
-        if !self.toggled_layer_fields.remove(&level) {
+    fn set_layer_fields_expanded(
+        &mut self,
+        level: LayerLevel,
+        expanded: bool,
+        clear_pinned_hex: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let default_expanded = self.app_settings.expand_secondary_layer_fields;
+        if expanded == default_expanded {
+            self.toggled_layer_fields.remove(&level);
+        } else {
             self.toggled_layer_fields.insert(level);
+        }
+        if !expanded && clear_pinned_hex {
+            self.selection.pinned_hex = None;
+            self.selection.hovered_hex = None;
         }
         cx.notify();
     }
@@ -6410,6 +6602,8 @@ impl WirefinApp {
             self.ai_float_dragging = false;
             self.float_overlay.update(cx, |ov, cx| ov.cancel(cx));
             cx.notify();
+        } else if self.trace_ctx_menu.take().is_some() {
+            cx.notify();
         } else if self.open_menu.take().is_some() {
             self.flow_ctx_pos = None;
             cx.notify();
@@ -6438,6 +6632,7 @@ impl WirefinApp {
             cx.notify();
         } else if self.trace_waterfall_open {
             self.trace_waterfall_open = false;
+            self.trace_ctx_menu = None;
             cx.notify();
         } else if self.expert_info_open {
             self.expert_info_open = false;
@@ -6618,6 +6813,50 @@ impl WirefinApp {
     fn open_trace_waterfall(&mut self, trace_id: Option<String>, cx: &mut Context<Self>) {
         self.trace_waterfall_id = trace_id;
         self.trace_waterfall_open = true;
+        cx.notify();
+    }
+
+    fn jump_to_trace_span(
+        &mut self,
+        fid: FlowId,
+        tx_idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_visible = self.compute_visible_flows().0.iter().any(|f| f.id == fid);
+        if !target_visible {
+            self.search_draft.clear();
+            self.filter_chips.clear();
+            self.applied_filter_chips.clear();
+            self.filter.clear_all();
+            self.search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        self.select_flow(fid, cx);
+        if let Some(ti) = tx_idx {
+            self.selected_tx_index = Some(ti);
+            self.timeflow_view_mode = "transactions";
+        }
+        self.trace_ctx_menu = None;
+        self.trace_waterfall_open = false;
+        cx.notify();
+    }
+
+    fn filter_by_trace_id(&mut self, tid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let expr = format!("trace.id == \"{tid}\"");
+        self.filter_chips.clear();
+        self.applied_filter_chips.clear();
+        self.search_draft = expr.clone();
+        self.filter.search_text = expr.clone();
+        self.df_sug_dismissed = true;
+        self.df_sug_navigated = false;
+        self.search_input.update(cx, |inp, cx| {
+            inp.set_value(expr, window, cx);
+        });
+        self.trace_ctx_menu = None;
+        self.trace_waterfall_open = false;
+        self.reconcile_selection();
         cx.notify();
     }
 
@@ -10329,17 +10568,24 @@ impl WirefinApp {
                             ),
                     )
                     .child(
-                        Button::new("sort-order")
-                            .ghost()
-                            .small()
-                            .label(SharedString::from(format!(
-                                "⇅ {}",
-                                sort_order_label(self.sort_order)
-                            )))
+                        h_flex()
+                            .id("sort-order")
+                            .h(tokens::CONTROL_H_XS)
+                            .px(tokens::SPACE_1_5)
+                            .gap(tokens::SPACE_1)
+                            .items_center()
+                            .rounded(tokens::RADIUS_MD)
+                            .cursor_pointer()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.sort_order = next_sort_order(this.sort_order);
                                 cx.notify();
-                            })),
+                            }))
+                            .child(wf_icon(IconName::ChevronsUpDown, tokens::ICON_XS))
+                            .child(SharedString::from(sort_order_label(self.sort_order))),
                     ),
             )
             .child(
@@ -11374,7 +11620,15 @@ impl WirefinApp {
         let in_color = pal.green;
         let pair_bg = pal.pair_bg;
         let bar_track_bg = pal.bar_track;
-        let wf_col_w: f32 = 122.0;
+        let tx_tag_w = self.col_widths.tx_tag;
+        let tx_method_w = self.col_widths.tx_method;
+        let tx_status_w = self.col_widths.tx_status;
+        let tx_size_w = self.col_widths.tx_size;
+        let tx_dur_w = self.col_widths.tx_duration;
+        let pkt_seq_w = self.col_widths.pkt_seq;
+        let pkt_time_w = self.col_widths.pkt_time;
+        let pkt_len_w = self.col_widths.pkt_len;
+        let pkt_delta_w = self.col_widths.pkt_delta;
         let max_delta_ms = (max_delta_ns as f64 / 1_000_000.0).max(10.0);
 
         let max_stage_pkts = flow
@@ -11464,7 +11718,7 @@ impl WirefinApp {
                             }
                         }
                     };
-                    let bar_track_w: f32 = 58.0;
+                    let bar_track_w: f32 = (tx_dur_w - 64.0).max(24.0);
                     let bar_ratio = if dur_ns == 0 {
                         0.0
                     } else {
@@ -11524,7 +11778,7 @@ impl WirefinApp {
                             }))
                             .child(
                                 div()
-                                    .w(px(46.))
+                                    .w(px(tx_tag_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -11532,12 +11786,19 @@ impl WirefinApp {
                                     .text_color(muted)
                                     .child(SharedString::from(tx_id_label)),
                             )
-                            .child(div().w(px(64.)).flex_shrink_0().child(pill_badge(
-                                op.to_string(),
-                                m_fg,
-                                m_bg,
-                                m_bd,
-                            )))
+                            .child(
+                                div()
+                                    .w(px(tx_method_w))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        pill_badge(op.to_string(), m_fg, m_bg, m_bd)
+                                            .max_w_full()
+                                            .truncate(),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -11581,15 +11842,21 @@ impl WirefinApp {
                             })
                             .child(
                                 div()
-                                    .w(px(74.))
+                                    .w(px(tx_status_w))
                                     .flex_shrink_0()
                                     .flex()
+                                    .items_center()
                                     .justify_center()
-                                    .child(pill_badge(st_label, st_fg, st_bg, st_bd)),
+                                    .overflow_hidden()
+                                    .child(
+                                        pill_badge(st_label, st_fg, st_bg, st_bd)
+                                            .max_w_full()
+                                            .truncate(),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .w(px(58.))
+                                    .w(px(tx_size_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -11604,7 +11871,7 @@ impl WirefinApp {
                             )
                             .child(
                                 h_flex()
-                                    .w(px(wf_col_w))
+                                    .w(px(tx_dur_w))
                                     .flex_shrink_0()
                                     .gap(px(8.))
                                     .items_center()
@@ -11676,8 +11943,10 @@ impl WirefinApp {
                     .unwrap_or(st_start_ns);
                 let st_start_r = (st_start_ns as f32 / total_ns as f32).clamp(0.0, 1.0);
                 let st_end_r = (st_end_ns as f32 / total_ns as f32).clamp(st_start_r, 1.0);
-                let st_seg_w = ((st_end_r - st_start_r) * wf_col_w).max(6.0);
-                let st_left_px = (st_start_r * wf_col_w).min(wf_col_w - st_seg_w).max(0.0);
+                let st_seg_w = ((st_end_r - st_start_r) * pkt_delta_w).max(6.0);
+                let st_left_px = (st_start_r * pkt_delta_w)
+                    .min(pkt_delta_w - st_seg_w)
+                    .max(0.0);
                 let mut st_err_cnt = 0usize;
                 let mut st_retrans_cnt = 0usize;
                 for p in &stage.packets {
@@ -11814,7 +12083,7 @@ impl WirefinApp {
                         .child(
                             div()
                                 .relative()
-                                .w(px(wf_col_w))
+                                .w(px(pkt_delta_w))
                                 .h(px(8.))
                                 .flex_shrink_0()
                                 .rounded(tokens::RADIUS_SM)
@@ -11960,7 +12229,7 @@ impl WirefinApp {
                     };
                     let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
                     let delta_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
-                    let heat_track_w: f32 = 58.0;
+                    let heat_track_w: f32 = (pkt_delta_w - 64.0).max(24.0);
                     let heat_ratio = if pkt.delta_prev_ns == 0 {
                         0.0_f32
                     } else {
@@ -12128,7 +12397,7 @@ impl WirefinApp {
                             .child(rail_cell)
                             .child(
                                 div()
-                                    .w(px(48.))
+                                    .w(px(pkt_seq_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -12138,7 +12407,7 @@ impl WirefinApp {
                             )
                             .child(
                                 div()
-                                    .w(px(68.))
+                                    .w(px(pkt_time_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -12162,7 +12431,7 @@ impl WirefinApp {
                             )
                             .child(
                                 div()
-                                    .w(px(48.))
+                                    .w(px(pkt_len_w))
                                     .flex_shrink_0()
                                     .truncate()
                                     .font_family(mono.clone())
@@ -12203,7 +12472,7 @@ impl WirefinApp {
                             })
                             .child(
                                 h_flex()
-                                    .w(px(wf_col_w))
+                                    .w(px(pkt_delta_w))
                                     .flex_shrink_0()
                                     .gap(px(8.))
                                     .items_center()
@@ -12697,123 +12966,281 @@ impl WirefinApp {
                             ),
                     ),
             )
-            .child(if active_tf_mode == "transactions" {
-                h_flex()
-                    .h(px(28.))
-                    .pl_3()
-                    .pr_6()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(pal.shell)
-                    .text_size(tokens::FONT_CAPTION)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("timeflow.col.tx")),
-                    )
-                    .child(
-                        div()
-                            .w(px(64.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("timeflow.col.method")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.t("timeflow.col.path")),
-                    )
-                    .child(
-                        div()
-                            .w(px(74.))
-                            .flex_shrink_0()
+            .child({
+                let active_col = self.active_col_resize.map(|d| d.col);
+                let mk_col_handle =
+                    |id: &'static str, col: TableColKey, on_right: bool, cx: &mut Context<Self>| {
+                        let sign = if on_right { 1.0_f32 } else { -1.0_f32 };
+                        let is_dragging = active_col == Some(col);
+                        let mut handle = div()
+                            .id(id)
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(8.))
                             .flex()
+                            .items_center()
                             .justify_center()
-                            .child(self.t("timeflow.col.status")),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("timeflow.col.size")),
-                    )
-                    .child(
-                        div()
-                            .w(px(122.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("timeflow.col.duration")),
-                    )
-            } else {
-                h_flex()
-                    .h(px(28.))
-                    .pl_2()
-                    .pr_6()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(pal.shell)
-                    .text_size(tokens::FONT_CAPTION)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .child(div().w(px(12.)).flex_shrink_0())
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("detail.col_seq")),
-                    )
-                    .child(
-                        div()
-                            .w(px(68.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(self.t("detail.col_time")),
-                    )
-                    .child(
-                        div()
-                            .w(px(24.))
-                            .flex_shrink_0()
-                            .flex()
-                            .justify_center()
-                            .child(self.t("detail.col_dir")),
-                    )
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("detail.col_len")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.t("detail.col_summary")),
-                    )
-                    .child(
-                        div()
-                            .w(px(122.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .text_right()
-                            .child(self.t("detail.col_delta")),
-                    )
+                            .rounded(tokens::RADIUS_XS)
+                            .cursor_col_resize()
+                            .hover(|s| s.bg(pal.primary_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.col_widths.reset(col);
+                                        this.active_col_resize = None;
+                                    } else {
+                                        this.active_col_resize = Some(ColResizeDrag {
+                                            col,
+                                            start_x: f32::from(ev.position.x),
+                                            start_w: this.col_widths.get(col),
+                                            sign,
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(if is_dragging { px(2.) } else { px(1.) })
+                                    .h(px(14.))
+                                    .rounded(tokens::RADIUS_XS)
+                                    .bg(if is_dragging { pal.primary } else { border }),
+                            );
+                        handle = if on_right {
+                            handle.right(px(-8.))
+                        } else {
+                            handle.left(px(-8.))
+                        };
+                        handle
+                    };
+
+                if active_tf_mode == "transactions" {
+                    h_flex()
+                        .h(px(28.))
+                        .pl_3()
+                        .pr_6()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(pal.shell)
+                        .text_size(tokens::FONT_CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_tag_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().truncate().child(self.t("timeflow.col.tx")))
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-tag",
+                                    TableColKey::TxTag,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_method_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .child(self.t("timeflow.col.method")),
+                                )
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-method",
+                                    TableColKey::TxMethod,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.t("timeflow.col.path")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_status_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-status",
+                                    TableColKey::TxStatus,
+                                    false,
+                                    cx,
+                                ))
+                                .child(div().truncate().child(self.t("timeflow.col.status"))),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_size_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-size",
+                                    TableColKey::TxSize,
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("timeflow.col.size")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(tx_dur_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-tx-dur",
+                                    TableColKey::TxDuration,
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("timeflow.col.duration")),
+                                ),
+                        )
+                } else {
+                    h_flex()
+                        .h(px(28.))
+                        .pl_2()
+                        .pr_6()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(pal.shell)
+                        .text_size(tokens::FONT_CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(div().w(px(12.)).flex_shrink_0())
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_seq_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().truncate().child(self.t("detail.col_seq")))
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-seq",
+                                    TableColKey::PktSeq,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_time_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(div().w_full().truncate().child(self.t("detail.col_time")))
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-time",
+                                    TableColKey::PktTime,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(24.))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_center()
+                                .child(self.t("detail.col_dir")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_len_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("detail.col_len")),
+                                )
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-len",
+                                    TableColKey::PktLen,
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.t("detail.col_summary")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(px(pkt_delta_w))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(mk_col_handle(
+                                    "col-rsz-pkt-delta",
+                                    TableColKey::PktDelta,
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_right()
+                                        .child(self.t("detail.col_delta")),
+                                ),
+                        )
+                }
             })
             .child({
                 const MAX_TF_DOTS: usize = 36;
@@ -13092,8 +13519,8 @@ impl WirefinApp {
             "{} {}",
             pkt.direction.glyph(),
             match pkt.direction {
-                Direction::Outbound => crate::i18n::tr("出站 (Client → Server)"),
-                Direction::Inbound => crate::i18n::tr("入站 (Server → Client)"),
+                Direction::Outbound => crate::i18n::tr("请求 (Client → Server)"),
+                Direction::Inbound => crate::i18n::tr("响应 (Server → Client)"),
                 Direction::Retransmission => {
                     if from_client {
                         crate::i18n::tr("重传 (Client → Server)")
@@ -13937,9 +14364,18 @@ impl WirefinApp {
                             .bg(pal.surface)
                             .cursor_pointer()
                             .hover(|s| s.bg(pal.surface_hover))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.toggle_layer_fields(level, cx);
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_layer_fields_expanded(
+                                        level,
+                                        !details_expanded,
+                                        secondary_has_focus,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -21894,18 +22330,52 @@ impl WirefinApp {
                 );
 
             if let Some(ref err) = self.ssh_probe_error {
-                ssh_body = ssh_body.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(tokens::RADIUS_MD)
-                        .border_1()
-                        .border_color(pal.red_bd)
-                        .bg(pal.red_bg)
-                        .text_size(tokens::FONT_CAPTION)
-                        .text_color(pal.red)
-                        .child(SharedString::from(err.clone())),
-                );
+                let (summary, detail) = format_ssh_error_display(err, self.lang());
+                ssh_body =
+                    ssh_body.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .gap(tokens::SPACE_2)
+                            .px_3()
+                            .py_2()
+                            .rounded(tokens::RADIUS_MD)
+                            .border_1()
+                            .border_color(pal.red_bd)
+                            .bg(pal.red_bg)
+                            .child(div().flex_shrink_0().pt(tokens::SPACE_0_5).child(
+                                wf_icon_colored(IconName::CircleAlert, tokens::ICON_XS, pal.red),
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_0_5)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.red)
+                                            .child(SharedString::from(summary)),
+                                    )
+                                    .when_some(detail, |col, raw| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(raw)),
+                                        )
+                                    }),
+                            ),
+                    );
             }
 
             if let Some(ref probe) = self.ssh_probe_result {
@@ -22787,15 +23257,22 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
-        let extra_txs = self.decrypted_txs_for_traces();
-        let active_wf = self
-            .trace_waterfall_id
-            .as_deref()
-            .and_then(|tid| build_trace_waterfall(&self.flows, tid, &extra_txs));
-        let all_traces = if active_wf.is_none() {
-            list_all_traces(&self.flows, &extra_txs)
+        let active_wf = self.trace_waterfall_id.as_deref().and_then(|tid| {
+            self.cached_trace_waterfall
+                .as_ref()
+                .and_then(|(_, _, _, ctid, cinf, wf)| {
+                    (*ctid == tid && *cinf == self.trace_waterfall_show_inferred)
+                        .then_some(wf.as_ref())
+                        .flatten()
+                })
+        });
+        let all_traces: &[TraceSummary] = if active_wf.is_none() {
+            self.cached_trace_list
+                .as_ref()
+                .map(|(_, _, _, list)| list.as_slice())
+                .unwrap_or(&[])
         } else {
-            Vec::new()
+            &[]
         };
 
         let header_title = if active_wf.is_some() {
@@ -22803,41 +23280,38 @@ impl WirefinApp {
         } else {
             self.t("trace.list_title")
         };
-        let header_sub: SharedString = if let Some(ref wf) = active_wf {
+        let wf_header_meta: Option<SharedString> = active_wf.map(|wf| {
             let fmts: Vec<&str> = wf.formats.iter().map(|f| f.label()).collect();
+            let mut extra = String::new();
+            if wf.inferred_spans > 0 {
+                extra.push_str(&format!(" (+{} ~)", wf.inferred_spans));
+            }
+            if wf.total_gap_ms >= 2.0 {
+                extra.push_str(&format!(
+                    " · {} {:.1}ms",
+                    self.t("trace.header_gap"),
+                    wf.total_gap_ms
+                ));
+            }
             SharedString::from(format!(
-                "{} · [{}] · {} flows · {} spans · {} err · {:.1}ms",
+                "{} · [{}] · {} flows · {} spans{} · {} err · {:.1}ms",
                 wf.trace_id,
                 fmts.join("/"),
                 wf.total_flows,
-                wf.total_spans,
+                wf.explicit_spans,
+                extra,
                 wf.error_spans,
                 wf.total_duration_ms
             ))
-        } else {
-            SharedString::from(format!(
-                "{} traces · {}",
-                all_traces.len(),
-                self.t("trace.click_row_hint")
-            ))
-        };
+        });
 
-        let mut body = v_flex()
-            .id("trace-wf-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
-
-        if let Some(ref wf) = active_wf {
-            let total_ms = wf.total_duration_ms.max(0.1);
-            let bar_track_w: f32 = 160.0;
-
-            // Column header
-            body = body.child(
+        let col_header: Option<Div> = if active_wf.is_some() {
+            Some(
                 h_flex()
                     .px_4()
                     .py(tokens::SPACE_1_5)
                     .gap_2()
+                    .flex_shrink_0()
                     .items_center()
                     .border_b_1()
                     .border_color(pal.border)
@@ -22865,11 +23339,171 @@ impl WirefinApp {
                             .text_right()
                             .child(self.t("trace.col.timeline")),
                     ),
+            )
+        } else if !all_traces.is_empty() {
+            Some(
+                h_flex()
+                    .px_4()
+                    .py(tokens::SPACE_1_5)
+                    .gap_3()
+                    .flex_shrink_0()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .bg(pal.workspace)
+                    .text_size(tokens::FONT_MICRO)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.muted)
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex_shrink_0()
+                            .child(self.t("trace.list_col.format")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.t("trace.list_col.trace")),
+                    )
+                    .child(
+                        div()
+                            .w(px(112.))
+                            .flex_shrink_0()
+                            .child(self.t("trace.list_col.status")),
+                    )
+                    .child(
+                        div()
+                            .w(px(74.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(self.t("trace.list_col.duration")),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let mut body = v_flex()
+            .id("trace-wf-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+
+        if let Some(wf) = active_wf {
+            let tid_body_ctx = wf.trace_id.clone();
+            body = body.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.trace_ctx_menu = Some(TraceCtxMenu {
+                        pos: ev.position,
+                        trace_id: tid_body_ctx.clone(),
+                        span_flow_id: None,
+                        span_tx_index: None,
+                        span_id: None,
+                        in_waterfall: true,
+                    });
+                    cx.notify();
+                }),
             );
+            let total_ms = wf.total_duration_ms.max(0.1);
+            let bar_track_w: f32 = 160.0;
+
+            let inferred_badge_lbl = self.t("trace.inferred_badge");
+            let inferred_tip_lbl = self.t("trace.inferred_tip");
+            let gap_label_lbl = self.t("trace.gap_label");
+            let gap_hint_lbl = self.t("trace.gap_hint");
 
             for (idx, span) in wf.spans.iter().enumerate() {
+                if let Some(gap_ms) = span.gap_before_ms {
+                    let gap_left_ratio = (span.gap_start_offset_ms.unwrap_or(0.0) / total_ms)
+                        .clamp(0.0, 0.96) as f32;
+                    let gap_width_ratio =
+                        (gap_ms / total_ms).clamp(0.02, 1.0 - gap_left_ratio as f64) as f32;
+                    let gap_left = gap_left_ratio * bar_track_w;
+                    let gap_w = (gap_width_ratio * bar_track_w)
+                        .max(4.0)
+                        .min(bar_track_w - gap_left);
+                    body = body.child(
+                        h_flex()
+                            .px_4()
+                            .py(tokens::SPACE_0_5)
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .bg(pal.workspace)
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.amber)
+                                            .child(SharedString::from(format!(
+                                                "⋯ {gap_label_lbl} +{gap_ms:.1}ms"
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.placeholder)
+                                            .child(SharedString::from(format!("({gap_hint_lbl})"))),
+                                    ),
+                            )
+                            .child(div().w(px(76.)).flex_shrink_0())
+                            .child(div().w(px(136.)).flex_shrink_0())
+                            .child(
+                                h_flex()
+                                    .w(px(236.))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(tokens::SPACE_2)
+                                    .child(
+                                        div()
+                                            .w(px(68.))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.amber)
+                                            .child(SharedString::from(format!("+{gap_ms:.1}ms"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(bar_track_w))
+                                            .h(px(8.))
+                                            .rounded(tokens::RADIUS_XS)
+                                            .bg(pal.bar_track)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(1.))
+                                                    .left(px(gap_left))
+                                                    .w(px(gap_w))
+                                                    .h(px(6.))
+                                                    .rounded(tokens::RADIUS_XS)
+                                                    .border_1()
+                                                    .border_color(pal.amber_bd)
+                                                    .bg(pal.amber_bg),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+
                 let fid = span.flow_id;
                 let tx_idx = span.tx_index;
+                let is_inferred = span.correlation == TraceSpanCorrelation::InferredWindow;
                 let indent_px = 14.0 + (span.depth.min(6) as f32) * 18.0;
                 let (st_fg, st_bg, st_bd) = match span.severity {
                     Severity::Error => (pal.red, pal.red_bg, pal.red_bd),
@@ -22879,7 +23513,13 @@ impl WirefinApp {
                 let bar_color = match span.severity {
                     Severity::Error => pal.red,
                     Severity::Warn => pal.amber,
-                    Severity::Ok => pal.blue,
+                    Severity::Ok => {
+                        if is_inferred {
+                            pal.violet
+                        } else {
+                            pal.blue
+                        }
+                    }
                 };
                 let left_ratio = (span.offset_ms / total_ms).clamp(0.0, 0.96) as f32;
                 let width_ratio =
@@ -22890,16 +23530,30 @@ impl WirefinApp {
                     .min(bar_track_w - bar_left);
 
                 let span_sub = {
-                    let mut parts = vec![format!("#{} {}", fid.0, span.endpoint)];
+                    let hop_str = match (&span.caller_service, &span.target_service) {
+                        (Some(from_svc), Some(to_svc)) => {
+                            format!("#{} {from_svc} → {to_svc} ({})", fid.0, span.endpoint)
+                        }
+                        (Some(from_svc), None) => {
+                            format!("#{} {from_svc} → {}", fid.0, span.endpoint)
+                        }
+                        (None, Some(to_svc)) => {
+                            format!("#{} → {to_svc} ({})", fid.0, span.endpoint)
+                        }
+                        (None, None) => format!("#{} {}", fid.0, span.endpoint),
+                    };
+                    let mut parts = vec![hop_str];
                     if let Some(ref p) = span.process_name {
                         parts.push(p.clone());
                     }
-                    if let Some(ref psvc) = span.trace.parent_service {
-                        parts.push(format!("from {psvc}"));
-                    }
                     if let Some(ref sid) = span.trace.span_id {
-                        let short_sid: String = sid.chars().take(10).collect();
-                        parts.push(format!("span={short_sid}"));
+                        parts.push(format!("span={}", format_short_span_id(sid)));
+                    }
+                    if let Some(ref pep) = span.trace.parent_endpoint
+                        && !pep.trim().is_empty()
+                        && !pep.eq_ignore_ascii_case(&span.target)
+                    {
+                        parts.push(format!("entry={pep}"));
                     }
                     parts.join(" · ")
                 };
@@ -22917,6 +23571,8 @@ impl WirefinApp {
                     pill_badge(hint, fg, bg, bd)
                 });
 
+                let wf_tid_for_row = wf.trace_id.clone();
+                let span_id_for_row = span.trace.span_id.clone();
                 body = body.child(
                     h_flex()
                         .id(("trace-span-row", idx))
@@ -22929,6 +23585,8 @@ impl WirefinApp {
                         .border_color(pal.border)
                         .bg(if span.severity == Severity::Error {
                             pal.red_bg
+                        } else if is_inferred {
+                            pal.workspace
                         } else {
                             pal.surface
                         })
@@ -22938,23 +23596,21 @@ impl WirefinApp {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let target_visible =
-                                    this.compute_visible_flows().0.iter().any(|f| f.id == fid);
-                                if !target_visible {
-                                    this.search_draft.clear();
-                                    this.filter_chips.clear();
-                                    this.applied_filter_chips.clear();
-                                    this.filter.clear_all();
-                                    this.search_input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
-                                }
-                                this.select_flow(fid, cx);
-                                if let Some(ti) = tx_idx {
-                                    this.selected_tx_index = Some(ti);
-                                    this.timeflow_view_mode = "transactions";
-                                }
-                                this.trace_waterfall_open = false;
+                                this.jump_to_trace_span(fid, tx_idx, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.trace_ctx_menu = Some(TraceCtxMenu {
+                                    pos: ev.position,
+                                    trace_id: wf_tid_for_row.clone(),
+                                    span_flow_id: Some(fid),
+                                    span_tx_index: tx_idx,
+                                    span_id: span_id_for_row.clone(),
+                                    in_waterfall: true,
+                                });
                                 cx.notify();
                             }),
                         )
@@ -22968,12 +23624,51 @@ impl WirefinApp {
                                         .items_center()
                                         .gap(tokens::SPACE_1_5)
                                         .min_w_0()
+                                        .when(span.depth > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(pal.placeholder)
+                                                    .child("└"),
+                                            )
+                                        })
                                         .child(pill_badge(
                                             span.protocol.clone(),
-                                            pal.violet,
-                                            pal.violet_bg,
-                                            pal.violet_bd,
+                                            if is_inferred { pal.blue } else { pal.violet },
+                                            if is_inferred {
+                                                pal.blue_bg
+                                            } else {
+                                                pal.violet_bg
+                                            },
+                                            if is_inferred {
+                                                pal.blue_bd
+                                            } else {
+                                                pal.violet_bd
+                                            },
                                         ))
+                                        .when(is_inferred, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("trace-inferred-badge", idx))
+                                                    .flex_shrink_0()
+                                                    .tooltip(move |window, cx| {
+                                                        wf_help_tooltip(
+                                                            inferred_tip_lbl,
+                                                            pal,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .child(pill_badge(
+                                                        inferred_badge_lbl,
+                                                        pal.muted,
+                                                        pal.shell,
+                                                        pal.border_strong,
+                                                    )),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex_shrink_0()
@@ -22990,7 +23685,11 @@ impl WirefinApp {
                                                 .truncate()
                                                 .font_family(mono.clone())
                                                 .text_size(tokens::FONT_COMPACT)
-                                                .text_color(pal.fg)
+                                                .text_color(if is_inferred {
+                                                    pal.muted
+                                                } else {
+                                                    pal.fg
+                                                })
                                                 .child(SharedString::from(span.target.clone())),
                                         ),
                                 )
@@ -23057,7 +23756,7 @@ impl WirefinApp {
                                         .h(px(10.))
                                         .rounded(tokens::RADIUS_XS)
                                         .bg(pal.bar_track)
-                                        .child(
+                                        .child(if is_inferred {
                                             div()
                                                 .absolute()
                                                 .top(px(1.))
@@ -23065,8 +23764,19 @@ impl WirefinApp {
                                                 .w(px(bar_w))
                                                 .h(px(8.))
                                                 .rounded(tokens::RADIUS_XS)
-                                                .bg(bar_color),
-                                        ),
+                                                .border_1()
+                                                .border_color(bar_color)
+                                                .bg(pal.violet_bg)
+                                        } else {
+                                            div()
+                                                .absolute()
+                                                .top(px(1.))
+                                                .left(px(bar_left))
+                                                .w(px(bar_w))
+                                                .h(px(8.))
+                                                .rounded(tokens::RADIUS_XS)
+                                                .bg(bar_color)
+                                        }),
                                 ),
                         ),
                 );
@@ -23120,16 +23830,42 @@ impl WirefinApp {
                             MouseButton::Left,
                             cx.listener(move |this, _, _window, cx| {
                                 cx.stop_propagation();
+                                this.trace_ctx_menu = None;
                                 this.trace_waterfall_id = Some(tid_click.clone());
                                 cx.notify();
                             }),
                         )
-                        .child(pill_badge(
-                            fmts_str,
-                            pal.violet,
-                            pal.violet_bg,
-                            pal.violet_bd,
-                        ))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let tid_ctx = summary.trace_id.clone();
+                                move |this, ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.trace_ctx_menu = Some(TraceCtxMenu {
+                                        pos: ev.position,
+                                        trace_id: tid_ctx.clone(),
+                                        span_flow_id: None,
+                                        span_tx_index: None,
+                                        span_id: None,
+                                        in_waterfall: false,
+                                    });
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(56.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(pill_badge(
+                                    fmts_str,
+                                    pal.violet,
+                                    pal.violet_bg,
+                                    pal.violet_bd,
+                                )),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -23179,22 +23915,38 @@ impl WirefinApp {
                                         ))),
                                 ),
                         )
-                        .when(has_err, |el| {
-                            el.child(pill_badge(
-                                format!("{} err", summary.error_spans),
-                                pal.red,
-                                pal.red_bg,
-                                pal.red_bd,
-                            ))
-                        })
-                        .when(has_retrans, |el| {
-                            el.child(pill_badge(
-                                format!("{} retrans", summary.total_retransmissions),
-                                pal.amber,
-                                pal.amber_bg,
-                                pal.amber_bd,
-                            ))
-                        })
+                        .child(
+                            h_flex()
+                                .w(px(112.))
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                .when(has_err, |el| {
+                                    el.child(pill_badge(
+                                        format!("{} err", summary.error_spans),
+                                        pal.red,
+                                        pal.red_bg,
+                                        pal.red_bd,
+                                    ))
+                                })
+                                .when(has_retrans, |el| {
+                                    el.child(pill_badge(
+                                        format!("{} retrans", summary.total_retransmissions),
+                                        pal.amber,
+                                        pal.amber_bg,
+                                        pal.amber_bd,
+                                    ))
+                                })
+                                .when(!has_err && !has_retrans, |el| {
+                                    el.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.placeholder)
+                                            .child("—"),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .w(px(74.))
@@ -23212,12 +23964,35 @@ impl WirefinApp {
             }
         }
 
-        let wf_tid_actions = active_wf.as_ref().map(|w| w.trace_id.clone());
+        let wf_header_controls = active_wf.map(|w| (w.trace_id.clone(), w.inferred_available));
+        let trace_total_count = all_traces.len();
+        let footer_summary: SharedString = if let Some(wf) = active_wf {
+            SharedString::from(format!(
+                "{} flows · {} spans · {:.1}ms",
+                wf.total_flows, wf.total_spans, wf.total_duration_ms
+            ))
+        } else if trace_total_count > 200 {
+            SharedString::from(
+                self.t("trace.footer.count_capped")
+                    .replace("{n}", &trace_total_count.to_string()),
+            )
+        } else {
+            SharedString::from(
+                self.t("trace.footer.count")
+                    .replace("{n}", &trace_total_count.to_string()),
+            )
+        };
+
+        let back_tip = self.t("trace.back_list");
+        let inferred_tip = self.t("trace.inferred_tip");
+        let inferred_toggle_lbl = self.t("trace.inferred_toggle");
+        let show_inferred = self.trace_waterfall_show_inferred;
 
         modal_overlay("trace-wf-backdrop", dark)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
+                    this.trace_ctx_menu = None;
                     this.trace_waterfall_open = false;
                     cx.stop_propagation();
                     cx.notify();
@@ -23225,135 +24000,396 @@ impl WirefinApp {
             )
             .child(
                 modal_card("trace-wf-card", ModalTier::Wide, pal)
-                    .child(
-                        modal_header_bar(pal)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(tokens::SPACE_0_5)
-                                    .child(modal_title(header_title, pal))
-                                    .child(
+                    .child({
+                        let mut hdr = modal_header_bar(pal);
+                        if let Some((ref tid, _)) = wf_header_controls {
+                            let tid_hdr_ctx = tid.clone();
+                            hdr = hdr.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.trace_ctx_menu = Some(TraceCtxMenu {
+                                        pos: ev.position,
+                                        trace_id: tid_hdr_ctx.clone(),
+                                        span_flow_id: None,
+                                        span_tx_index: None,
+                                        span_id: None,
+                                        in_waterfall: true,
+                                    });
+                                    cx.notify();
+                                }),
+                            );
+                        }
+                        hdr.when(wf_header_controls.is_some(), |bar| {
+                            bar.child(
+                                div()
+                                    .id("trace-wf-back")
+                                    .w(tokens::CLOSE_BTN_SIZE)
+                                    .h(tokens::CLOSE_BTN_SIZE)
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(tokens::RADIUS_MD)
+                                    .cursor_pointer()
+                                    .text_color(pal.muted)
+                                    .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(back_tip).build(window, cx)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.trace_ctx_menu = None;
+                                            this.trace_waterfall_id = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(wf_icon(IconName::MoveLeft, tokens::ICON_SM)),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_0_5)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(tokens::SPACE_2)
+                                        .min_w_0()
+                                        .child(modal_title(header_title, pal))
+                                        .when(active_wf.is_none(), |row| {
+                                            row.child(pill_badge(
+                                                trace_total_count.to_string(),
+                                                pal.muted,
+                                                pal.surface,
+                                                pal.border,
+                                            ))
+                                        }),
+                                )
+                                .when_some(wf_header_meta, |col, meta| {
+                                    col.child(
                                         div()
                                             .font_family(mono.clone())
                                             .text_size(tokens::FONT_CAPTION)
                                             .text_color(pal.muted)
                                             .truncate()
-                                            .child(header_sub),
-                                    ),
+                                            .child(meta),
+                                    )
+                                }),
+                        )
+                        .when_some(wf_header_controls, |bar, (_, inferred_avail)| {
+                            let label_text = if inferred_avail > 0 {
+                                format!("{inferred_toggle_lbl} ({inferred_avail})")
+                            } else {
+                                inferred_toggle_lbl.to_string()
+                            };
+                            bar.child(
+                                h_flex()
+                                    .id("trace-wf-inferred-toggle")
+                                    .flex_shrink_0()
+                                    .h(tokens::CONTROL_H_SM)
+                                    .px(tokens::SPACE_2)
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .rounded(tokens::RADIUS_MD)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface_hover))
+                                    .tooltip(move |window, cx| {
+                                        wf_help_tooltip(inferred_tip, pal, window, cx)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.trace_waterfall_show_inferred =
+                                                !this.trace_waterfall_show_inferred;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if show_inferred {
+                                                pal.fg
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .child(SharedString::from(label_text)),
+                                    )
+                                    .child(mac_switch(
+                                        "trace-wf-inferred-switch",
+                                        show_inferred,
+                                        pal,
+                                    )),
                             )
-                            .child(modal_close_btn("trace-wf-close", pal).on_mouse_down(
+                            .child(div().w(px(1.)).h(px(14.)).flex_shrink_0().bg(pal.border))
+                        })
+                        .child(
+                            modal_close_btn("trace-wf-close", pal).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _window, cx| {
                                     cx.stop_propagation();
+                                    this.trace_ctx_menu = None;
                                     this.trace_waterfall_open = false;
                                     cx.notify();
                                 }),
-                            )),
-                    )
-                    .when_some(wf_tid_actions, |card, tid| {
-                        let tid_copy = tid.clone();
-                        let tid_flt = tid;
-                        card.child(
-                            h_flex()
-                                .px_4()
-                                .py(tokens::SPACE_2)
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .border_b_1()
-                                .border_color(pal.border)
-                                .bg(pal.workspace)
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            toolbar_pill_btn(
-                                                "trace-wf-back",
-                                                IconName::MoveLeft,
-                                                self.t("trace.back_list"),
-                                                false,
-                                                pal.primary,
-                                                pal.primary_bg,
-                                                pal.primary_bd,
-                                                pal,
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.trace_waterfall_id = None;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            toolbar_pill_btn(
-                                                "trace-wf-copy",
-                                                IconName::Copy,
-                                                self.t("trace.copy_id"),
-                                                false,
-                                                pal.primary,
-                                                pal.primary_bg,
-                                                pal.primary_bd,
-                                                pal,
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    copy_text_to_clipboard(&tid_copy, cx);
-                                                    this.update_status = crate::tr_fmt!(
-                                                        "已复制 Trace ID：{tid_copy}",
-                                                        "Copied Trace ID: {tid_copy}"
-                                                    );
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            toolbar_pill_btn(
-                                                "trace-wf-filter",
-                                                IconName::Funnel,
-                                                self.t("trace.filter_by"),
-                                                false,
-                                                pal.primary,
-                                                pal.primary_bg,
-                                                pal.primary_bd,
-                                                pal,
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let expr = format!("trace.id == \"{tid_flt}\"");
-                                                    this.filter_chips.clear();
-                                                    this.applied_filter_chips.clear();
-                                                    this.search_draft = expr.clone();
-                                                    this.filter.search_text = expr.clone();
-                                                    this.df_sug_dismissed = true;
-                                                    this.df_sug_navigated = false;
-                                                    this.search_input.update(cx, |inp, cx| {
-                                                        inp.set_value(expr, window, cx);
-                                                    });
-                                                    this.trace_waterfall_open = false;
-                                                    this.reconcile_selection();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_MICRO)
-                                        .text_color(pal.muted)
-                                        .child(self.t("trace.click_span_hint")),
-                                ),
+                            ),
                         )
                     })
-                    .child(body),
+                    .when_some(col_header, |card, hdr| card.child(hdr))
+                    .child(body)
+                    .child(
+                        h_flex()
+                            .h(px(40.))
+                            .px(tokens::SPACE_4)
+                            .flex_shrink_0()
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .rounded_b(tokens::RADIUS_MODAL_INNER)
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .bg(pal.shell)
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(pal.muted)
+                                    .child(footer_summary),
+                            )
+                            .child(
+                                action_btn_secondary(
+                                    "trace-wf-footer-close",
+                                    self.t("common.close"),
+                                    false,
+                                    pal,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.trace_ctx_menu = None;
+                                        this.trace_waterfall_open = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
             )
+    }
+
+    fn render_trace_ctx_menu(
+        &self,
+        menu: &TraceCtxMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let icon_style = |icon: IconName| MenuItemStyle {
+            icon: Some(icon),
+            reserve_icon_gutter: true,
+            ..MenuItemStyle::default()
+        };
+
+        let item_count = if menu.in_waterfall {
+            3 + usize::from(menu.span_flow_id.is_some()) + usize::from(menu.span_id.is_some())
+        } else {
+            3
+        };
+        let sep_count = if menu.in_waterfall {
+            1 + usize::from(menu.span_flow_id.is_some())
+        } else {
+            1
+        };
+        let est_w = px(208.);
+        let est_h = estimate_menu_height(item_count, sep_count);
+        let placement =
+            compute_context_menu_placement(menu.pos, window.viewport_size(), est_w, est_h);
+
+        let tid_open = menu.trace_id.clone();
+        let tid_copy = menu.trace_id.clone();
+        let tid_filter = menu.trace_id.clone();
+        let span_fid = menu.span_flow_id;
+        let span_tx = menu.span_tx_index;
+        let span_id = menu.span_id.clone();
+
+        let mut panel = menu_panel(pal, px(196.))
+            .absolute()
+            .left(placement.left)
+            .when_some(placement.top, |el, y| el.top(y))
+            .when_some(placement.bottom, |el, y| el.bottom(y));
+
+        if !menu.in_waterfall {
+            panel = panel
+                .child(
+                    menu_item_shell(
+                        "tctx-open-wf",
+                        "tctx-grp-open-wf",
+                        self.t("trace.ctx.open_waterfall"),
+                        None,
+                        mono.clone(),
+                        icon_style(IconName::Layers),
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.trace_ctx_menu = None;
+                            this.trace_waterfall_id = Some(tid_open.clone());
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(self.menu_sep(cx));
+        } else if let Some(fid) = span_fid {
+            let jump_lbl = self
+                .t("trace.ctx.jump_flow")
+                .replace("{id}", &fid.0.to_string());
+            panel = panel
+                .child(
+                    menu_item_shell(
+                        "tctx-jump-flow",
+                        "tctx-grp-jump-flow",
+                        SharedString::from(jump_lbl),
+                        None,
+                        mono.clone(),
+                        icon_style(IconName::MoveRight),
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.jump_to_trace_span(fid, span_tx, window, cx);
+                        }),
+                    ),
+                )
+                .child(self.menu_sep(cx));
+        }
+
+        panel = panel.child(
+            menu_item_shell(
+                "tctx-copy-tid",
+                "tctx-grp-copy-tid",
+                self.t("trace.copy_id"),
+                None,
+                mono.clone(),
+                icon_style(IconName::Copy),
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    cx.stop_propagation();
+                    copy_text_to_clipboard(&tid_copy, cx);
+                    this.update_status = crate::tr_fmt!(
+                        "已复制 Trace ID：{tid_copy}",
+                        "Copied Trace ID: {tid_copy}"
+                    );
+                    this.trace_ctx_menu = None;
+                    cx.notify();
+                }),
+            ),
+        );
+
+        if let Some(sid) = span_id {
+            panel = panel.child(
+                menu_item_shell(
+                    "tctx-copy-sid",
+                    "tctx-grp-copy-sid",
+                    self.t("trace.ctx.copy_span_id"),
+                    None,
+                    mono.clone(),
+                    icon_style(IconName::Copy),
+                    pal,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        copy_text_to_clipboard(&sid, cx);
+                        this.update_status =
+                            crate::tr_fmt!("已复制 Span ID：{sid}", "Copied Span ID: {sid}");
+                        this.trace_ctx_menu = None;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        panel = panel.child(
+            menu_item_shell(
+                "tctx-filter",
+                "tctx-grp-filter",
+                self.t("trace.filter_by"),
+                None,
+                mono.clone(),
+                icon_style(IconName::Funnel),
+                pal,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.filter_by_trace_id(&tid_filter, window, cx);
+                }),
+            ),
+        );
+
+        if menu.in_waterfall {
+            panel = panel.child(self.menu_sep(cx)).child(
+                menu_item_shell(
+                    "tctx-back-list",
+                    "tctx-grp-back-list",
+                    self.t("trace.back_list"),
+                    None,
+                    mono,
+                    icon_style(IconName::MoveLeft),
+                    pal,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.trace_ctx_menu = None;
+                        this.trace_waterfall_id = None;
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        deferred(
+            div()
+                .id("trace-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.trace_ctx_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.trace_ctx_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(panel),
+        )
+        .with_priority(50)
     }
 
     fn render_stats_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -25419,19 +26455,38 @@ impl WirefinApp {
                     .min_w_0()
                     .items_center()
                     .gap(tokens::SPACE_3)
-                    .child(
+                    .child({
+                        let mcp_http_on = self
+                            .mcp_http_handle
+                            .as_ref()
+                            .is_some_and(|h| h.is_running());
+                        let mcp_active = mcp_http_on || self.mcp_local_settings.stdio_enabled;
                         h_flex()
+                            .id("status-mcp-indicator")
+                            .h(px(18.))
+                            .px(tokens::SPACE_1)
                             .gap(tokens::SPACE_1)
                             .items_center()
-                            .child(status_dot(ok))
+                            .rounded(tokens::RADIUS_SM)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings_tab = "mcp";
+                                this.open_settings(window, cx);
+                            }))
+                            .child(status_dot(if mcp_active { ok } else { pal.placeholder }))
                             .child(
                                 div()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_CAPTION)
                                     .text_color(muted)
-                                    .child(self.t("status.mcp_ready")),
-                            ),
-                    )
+                                    .child(if mcp_active {
+                                        self.t("status.mcp_ready")
+                                    } else {
+                                        self.t("status.mcp_off")
+                                    }),
+                            )
+                    })
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         h_flex()
@@ -25521,6 +26576,74 @@ impl WirefinApp {
                     .flex_shrink_0()
                     .items_center()
                     .gap(tokens::SPACE_3)
+                    .when(self.capture_running || self.live.traffic.total > 0, |row| {
+                        let is_ssh = self
+                            .active_capture_label
+                            .as_deref()
+                            .is_some_and(|l| l.starts_with("SSH"));
+                        let rate_bps = self.live.traffic.bytes_per_sec;
+                        let rate_str = format_traffic_rate(rate_bps);
+                        let mbps_str = format_traffic_mbps(rate_bps);
+                        let total_str = format_bytes(self.live.traffic.total);
+                        let (icon_col, text_col) = if !self.capture_running {
+                            (muted, muted)
+                        } else if rate_bps >= 10.0 * 1024.0 * 1024.0 {
+                            (pal.red, pal.red)
+                        } else if rate_bps >= 2.0 * 1024.0 * 1024.0 {
+                            (pal.amber, pal.amber)
+                        } else {
+                            (pal.blue, pal.fg)
+                        };
+                        let label = if self.capture_running {
+                            let prefix = if is_ssh {
+                                self.t("status.traffic.ssh")
+                            } else {
+                                self.t("status.traffic.local_rate")
+                            };
+                            format!("{prefix} {rate_str} · {total_str}")
+                        } else {
+                            let prefix = if is_ssh {
+                                self.t("status.traffic.ssh")
+                            } else {
+                                self.t("status.traffic.local_total")
+                            };
+                            format!("{prefix} {total_str}")
+                        };
+                        let tip_tpl = if is_ssh {
+                            self.t("status.traffic.tip_ssh")
+                        } else {
+                            self.t("status.traffic.tip_local")
+                        };
+                        let tip_text = tip_tpl
+                            .replace("{rate}", &rate_str)
+                            .replace("{mbps}", &mbps_str)
+                            .replace("{total}", &total_str);
+                        row.child(
+                            h_flex()
+                                .id("status-live-traffic")
+                                .h(px(18.))
+                                .gap(tokens::SPACE_1)
+                                .items_center()
+                                .px(tokens::SPACE_1_5)
+                                .rounded(tokens::RADIUS_SM)
+                                .tooltip(move |window, cx| {
+                                    wf_help_tooltip(tip_text.clone(), pal, window, cx)
+                                })
+                                .child(wf_icon_colored(
+                                    IconName::Activity,
+                                    tokens::ICON_XS,
+                                    icon_col,
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(text_col)
+                                        .child(SharedString::from(label)),
+                                ),
+                        )
+                        .child(div().w(px(1.)).h(px(12.)).bg(border))
+                    })
                     .child(
                         div()
                             .font_family(mono.clone())
@@ -25916,6 +27039,7 @@ impl Render for WirefinApp {
         }
         self.reconcile_selection();
         self.ensure_current_flow_deep_cached();
+        self.ensure_trace_modal_cached();
         let menu_state = self.current_menu_state();
         self.sync_native_menus_if_needed(cx);
 
@@ -25969,7 +27093,8 @@ impl Render for WirefinApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
                     let had_drag = this.dragging_pane.take().is_some()
-                        || this.pane_drop_target.take().is_some();
+                        || this.pane_drop_target.take().is_some()
+                        || this.active_col_resize.take().is_some();
                     if had_drag {
                         cx.notify();
                     }
@@ -26045,6 +27170,9 @@ impl Render for WirefinApp {
             .when(self.trace_waterfall_open, |this| {
                 this.child(self.render_trace_waterfall_modal(cx))
             })
+            .when_some(self.trace_ctx_menu.as_ref(), |this, menu| {
+                this.child(self.render_trace_ctx_menu(menu, window, cx))
+            })
             .when(self.expert_info_open, |this| {
                 this.child(self.render_expert_info_modal(cx))
             })
@@ -26062,6 +27190,41 @@ impl Render for WirefinApp {
             })
             // Always-available application & navigation actions
             .on_action(cx.listener(Self::on_toggle_theme))
+            .when(self.active_col_resize.is_some(), |root| {
+                root.child(deferred(
+                    div()
+                        .id("col-resize-drag-shield")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .cursor_col_resize()
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                            let Some(drag) = this.active_col_resize else {
+                                return;
+                            };
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.active_col_resize = None;
+                                cx.notify();
+                                return;
+                            }
+                            let dx = f32::from(ev.position.x) - drag.start_x;
+                            let next_w = drag.start_w + dx * drag.sign;
+                            let prev_w = this.col_widths.get(drag.col);
+                            this.col_widths.set_clamped(drag.col, next_w);
+                            if (this.col_widths.get(drag.col) - prev_w).abs() >= 0.5 {
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                                if this.active_col_resize.take().is_some() {
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                ))
+            })
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_open_capture_file))
@@ -26450,7 +27613,10 @@ fn classify_field_anomaly(
     if val_l.contains("retrans") {
         return Some((false, crate::i18n::tr("重传")));
     }
-    if val_l.contains("timeout") || val_l.contains("fatal") || val_l.contains("unreachable") {
+    if (val_l.contains("timeout") && name_l != "keep-alive" && !val_l.contains("timeout="))
+        || val_l.contains("fatal")
+        || val_l.contains("unreachable")
+    {
         return Some((true, crate::i18n::tr("异常")));
     }
     if direction == Direction::Error && name_l.contains("flag") && val_l.contains("fin") {
@@ -26917,6 +28083,112 @@ fn parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)
     Some((label, url, k + 1))
 }
 
+fn format_ssh_error_display(raw: &str, lang: UiLang) -> (String, Option<String>) {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("invalid packet:")
+        .or_else(|| raw.trim().strip_prefix("I/O error:"))
+        .unwrap_or(raw)
+        .trim();
+    let lower = cleaned.to_ascii_lowercase();
+    let zh = lang == UiLang::ZhCn;
+
+    let hint = if lower.contains("kex_exchange_identification")
+        || lower.contains("connection reset by peer")
+    {
+        Some(if zh {
+            "SSH 握手被远端复位断开（常见原因：hosts.allow/deny 限制、需经跳板机访问、防爆破限频或并发连接超限）"
+        } else {
+            "SSH handshake was reset by peer (check hosts.allow/deny, ProxyJump requirement, rate-limiting, or MaxStartups)"
+        })
+    } else if lower.contains("permission denied") {
+        Some(if zh {
+            "SSH 认证被拒绝（请检查用户名、密码认证开关或私钥路径）"
+        } else {
+            "SSH authentication denied (verify username, password auth toggle, or identity key)"
+        })
+    } else if lower.contains("connection refused") {
+        Some(if zh {
+            "目标 SSH 端口拒绝连接（请核对端口号及远端 sshd 服务状态）"
+        } else {
+            "SSH connection refused (verify port number and remote sshd service)"
+        })
+    } else if lower.contains("timed out") {
+        Some(if zh {
+            "SSH 连接超时（请检查网络连通性、防火墙策略或开启跳板机）"
+        } else {
+            "SSH connection timed out (check network reachability, firewall, or ProxyJump)"
+        })
+    } else if lower.contains("host key verification failed") {
+        Some(if zh {
+            "远端主机指纹校验失败（密钥可能已变更，请检查 ~/.ssh/known_hosts）"
+        } else {
+            "Host key verification failed (remote key may have changed; check ~/.ssh/known_hosts)"
+        })
+    } else if lower.contains("could not resolve hostname")
+        || lower.contains("nodename nor servname")
+    {
+        Some(if zh {
+            "无法解析目标主机名（请核对 IP / 域名或 ~/.ssh/config 别名）"
+        } else {
+            "Could not resolve hostname (check IP, domain, or ~/.ssh/config alias)"
+        })
+    } else if lower.contains("no route to host") || lower.contains("network is unreachable") {
+        Some(if zh {
+            "目标网络不可达（请检查路由、VPN 或跳板机配置）"
+        } else {
+            "No route to host (check routing, VPN, or jump host settings)"
+        })
+    } else if lower.contains("remote ebpf tls decryption unavailable") {
+        Some(if zh {
+            "远端 eBPF HTTPS 解密不可用（可关闭 HTTPS 解密开关后普通抓包）"
+        } else {
+            "Remote eBPF HTTPS decryption unavailable (disable HTTPS Decrypt for standard capture)"
+        })
+    } else {
+        None
+    };
+
+    match hint {
+        Some(summary) => (summary.to_string(), Some(cleaned.to_string())),
+        None => (cleaned.to_string(), None),
+    }
+}
+
+fn format_traffic_rate(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0 B/s".to_string();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes_per_sec >= GB {
+        format!("{:.2} GB/s", bytes_per_sec / GB)
+    } else if bytes_per_sec >= MB {
+        format!("{:.2} MB/s", bytes_per_sec / MB)
+    } else if bytes_per_sec >= KB {
+        format!("{:.1} KB/s", bytes_per_sec / KB)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
+    }
+}
+
+fn format_traffic_mbps(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return "0.00 Mbps".to_string();
+    }
+    let bits_per_sec = bytes_per_sec * 8.0;
+    if bits_per_sec >= 1_000_000_000.0 {
+        format!("{:.2} Gbps", bits_per_sec / 1_000_000_000.0)
+    } else if bits_per_sec >= 1_000_000.0 {
+        format!("{:.2} Mbps", bits_per_sec / 1_000_000.0)
+    } else if bits_per_sec >= 1_000.0 {
+        format!("{:.1} Kbps", bits_per_sec / 1_000.0)
+    } else {
+        format!("{:.0} bps", bits_per_sec)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26990,5 +28262,68 @@ mod tests {
         let hint = summarize_hidden_layer_fields(&layer.fields, &secondary);
         assert!(hint.contains("3 项 Options") || hint.contains("3 Options"));
         assert!(hint.contains("流内分析") || hint.contains("Flow Analysis"));
+    }
+
+    #[test]
+    fn formats_live_traffic_rate_and_mbps() {
+        assert_eq!(format_traffic_rate(0.0), "0 B/s");
+        assert_eq!(format_traffic_rate(512.0), "512 B/s");
+        assert_eq!(format_traffic_rate(1536.0), "1.5 KB/s");
+        assert_eq!(format_traffic_rate(2.5 * 1024.0 * 1024.0), "2.50 MB/s");
+        assert_eq!(format_traffic_mbps(0.0), "0.00 Mbps");
+        assert_eq!(format_traffic_mbps(125_000.0), "1.00 Mbps");
+        assert_eq!(format_traffic_mbps(12_500.0), "100.0 Kbps");
+    }
+
+    #[test]
+    fn formats_ssh_errors_without_invalid_packet_prefix() {
+        let (summary, detail) = format_ssh_error_display(
+            "invalid packet: kex_exchange_identification: read: Connection reset by peer\nConnection reset by 192.40.0.214 port 22",
+            UiLang::ZhCn,
+        );
+        assert!(summary.contains("SSH 握手被远端复位断开"));
+        let raw = detail.expect("keeps raw ssh detail");
+        assert!(!raw.contains("invalid packet"));
+        assert!(raw.contains("192.40.0.214 port 22"));
+
+        let (plain_summary, plain_detail) =
+            format_ssh_error_display("请先填写主机地址", UiLang::ZhCn);
+        assert_eq!(plain_summary, "请先填写主机地址");
+        assert!(plain_detail.is_none());
+    }
+
+    #[test]
+    fn table_col_widths_clamp_and_reset_cleanly() {
+        let mut w = TableColWidths::default();
+        assert_eq!(w.get(TableColKey::TxMethod), 108.0);
+        w.set_clamped(TableColKey::TxMethod, 500.0);
+        assert_eq!(w.get(TableColKey::TxMethod), 260.0);
+        w.set_clamped(TableColKey::TxMethod, 10.0);
+        assert_eq!(w.get(TableColKey::TxMethod), 56.0);
+        w.reset(TableColKey::TxMethod);
+        assert_eq!(w.get(TableColKey::TxMethod), 108.0);
+    }
+
+    #[test]
+    fn keep_alive_timeout_header_is_not_flagged_as_error() {
+        assert!(
+            classify_field_anomaly(
+                "HTTP/1.1 (Response)",
+                "Keep-Alive",
+                "timeout=60",
+                Direction::Inbound
+            )
+            .is_none()
+        );
+        assert!(
+            classify_field_anomaly(
+                "HTTP/1.1 (Response)",
+                "Keep-Alive",
+                "timeout=5, max=100",
+                Direction::Inbound
+            )
+            .is_none()
+        );
+        assert!(classify_field_anomaly("DNS", "Status", "DNS Timeout", Direction::Error).is_some());
     }
 }

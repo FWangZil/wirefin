@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
 use wirefin_analyzer::{
-    analyze_packets, build_trace_waterfall, list_all_traces, read_capture_with_secrets,
-    write_pcapng,
+    analyze_packets, build_trace_waterfall_with_options, list_all_traces,
+    read_capture_with_secrets, write_pcapng,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{
@@ -1861,8 +1861,15 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing required argument: trace_id".to_string())?;
 
+        let include_inferred = args
+            .and_then(|a| a.get("include_inferred"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+
         let extra_txs = self.collect_decrypted_txs();
-        let Some(wf) = build_trace_waterfall(&self.flows, trace_id, &extra_txs) else {
+        let Some(wf) =
+            build_trace_waterfall_with_options(&self.flows, trace_id, &extra_txs, include_inferred)
+        else {
             return Err(format!("trace not found: {trace_id}"));
         };
 
@@ -1872,10 +1879,13 @@ impl McpServer {
             .map(|s| {
                 json!({
                     "depth": s.depth,
+                    "correlation": s.correlation.as_str(),
                     "flow_id": s.flow_id.0,
                     "tx_index": s.tx_index,
                     "protocol": s.protocol,
                     "service": self.redactor.redact_text(&s.service_name),
+                    "caller_service": s.caller_service.as_deref().map(|v| self.redactor.redact_text(v)),
+                    "target_service": s.target_service.as_deref().map(|v| self.redactor.redact_text(v)),
                     "endpoint": s.endpoint,
                     "process": s.process_name,
                     "operation": s.operation,
@@ -1890,6 +1900,7 @@ impl McpServer {
                     "source_header": s.trace.source_header,
                     "offset_ms": round_ms(s.offset_ms),
                     "duration_ms": round_ms(s.duration_ms),
+                    "gap_before_ms": s.gap_before_ms.map(round_ms),
                     "tcp_retransmissions": s.tcp_retransmissions,
                     "tcp_resets": s.tcp_resets,
                     "tls_handshake_ms": s.tls_handshake_ms.map(round_ms),
@@ -1903,8 +1914,12 @@ impl McpServer {
             "formats": wf.formats.iter().map(|f| f.code()).collect::<Vec<_>>(),
             "total_flows": wf.total_flows,
             "total_spans": wf.total_spans,
+            "explicit_spans": wf.explicit_spans,
+            "inferred_spans": wf.inferred_spans,
+            "inferred_available": wf.inferred_available,
             "error_spans": wf.error_spans,
             "total_duration_ms": round_ms(wf.total_duration_ms),
+            "total_gap_ms": round_ms(wf.total_gap_ms),
             "spans": spans,
         });
         serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
@@ -3177,11 +3192,12 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "get_trace_waterfall",
-            "description": "Build a cross-flow distributed trace waterfall for one trace_id, ordering HTTP/gRPC/Kafka/SQL/SIP spans by parent_span_id hierarchy and time offset with per-span TCP retransmission, RST, and TLS handshake network overlays",
+            "description": "Build a cross-flow distributed trace waterfall for one trace_id, ordering HTTP/gRPC/Kafka/SQL/SIP spans by parent hierarchy (including SkyWalking sw8 containment & service topology), highlighting idle gaps, optionally correlating same-host time-window DB/Redis/DNS calls (include_inferred, default true), and overlaying TCP retransmission/RST/TLS diagnostics",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "trace_id": { "type": "string" }
+                    "trace_id": { "type": "string" },
+                    "include_inferred": { "type": "boolean" }
                 },
                 "required": ["trace_id"]
             }

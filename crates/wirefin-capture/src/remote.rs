@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -292,7 +292,7 @@ pub fn posix_shell_quote(s: &str) -> String {
 /// Validates a remote network interface name against shell/argument injection.
 pub fn validate_remote_iface(iface: &str) -> Result<&str, CoreError> {
     if iface.is_empty() || iface.len() > 64 {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "invalid remote interface name length: '{}'",
             iface
         )));
@@ -301,7 +301,7 @@ pub fn validate_remote_iface(iface: &str) -> Result<&str, CoreError> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-'))
     {
-        return Err(CoreError::InvalidPacket(format!(
+        return Err(CoreError::Capture(format!(
             "invalid characters in remote interface name: '{}'",
             iface
         )));
@@ -636,7 +636,7 @@ pub fn probe_remote_host(
         } else {
             stderr.trim().to_string()
         };
-        return Err(CoreError::InvalidPacket(msg));
+        return Err(CoreError::Capture(msg));
     }
     Ok(result)
 }
@@ -729,6 +729,21 @@ fi"
     Ok(cmd)
 }
 
+struct CountingReader {
+    inner: Box<dyn Read + Send>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
+
 /// Live `PacketSource` backed by a streaming remote SSH capture command.
 pub struct RemotePacketSource {
     name: String,
@@ -741,6 +756,7 @@ pub struct RemotePacketSource {
     keylog_queue: Arc<Mutex<VecDeque<String>>>,
     ebpf_status: Arc<Mutex<Option<String>>>,
     active_ebpf_engine: Option<EbpfEngineKind>,
+    bytes_received: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     stop_fn: Option<Box<dyn FnOnce() + Send>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -764,10 +780,16 @@ impl RemotePacketSource {
             keylog_queue: Arc::new(Mutex::new(VecDeque::new())),
             ebpf_status: Arc::new(Mutex::new(None)),
             active_ebpf_engine: None,
+            bytes_received: Arc::new(AtomicU64::new(0)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             stop_fn: None,
             reader_thread: None,
         }
+    }
+
+    /// Returns exact cumulative bytes received over the remote SSH capture stream.
+    pub fn bytes_received(&self) -> u64 {
+        self.bytes_received.load(Ordering::Relaxed)
     }
 
     /// Drains any live TLS keylog lines extracted via PCAPNG DSB or remote eBPF stderr.
@@ -814,7 +836,7 @@ impl PacketSource for RemotePacketSource {
             let probe =
                 probe_remote_host(self.transport.as_ref(), &self.config.target, &self.auth)?;
             if !probe.ebpf.is_linux || !probe.ebpf.kernel_supported || !probe.ebpf.btf_available {
-                return Err(CoreError::InvalidPacket(format!(
+                return Err(CoreError::Capture(format!(
                     "remote eBPF TLS decryption unavailable: {}",
                     probe.ebpf.readiness_summary(false)
                 )));
@@ -825,7 +847,7 @@ impl PacketSource for RemotePacketSource {
                 (EbpfEngineKind::RemoteEcapture, bin.clone())
             } else if self.config.ebpf_tls.auto_inject {
                 if !probe.ebpf.shm_writable {
-                    return Err(CoreError::InvalidPacket(
+                    return Err(CoreError::Capture(
                         "remote eBPF TLS decryption unavailable: no remote engine found and /dev/shm is not writable"
                             .to_string(),
                     ));
@@ -836,7 +858,7 @@ impl PacketSource for RemotePacketSource {
                 )
                 .ok_or_else(|| {
                     let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
-                    CoreError::InvalidPacket(format!(
+                    CoreError::Capture(format!(
                         "remote eBPF TLS decryption unavailable: {} (expected local probe at '{}')",
                         probe.ebpf.readiness_summary(false),
                         hint.display()
@@ -854,7 +876,7 @@ impl PacketSource for RemotePacketSource {
                 (EbpfEngineKind::InjectedWirefinEbpf, remote_bin)
             } else {
                 let hint = default_local_ebpf_probe_hint(&probe.ebpf.arch);
-                return Err(CoreError::InvalidPacket(format!(
+                return Err(CoreError::Capture(format!(
                     "remote eBPF TLS decryption unavailable: {} (auto-inject disabled; expected probe at '{}')",
                     probe.ebpf.readiness_summary(false),
                     hint.display()
@@ -937,7 +959,12 @@ impl PacketSource for RemotePacketSource {
             self.config.iface
         ));
         let stderr_tail = stream.stderr_tail;
-        let reader = stream.reader;
+        self.bytes_received.store(0, Ordering::Relaxed);
+        let bytes_counter = Arc::clone(&self.bytes_received);
+        let reader: Box<dyn Read + Send> = Box::new(CountingReader {
+            inner: stream.reader,
+            bytes: bytes_counter,
+        });
         self.stop_fn = Some(stream.stop_fn);
 
         if let Ok(mut s) = shared_status.lock() {
@@ -1290,6 +1317,7 @@ WF_TCPDUMP_D_END
         assert_eq!(received.len(), 2);
         assert_eq!(received[0].data.as_ref(), &[0xaa, 0xbb, 0xcc, 0]);
         assert_eq!(received[1].data.as_ref(), &[0xaa, 0xbb, 0xcc, 1]);
+        assert_eq!(src.bytes_received(), sample_classic_pcap().len() as u64);
         src.stop();
         assert_eq!(src.status(), &CaptureStatus::Stopped);
     }

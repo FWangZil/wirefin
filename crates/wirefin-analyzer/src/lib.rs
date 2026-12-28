@@ -11,7 +11,8 @@ pub use pcap::{
 };
 pub use report::{build_demo_packets, format_flow_report};
 pub use trace_graph::{
-    TraceSpanNode, TraceSummary, TraceWaterfall, build_trace_waterfall, list_all_traces,
+    TraceSpanCorrelation, TraceSpanNode, TraceSummary, TraceWaterfall, build_trace_waterfall,
+    build_trace_waterfall_with_options, format_short_span_id, list_all_traces,
 };
 
 #[cfg(test)]
