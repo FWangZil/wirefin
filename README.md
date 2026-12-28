@@ -19,14 +19,14 @@
   <img alt="Rust 1.100+" src="https://img.shields.io/badge/rust-1.100%2B%20(Edition%202024)-orange.svg">
   <img alt="Safe Rust" src="https://img.shields.io/badge/unsafe__code-forbid-28A745.svg">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-555555.svg">
-  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-16%20Tools%20(stdio%20%2B%20HTTP)-7C3AED.svg">
+  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-18%20Tools%20(stdio%20%2B%20HTTP)-7C3AED.svg">
 </p>
 
 ---
 
-**Wirefin** is a native desktop and CLI network analyzer built from scratch in **Rust + GPUI**, enforcing `#![forbid(unsafe_code)]` across all protocol parsers, TCP stream reassembly, TLS/TLCP decryption, MCP/AI engines, and desktop UI (with targeted FFI isolated strictly inside `wirefin-capture` for OS `libpcap`/`wpcap` bindings).
+**Wirefin** is a native desktop and CLI network analyzer built from scratch in **Rust + GPUI**, enforcing `#![forbid(unsafe_code)]` across all protocol parsers, TCP stream reassembly, TLS/TLCP decryption, distributed trace correlation, MCP/AI engines, and desktop UI (with targeted low-level FFI isolated strictly inside `wirefin-capture` for OS `libpcap`/`wpcap` bindings and `wirefin-ebpf` for Linux `bpf()` syscalls).
 
-Instead of dumping thousands of flat packets into an overwhelming table, Wirefin reconstructs traffic into **correlated flow chains** — tracing **DNS → TCP → TLS/TLCP → L7 transactions** along a bidirectional timeline with transaction bracket rails, latency hotspots, retransmissions, protocol errors, and connection break points — while exposing the exact same deep forensic engine to **AI coding agents via MCP** and an autonomous built-in AI assistant.
+Instead of dumping thousands of flat packets into an overwhelming table, Wirefin reconstructs traffic into **correlated flow chains and cross-flow distributed traces** — tracing **DNS → TCP → TLS/TLCP → L7 transactions → APM waterfalls** along a bidirectional timeline with transaction bracket rails, latency hotspots, retransmissions, protocol errors, and connection break points — while exposing the exact same deep forensic engine to **AI coding agents via MCP** and an autonomous built-in AI assistant.
 
 <p align="center">
   <img alt="Wirefin Desktop Workbench" src="assets/screenshots/workbench-dark.jpg" width="100%">
@@ -35,21 +35,29 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 ## Key Capabilities
 
 - **Flow-Chain-First Dual-View Workbench**
-  - **Left Pane**: Group flows flat, by service, or by process, with automatic upstream DNS correlation, pinning, and display-filter autocomplete (`ip.addr ==`, `tcp.port ==`, protocol & error filters).
-  - **Center Pane**: Switch between **Packet Timeline** and **L7 Transaction** views with lightweight bracket rails grouping request/response pairs, directional arrows, latency color coding (`<100ms` / `100–500ms` / `≥500ms`), and one-click *Hide Pure ACK*.
-  - **Right Pane**: L7→L1 protocol tree, structured JSON/SQL/Headers/Protobuf payload viewer, and synchronized Hex+ASCII across raw frames, reassembled TCP streams, and decrypted plaintext.
-  - **Flexible Workspace**: Drag-and-drop split panes, pop-out floating AI window, full light/dark themes, and bilingual UI (English / Simplified Chinese).
-- **9 Enterprise L7 Deep Dissectors**
-  - Full TCP stream reassembly feeding structured transaction parsers (see protocol matrix below).
-- **TLS 1.2/1.3 & GM TLCP Decryption + Secondary Dissection**
-  - Supports `SSLKEYLOGFILE`, embedded PCAPNG Decryption Secrets Blocks (DSB), and Chinese GM **TLCP** (`SM2` static key / `SM4-CBC` / `SM4-GCM`). Decrypted plaintext automatically flows back into all 9 L7 dissectors.
-- **Dual-Mode MCP Server (16 Forensic & Live-Capture Tools)**
-  - **Zero-Port `stdio` Mode**: Spawned on demand by your AI client without opening the desktop app; supports both offline `.pcap/.pcapng` analysis and **headless live packet capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).
+  - **Left Pane**: Group flows flat, by service, or by process, with automatic upstream DNS/SIP/RTP correlation, pinning, and a hybrid **Tab-Chip Display Filter** bar (full Wireshark syntax with parentheses, `and`/`or`/`not`, `in { ... }`, live capture autocomplete, and one-click troubleshooting templates).
+  - **Center Pane**: Switch between **Packet Timeline** and **L7 Transaction** views with draggable resizable columns (double-click to reset), lightweight bracket rails grouping request/response pairs, role-based Request/Response direction arrows, latency color coding (`<100ms` / `100–500ms` / `≥500ms`), and one-click *Hide Pure ACK*.
+  - **Right Pane**: Progressive L7→L1 protocol tree (core & anomaly fields upfront, one-click expand/collapse secondary fields), bounded scrollable JSON/SQL/Headers/Protobuf payload viewer, and synchronized Hex+ASCII across raw frames, reassembled TCP streams, and decrypted plaintext.
+  - **Flexible Workspace**: Drag-and-drop split panes, pop-out floating AI window, live status-bar capture throughput / SSH return bandwidth indicator, full light/dark themes, and bilingual UI (English / Simplified Chinese).
+- **Zero-Deployment Remote SSH Capture & Bastion ProxyJump**
+  - Capture directly from remote Linux/Unix servers over SSH without pre-installing any agent or opening an interactive shell—reuses `~/.ssh/config`, `ssh-agent`, identity keys, memory-only SSH/sudo passwords, and full **Jump Host (ProxyJump)** credentials.
+  - Automatically injects anti-echo BPF exclusions for the active SSH tunnel, offers bandwidth-saving `256B` / `2KB` / `64KB` snaplen presets, and displays real-time return traffic (`B/s–MB/s`, `Mbps`, and threshold alerts) in the status bar.
+- **Opt-In Keyless HTTPS Decryption via Linux eBPF uprobe**
+  - Disabled by default inside Remote SSH Capture (`HTTPS Decrypt (eBPF)`). Dynamically extracts TLS 1.2/1.3 session keys from **OpenSSL / BoringSSL** and **Go TLS** (including stripped binaries via `.gopclntab`) over the same SSH channel and feeds decrypted plaintext straight back into all L7 dissectors.
+  - **RAM-Only `/dev/shm` Ephemeral Injection**: Reuses remote probes when present, or injects Wirefin's self-contained static `musl` CO-RE probe (`wirefin-ebpf`, pre-bundled for both `x86_64` and `aarch64` inside every desktop installer) into `/dev/shm` RAM with zero disk writes—automatically detaching and deleting on stop, disconnect, or safety timeout (`2m` / `5m` / `10m`).
+- **Distributed Trace Extraction & Cross-Flow APM Waterfall**
+  - Automatically extracts **W3C `traceparent`/`tracestate`**, **Zipkin `X-B3-*`/`b3`**, **SkyWalking `sw8`**, **Jaeger**, **AWS X-Ray**, **`X-Request-Id`**, **Kafka RecordBatch v2 headers**, **SQL `sqlcommenter`**, and **SIP `Call-ID`** across flows.
+  - Reconstructs nested call waterfalls with `sw8` service topology inference (`caller → target`), inline idle-gap attribution (`≥2ms`), same-host time-window correlation for headless **MySQL / PostgreSQL / Oracle / Redis / DNS / Kafka** downstream calls, TCP retransmission/TLS overlays, and native right-click context menus.
+- **11 Enterprise L7 Dissectors + Routing/Control Plane + TLS/TLCP Decryption**
+  - Full TCP/UDP stream reassembly feeding structured transaction parsers alongside 13+ routing & control-plane dissectors (see protocol matrix below).
+  - Supports `SSLKEYLOGFILE`, embedded PCAPNG Decryption Secrets Blocks (DSB), Linux eBPF live key extraction, and Chinese GM **TLCP** (`SM2` static key / `SM4-CBC` / `SM4-GCM`) with automatic secondary L7 dissection.
+- **Dual-Mode MCP Server (18 Forensic & Live-Capture Tools)**
+  - **Zero-Port `stdio` Mode**: Spawned on demand by your AI client without opening the desktop app; supports offline `.pcap/.pcapng` analysis, cross-flow trace waterfalls (`list_traces`, `get_trace_waterfall`), and **headless live packet capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).
   - **Loopback-Only `Streamable HTTP` Mode**: Strictly bound to `127.0.0.1` / `::1` (rejects `0.0.0.0`), with `Host`/`Origin` DNS-rebinding defense and optional Bearer Token; shares live desktop captures and decrypted TLS/TLCP plaintext in real time.
   - **One-Click Client Onboarding**: Built-in detection, config preview, and install/uninstall for **DeepSeek Harness (DSH)**, **Claude Code**, **Cursor**, **Codex**, **Gemini CLI**, **Antigravity**, and **Claude Desktop**, plus [scripts/install-mcp.sh](scripts/install-mcp.sh).
-- **Autonomous Built-In AI Assistant**
-  - Supports **OpenAI**, **Anthropic**, **Gemini**, and **OpenAI Responses** APIs alongside locally installed CLI agents.
-  - Streams reasoning/thought chains, strips secrets before upload, lets you drag flows/requests or reference `#flow_id`, and autonomously invokes local read-only forensic tools to pinpoint root causes.
+- **Autonomous Built-In AI Assistant, Enterprise Redaction & Local Audit Trail**
+  - Supports **OpenAI**, **Anthropic**, **Gemini**, and **OpenAI Responses** APIs alongside locally installed CLI agents, with auto-collapsing thought/tool traces, flow dragging / `#flow_id` references, and autonomous local read-only tool calls.
+  - Built-in `SecretRedactor` strips tokens, PEM private keys, cloud API keys, DB/Redis credentials, and validated PII across both AI prompts and MCP tool/hex responses, backed by local `0600`-permission auto-rotated NDJSON audit logs (`audit.jsonl` & `wirefin.log.jsonl`).
 
 ## Supported Protocols & Decryption
 
@@ -66,9 +74,10 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 | **Redis** | RESP2 & RESP3 command/response pairing, pipelining correlation, error detection & latency tracking |
 | **MySQL** | Client/server packet reassembly, SQL queries, prepared statements, result-set metadata & `ERR_Packet` diagnostics |
 | **PostgreSQL** | Simple Query & Extended Query (`Parse` / `Bind` / `Execute` / `Sync`) reconstruction, SQL extraction & `ErrorResponse` fields |
-| **Kafka** | Wire protocol v0–v12 request/response framing, CorrelationId pairing, ApiKey & Topic/Partition decoding |
+| **Kafka** | Wire protocol v0–v12 request/response framing, CorrelationId pairing, ApiKey, Topic/Partition & RecordBatch v2 trace header decoding |
 | **Oracle TNS** | TNS Connect/Data/Redirect packets, nested descriptors, SQL extraction & `ORA-xxxxx` error diagnostics |
-| **TLS 1.2 / 1.3 & TLCP** | Handshake/SNI/ALPN/Cipher analysis, `SSLKEYLOGFILE` & PCAPNG DSB decryption, GM TLCP (`SM2` / `SM4-CBC` / `SM4-GCM`) decryption + secondary L7 parsing |
+| **Distributed Tracing (APM)** | W3C `traceparent`/`tracestate`, Zipkin `X-B3-*`/`b3`, SkyWalking `sw8` (base64 service topology), Jaeger, AWS X-Ray, `X-Request-Id`, Kafka headers, SQL `sqlcommenter` & SIP `Call-ID` cross-flow waterfalls |
+| **TLS 1.2 / 1.3 & TLCP** | Handshake/SNI/ALPN/Cipher analysis, `SSLKEYLOGFILE`, PCAPNG DSB, Linux eBPF uprobe live decryption (OpenSSL/Go TLS), GM TLCP (`SM2` / `SM4-CBC` / `SM4-GCM`) + secondary L7 parsing |
 
 ## Installation
 
@@ -94,6 +103,7 @@ Download the latest archive for your platform from **[GitHub Releases](https://g
   > sudo setcap cap_net_raw,cap_net_admin=eip /usr/bin/wirefin-desktop /usr/bin/wirefin
   > ```
   > *(Replace the paths with your extracted binary locations when using the portable `.tar.gz`.)*
+- **Bundled Linux eBPF Probes (`wirefin-ebpf-linux-{x86_64,aarch64}`)**: Every macOS, Windows, and Linux installer already bundles both static Linux eBPF probes for zero-config remote SSH `/dev/shm` injection. Standalone probe binaries are also attached to GitHub Releases if you prefer pre-installing `/usr/local/bin/wirefin-ebpf` on Linux servers where `/dev/shm` is non-executable.
 
 ### Option 2: Build from Source
 
@@ -126,7 +136,7 @@ open target/release/Wirefin.app
 
 ## MCP Server & AI Agent Integration
 
-Wirefin exposes **16 MCP tools** covering capture inspection (`open_capture`, `get_capture_summary`, `list_flows`, `get_flow_timeline`, `get_flow_transactions`, `search_payloads`, `get_expert_findings`, `get_packet_layers`, `get_packet_hex`, `follow_stream`, `get_dns_correlations`, `compare_flows`) and **headless live capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).
+Wirefin exposes **18 MCP tools** covering capture & trace forensics (`open_capture`, `get_capture_summary`, `list_flows`, `get_flow_timeline`, `get_flow_transactions`, `search_payloads`, `get_expert_findings`, `get_packet_layers`, `get_packet_hex`, `follow_stream`, `get_dns_correlations`, `compare_flows`, `list_traces`, `get_trace_waterfall`) and **headless live capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).
 
 ### One-Click Installation Script
 
@@ -172,12 +182,21 @@ wirefin search fixtures/demo.pcapng "orders" [--json]
 # Ranked network & L7 expert diagnostics
 wirefin expert fixtures/demo.pcapng [--severity error] [--json]
 
+# List distributed Trace IDs or render a cross-flow call waterfall with network overlay
+wirefin trace fixtures/demo.pcapng [--format sw8] [--errors] [--json]
+wirefin trace fixtures/demo.pcapng "<trace-id>" [--json]
+
 # Follow reassembled stream (json / text / hex)
 wirefin follow fixtures/demo.pcapng 2 --format json
 
-# List network interfaces & capture live traffic
-wirefin interfaces
+# List local or remote SSH interfaces & capture live traffic (optionally with Linux eBPF TLS decryption)
+wirefin interfaces [--ssh root@10.0.0.10 --ssh-jump bastion]
 wirefin capture --iface en0 --duration 10 --out live.pcapng
+wirefin capture --ssh root@10.0.0.10 --iface any --snaplen 2048 --duration 15 --out remote.pcapng
+wirefin capture --ssh root@10.0.0.10 --ebpf-tls --ebpf-target nginx --duration 15 --out decrypted.pcapng
+
+# Inspect local structured security audit logs (NDJSON, 0600 permissions)
+wirefin audit [--limit 30] [--json] [--path]
 ```
 
 ## Desktop Keyboard Shortcuts
@@ -186,7 +205,7 @@ wirefin capture --iface en0 --duration 10 --out live.pcapng
 | :--- | :--- | :--- | :--- |
 | File & Capture | `⌘O` | `Ctrl+O` | Open capture file (`.pcap` / `.pcapng`) |
 | File & Capture | `⌘R` | `Ctrl+R` | Start / stop live capture |
-| File & Capture | `⌘I` | `Ctrl+I` | Choose interface & BPF filter |
+| File & Capture | `⌘I` / `⌘⇧R` | `Ctrl+I` / `Ctrl+Shift+R` | Local interface & BPF picker / Remote SSH capture |
 | File & Capture | `⌘⇧E` / `⌘⌥E` | `Ctrl+Shift+E` / `Ctrl+Alt+E` | Export selected flow / filtered flows |
 | File & Capture | `⌘⇧W` | `Ctrl+Shift+W` | Clear current capture |
 | View & Navigation | `⌘F` / `/` | `Ctrl+F` / `/` | Focus filter & display-filter bar |
@@ -194,8 +213,8 @@ wirefin capture --iface en0 --duration 10 --out live.pcapng
 | View & Navigation | `⌘⇧S` / `⌘⇧D` | `Ctrl+Shift+S` / `Ctrl+Shift+D` | Collapse/expand phases / toggle timeline format |
 | View & Navigation | `⌘⇧T` / `T` | `Ctrl+Shift+T` / `T` | Toggle light / dark theme |
 | View & Navigation | `⌘⇧0` | `Ctrl+Shift+0` | Reset workspace layout |
-| Deep Analysis | `⌘⇧F` / `⌘⇧X` | `Ctrl+Shift+F` / `Ctrl+Shift+X` | Follow Stream / Expert Findings |
-| Deep Analysis | `⌘⇧G` / `⌘⇧L` | `Ctrl+Shift+G` / `Ctrl+Shift+L` | Protocol & Endpoint Stats / TCP Trends |
+| Deep Analysis | `⌘⇧F` / `⌘⇧Y` | `Ctrl+Shift+F` / `Ctrl+Shift+Y` | Follow Stream / Distributed Trace List & Waterfall |
+| Deep Analysis | `⌘⇧X` / `⌘⇧G` / `⌘⇧L` | `Ctrl+Shift+X` / `Ctrl+Shift+G` / `Ctrl+Shift+L` | Expert Findings / Protocol & Endpoint Stats / TCP Trends |
 | Deep Analysis | `⌘⇧K` / `⌘⇧M` | `Ctrl+Shift+K` / `Ctrl+Shift+M` | Import Decryption Keys (TLS/TLCP) / MCP Settings |
 | AI & System | `⌘⇧A` / `A` | `Ctrl+Shift+A` / `A` | Show / hide AI Assistant |
 | AI & System | `⌘⌥A` | `Ctrl+Alt+A` | Toggle floating / docked AI window |
@@ -209,18 +228,21 @@ Single-key shortcuts (`/`, `P`, `T`, `A`) automatically pause while an input fie
 
 ```text
 crates/
-  wirefin-core       Domain models, display-filter & selection state machine
-  wirefin-protocol   Zero-copy L1–L7 parsers, TCP reassembly, HPACK/HTTP2, 9 L7 dissectors, TLS/TLCP crypto
-  wirefin-analyzer   .pcap / .pcapng (with DSB secrets) I/O, flow-chain aggregation, phase splitting & diagnostics
-  wirefin-capture    Cross-platform packet capture & replay abstraction
-  wirefin-ai         Secret redaction, multi-turn streaming HTTP/CLI runners, tool-calling loop & session store
-  wirefin-mcp        Dual-mode MCP Server (stdio + loopback-only Streamable HTTP, 16 tools) & client installer
+  wirefin-core       Domain models, display-filter, selection state & local NDJSON audit/app logger
+  wirefin-protocol   Zero-copy L1–L7 parsers, TCP reassembly, HPACK/HTTP2, 11 L7 + routing dissectors, trace headers & TLS/TLCP crypto
+  wirefin-analyzer   .pcap / .pcapng (with DSB secrets) I/O, flow-chain aggregation, cross-flow trace waterfalls & diagnostics
+  wirefin-capture    Cross-platform local capture, zero-deployment SSH tcpdump streaming & /dev/shm eBPF orchestration
+  wirefin-ebpf       Self-contained static Linux CO-RE eBPF uprobe TLS key-extraction probe (OpenSSL / Go TLS)
+  wirefin-ai         Secret & PII redaction, multi-turn streaming HTTP/CLI runners, tool-calling loop & session store
+  wirefin-mcp        Dual-mode MCP Server (stdio + loopback-only Streamable HTTP, 18 tools) & client installer
 apps/
-  wirefin-desktop    Native GPUI desktop workbench (resizable panes, floating AI assistant, settings)
-  wirefin-cli        CLI binary (inspect / txs / search / expert / follow / interfaces / capture / mcp)
+  wirefin-desktop    Native GPUI desktop workbench (resizable panes, trace waterfalls, SSH/eBPF capture, floating AI, settings)
+  wirefin-cli        CLI binary (inspect / txs / search / expert / trace / follow / interfaces / capture / mcp / audit)
 scripts/
-  install-mcp.sh     One-click wirefin CLI linker & multi-client MCP installer
-  package-macos-app.sh  Native macOS Wirefin.app bundle packager
+  build-ebpf.sh         Cross-arch static Linux CO-RE eBPF probe builder
+  install-mcp.sh        One-click wirefin CLI linker & multi-client MCP installer
+  package-macos-app.sh  Native macOS Wirefin.app & DMG packager
+  package-linux-deb.sh  Debian/Ubuntu/Kylin/UOS .deb package builder
 docs/                UI design spec & implementation plan
 fixtures/            Deterministic sample capture (demo.pcapng)
 ```
@@ -239,8 +261,8 @@ Contributions are welcome — especially new L7 protocol dissectors, Windows/Lin
 
 - **Zero Telemetry**: Wirefin collects **no** analytics, telemetry, crash reports, or user identifiers.
 - **Automatic Update Checks (Only Default Outbound Request)**: By default, the desktop app checks `https://api.github.com/repos/yaheeai/wirefin/releases/latest` 2 seconds after launch and every 4 hours thereafter (the update host can see your IP address and request headers). You can disable automatic checks or point to a private internal update feed under **Settings → About**.
-- **AI Assistant Data Boundary**: When you invoke the built-in AI assistant, redacted flow summaries, protocol fields, and payload excerpts are sent to the LLM API endpoint or local CLI agent you configured. Built-in heuristic redaction strips common `Authorization` headers, cookies, JWTs, API tokens, and database credentials, but **cannot guarantee 100% coverage of custom application secrets**—for strictly confidential production captures, keep AI disabled or route exclusively to a local/self-hosted model (e.g., Ollama or an internal gateway).
-- **Local Config & Credentials**: Settings and provider profiles are stored locally as JSON under your OS config directory (`~/Library/Application Support/wirefin/` on macOS, `%APPDATA%\wirefin\` on Windows, `~/.config/wirefin/` on Linux). To avoid storing API keys in plaintext on disk, reference environment variables (e.g., `$OPENAI_API_KEY`) instead of pasting raw keys.
+- **AI & MCP Data Boundary**: When you invoke the built-in AI assistant or MCP tools, `SecretRedactor` strips common `Authorization` headers, cookies, JWTs, PEM keys, cloud API keys, database/Redis credentials, hex-level secret matches, and validated PII before output. However, heuristic redaction **cannot guarantee 100% coverage of custom application secrets**—for strictly confidential production captures (especially with TLS/eBPF decryption enabled), keep cloud AI disabled or route exclusively to a local/self-hosted model (e.g., Ollama or an internal gateway).
+- **Local Config, Credentials & Audit Logs**: Settings, provider profiles, and auto-rotated `0600`-permission NDJSON logs (`audit.jsonl`, `wirefin.log.jsonl`) are stored strictly locally under your OS config directory (`~/Library/Application Support/wirefin/` on macOS, `%APPDATA%\wirefin\` on Windows, `~/.config/wirefin/` on Linux). Remote SSH/sudo passwords are held in memory only and never written to disk; for AI API keys, prefer environment variable references (e.g., `$OPENAI_API_KEY`).
 
 ## Security
 
@@ -248,7 +270,7 @@ To report a security vulnerability (such as a parser crash or capture privilege 
 
 ## Authorized Use Notice
 
-Wirefin provides raw packet capture and TLS/TLCP decryption capabilities intended **strictly for authorized network troubleshooting, software development, education, and security research on networks you own or have explicit permission to inspect**. Users are solely responsible for complying with all applicable laws and organizational policies.
+Wirefin provides raw packet capture, remote SSH capture, Linux eBPF uprobe TLS key extraction, and TLS/TLCP decryption capabilities intended **strictly for authorized network troubleshooting, software development, education, and security research on hosts and networks you own or have explicit permission to inspect**. Users are solely responsible for complying with all applicable laws and organizational policies.
 
 ## License & Third-Party Notices
 
