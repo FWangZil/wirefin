@@ -13325,8 +13325,8 @@ impl WirefinApp {
             "{} {}",
             pkt.direction.glyph(),
             match pkt.direction {
-                Direction::Outbound => crate::i18n::tr("出站 (Client → Server)"),
-                Direction::Inbound => crate::i18n::tr("入站 (Server → Client)"),
+                Direction::Outbound => crate::i18n::tr("请求 (Client → Server)"),
+                Direction::Inbound => crate::i18n::tr("响应 (Server → Client)"),
                 Direction::Retransmission => {
                     if from_client {
                         crate::i18n::tr("重传 (Client → Server)")
