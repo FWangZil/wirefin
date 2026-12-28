@@ -1,11 +1,59 @@
 //! Cross-flow distributed trace aggregation and waterfall correlation graph.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 
-use wirefin_core::{Direction, FlowChain, FlowId, Severity, StageKind, TraceContext, TraceFormat};
+use wirefin_core::{
+    AppProto, Direction, FlowChain, FlowId, Severity, StageKind, TraceContext, TraceFormat,
+};
 use wirefin_protocol::{
     ProtocolTransaction, TxSeverity, dissect_protocol_streams, reassemble_flow_streams,
 };
+
+const MAX_INFERRED_SPANS: usize = 24;
+const MIN_DISPLAY_GAP_MS: f64 = 2.0;
+
+/// How a span was correlated into a [`TraceWaterfall`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceSpanCorrelation {
+    /// Explicitly matched via a distributed trace header (`traceparent`, `sw8`, `X-B3-*`, etc.).
+    Explicit,
+    /// Heuristically matched headless downstream call (MySQL/PostgreSQL/Redis/DNS/Oracle/Kafka)
+    /// initiated by a participating host inside this trace's active time window.
+    InferredWindow,
+}
+
+impl TraceSpanCorrelation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::InferredWindow => "inferred_window",
+        }
+    }
+}
+
+/// Formats a span identifier compactly without losing SkyWalking's trailing `:span_idx`.
+pub fn format_short_span_id(span_id: &str) -> String {
+    let trimmed = span_id.trim();
+    if let Some((seg, idx)) = trimmed.rsplit_once(':')
+        && !idx.is_empty()
+        && idx.len() <= 6
+    {
+        let seg_chars = seg.chars().count();
+        if seg_chars > 8 {
+            let prefix: String = seg.chars().take(6).collect();
+            return format!("{prefix}…:{idx}");
+        }
+        return trimmed.to_string();
+    }
+    let count = trimmed.chars().count();
+    if count > 12 {
+        let head: String = trimmed.chars().take(8).collect();
+        let tail: String = trimmed.chars().skip(count.saturating_sub(4)).collect();
+        return format!("{head}…{tail}");
+    }
+    trimmed.to_string()
+}
 
 /// High-level summary of a single distributed trace across all captured flows.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,8 +77,12 @@ pub struct TraceSummary {
 pub struct TraceSpanNode {
     pub flow_id: FlowId,
     pub tx_index: Option<usize>,
+    pub correlation: TraceSpanCorrelation,
     pub protocol: String,
     pub service_name: String,
+    pub caller_service: Option<String>,
+    pub target_service: Option<String>,
+    pub client_ip: String,
     pub endpoint: String,
     pub process_name: Option<String>,
     pub operation: String,
@@ -43,6 +95,8 @@ pub struct TraceSpanNode {
     pub end_ns: u64,
     pub offset_ms: f64,
     pub duration_ms: f64,
+    pub gap_before_ms: Option<f64>,
+    pub gap_start_offset_ms: Option<f64>,
     pub tcp_retransmissions: u32,
     pub tcp_resets: u32,
     pub tls_handshake_ms: Option<f64>,
@@ -56,10 +110,14 @@ pub struct TraceWaterfall {
     pub formats: Vec<TraceFormat>,
     pub total_flows: usize,
     pub total_spans: usize,
+    pub explicit_spans: usize,
+    pub inferred_spans: usize,
+    pub inferred_available: usize,
     pub error_spans: usize,
     pub start_ns: u64,
     pub end_ns: u64,
     pub total_duration_ms: f64,
+    pub total_gap_ms: f64,
     pub spans: Vec<TraceSpanNode>,
 }
 
@@ -165,7 +223,490 @@ fn severity_from_tx(sev: TxSeverity) -> Severity {
     }
 }
 
-/// Builds a hierarchical, chronologically ordered waterfall for a single `trace_id`.
+fn decode_b64_utf8(input: &str) -> Option<String> {
+    let cleaned = input.trim().trim_end_matches('=');
+    if cleaned.is_empty() {
+        return Some(String::new());
+    }
+    let mut bytes = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in cleaned.bytes() {
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Extracts a human-readable service/host name from SkyWalking `sw8` part 7 (`target_address`),
+/// ignoring bare IP addresses.
+fn parse_sw8_target_service(trace: &TraceContext) -> Option<String> {
+    if trace.format != TraceFormat::SkyWalkingSw8 {
+        return None;
+    }
+    let parts: Vec<&str> = trace.raw_value.trim().split('-').collect();
+    if parts.len() != 8 {
+        return None;
+    }
+    let decoded = decode_b64_utf8(parts[7])?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = strip_port_from_addr(trimmed);
+    if is_meaningful_service_name(host) {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+fn strip_port_from_addr(addr: &str) -> &str {
+    let trimmed = addr.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((v6, _)) = rest.split_once(']') {
+            return v6;
+        }
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return host;
+    }
+    trimmed
+}
+
+fn is_meaningful_service_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return false;
+    }
+    let host = strip_port_from_addr(trimmed);
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "localhost"
+            | "unknown"
+            | "tcp"
+            | "udp"
+            | "http"
+            | "http/1.1"
+            | "http/2"
+            | "https"
+            | "tls"
+            | "other"
+            | "-"
+    )
+}
+
+fn sw8_segment_id(trace: &TraceContext) -> Option<&str> {
+    if trace.format != TraceFormat::SkyWalkingSw8 {
+        return None;
+    }
+    let sid = trace.span_id.as_deref()?;
+    sid.rsplit_once(':').map(|(seg, _)| seg)
+}
+
+fn normalize_route_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_method = trimmed
+        .split_once(':')
+        .and_then(|(head, rest)| {
+            matches!(
+                head.to_ascii_uppercase().as_str(),
+                "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+            )
+            .then_some(rest.trim())
+        })
+        .unwrap_or(trimmed);
+    without_method
+        .split('?')
+        .next()
+        .unwrap_or(without_method)
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn routes_match(parent_endpoint: Option<&str>, target: &str) -> bool {
+    let Some(pe) = parent_endpoint else {
+        return false;
+    };
+    let a = normalize_route_path(pe);
+    let b = normalize_route_path(target);
+    if a.len() < 2 || b.len() < 2 {
+        return false;
+    }
+    a == b || a.ends_with(&b) || b.ends_with(&a)
+}
+
+#[derive(Default)]
+struct ServiceDirectory {
+    endpoint_to_service: HashMap<String, String>,
+    ip_to_services: HashMap<String, BTreeSet<String>>,
+}
+
+impl ServiceDirectory {
+    fn learn(flows: &[FlowChain], extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>) -> Self {
+        let mut dir = Self::default();
+        for flow in flows {
+            let server_ep = flow.key.server.to_string();
+            let client_ip = flow.key.client.ip.to_string();
+
+            if is_meaningful_service_name(&flow.service_name) {
+                dir.endpoint_to_service
+                    .entry(server_ep.clone())
+                    .or_insert_with(|| strip_port_from_addr(&flow.service_name).to_string());
+            }
+
+            let all_traces = flow.traces.iter().chain(
+                extra_txs
+                    .get(&flow.id)
+                    .into_iter()
+                    .flat_map(|txs| txs.iter().flat_map(|tx| tx.traces.iter())),
+            );
+            for trace in all_traces {
+                if let Some(ref psvc) = trace.parent_service
+                    && is_meaningful_service_name(psvc)
+                {
+                    dir.ip_to_services
+                        .entry(client_ip.clone())
+                        .or_default()
+                        .insert(psvc.clone());
+                }
+                if let Some(target_svc) = parse_sw8_target_service(trace) {
+                    dir.endpoint_to_service
+                        .entry(server_ep.clone())
+                        .or_insert(target_svc);
+                }
+            }
+        }
+        dir
+    }
+
+    fn refine_from_explicit_spans(&mut self, nodes: &[TraceSpanNode]) {
+        // When span P calls endpoint `server_ip:port`, and during P's active lifetime
+        // an outbound span C leaves `server_ip` claiming `caller_service = SvcB`
+        // (distinct from P's own caller), infer `server_ip:port -> SvcB`.
+        for p in nodes {
+            let p_server_ip = strip_port_from_addr(&p.endpoint);
+            if p.target_service.is_some() || self.endpoint_to_service.contains_key(&p.endpoint) {
+                continue;
+            }
+            for c in nodes {
+                if c.flow_id == p.flow_id {
+                    continue;
+                }
+                if c.client_ip == p_server_ip
+                    && c.start_ns >= p.start_ns
+                    && c.start_ns <= p.end_ns.saturating_add(2_000_000)
+                    && let Some(ref c_svc) = c.caller_service
+                    && p.caller_service.as_deref() != Some(c_svc.as_str())
+                {
+                    self.endpoint_to_service
+                        .entry(p.endpoint.clone())
+                        .or_insert_with(|| c_svc.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    fn resolve_target_service(
+        &self,
+        flow: &FlowChain,
+        trace: Option<&TraceContext>,
+    ) -> Option<String> {
+        if let Some(tr) = trace
+            && let Some(svc) = parse_sw8_target_service(tr)
+        {
+            return Some(svc);
+        }
+        let ep = flow.key.server.to_string();
+        if let Some(svc) = self.endpoint_to_service.get(&ep) {
+            return Some(svc.clone());
+        }
+        if is_meaningful_service_name(&flow.service_name) {
+            return Some(strip_port_from_addr(&flow.service_name).to_string());
+        }
+        match flow.app_proto {
+            AppProto::MySql
+            | AppProto::Postgres
+            | AppProto::Oracle
+            | AppProto::Redis
+            | AppProto::Kafka
+            | AppProto::Dns => Some(flow.app_proto.label().to_string()),
+            _ => None,
+        }
+    }
+
+    fn single_service_for_ip(&self, ip: &str) -> Option<String> {
+        let svcs = self.ip_to_services.get(ip)?;
+        if svcs.len() == 1 {
+            svcs.iter().next().cloned()
+        } else {
+            None
+        }
+    }
+}
+
+fn is_headless_infra_proto(proto: AppProto) -> bool {
+    matches!(
+        proto,
+        AppProto::MySql
+            | AppProto::Postgres
+            | AppProto::Oracle
+            | AppProto::Redis
+            | AppProto::Dns
+            | AppProto::Kafka
+    )
+}
+
+fn synthetic_inferred_trace(trace_id: &str, proto: &str) -> TraceContext {
+    TraceContext {
+        trace_id: trace_id.to_string(),
+        span_id: None,
+        parent_span_id: None,
+        sampled: None,
+        format: TraceFormat::RequestId,
+        trace_state: None,
+        parent_service: None,
+        parent_endpoint: None,
+        source_header: format!("window:{proto}"),
+        raw_value: String::new(),
+    }
+}
+
+fn collect_inferred_downstream_spans(
+    flows: &[FlowChain],
+    extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+    canonical_trace_id: &str,
+    explicit_flow_ids: &BTreeSet<FlowId>,
+    participating_hosts: &HashSet<String>,
+    window_start_ns: u64,
+    window_end_ns: u64,
+    dir: &ServiceDirectory,
+) -> Vec<TraceSpanNode> {
+    let pre_ns = window_start_ns.saturating_sub(2_000_000);
+    let post_ns = window_end_ns.saturating_add(5_000_000);
+    let dns_pre_ns = window_start_ns.saturating_sub(5_000_000);
+
+    let mut candidates: Vec<TraceSpanNode> = Vec::new();
+
+    for flow in flows {
+        if explicit_flow_ids.contains(&flow.id) || !is_headless_infra_proto(flow.app_proto) {
+            continue;
+        }
+        // Quick coarse time overlap check on flow bounds before dissecting transactions.
+        if flow.end_ns < dns_pre_ns || flow.start_ns > post_ns {
+            continue;
+        }
+        let client_ip = flow.key.client.ip.to_string();
+        if !participating_hosts.contains(&client_ip) {
+            continue;
+        }
+        // Never steal a flow that explicitly carries a *different* trace ID.
+        if !flow.traces.is_empty()
+            && !flow
+                .traces
+                .iter()
+                .any(|t| t.trace_id.eq_ignore_ascii_case(canonical_trace_id))
+        {
+            continue;
+        }
+
+        let overlay = compute_network_overlay(flow);
+        let caller_service = dir.single_service_for_ip(&client_ip);
+        let target_service = dir.resolve_target_service(flow, None);
+
+        if flow.app_proto == AppProto::Dns {
+            let mut seen_pairs: HashSet<u64> = HashSet::new();
+            for stage in &flow.stages {
+                for pkt in &stage.packets {
+                    if pkt.direction != Direction::Outbound {
+                        continue;
+                    }
+                    if pkt.timestamp_ns < dns_pre_ns || pkt.timestamp_ns > post_ns {
+                        continue;
+                    }
+                    if let Some(pid) = pkt.pair_id
+                        && !seen_pairs.insert(pid)
+                    {
+                        continue;
+                    }
+                    let peer = flow.find_peer(pkt.id);
+                    let end_ns =
+                        peer.map_or(pkt.timestamp_ns, |r| r.timestamp_ns.max(pkt.timestamp_ns));
+                    let duration_ms = end_ns.saturating_sub(pkt.timestamp_ns) as f64 / 1_000_000.0;
+                    let status = peer
+                        .map(|r| {
+                            if r.summary.contains("NXDOMAIN") {
+                                "NXDOMAIN".to_string()
+                            } else if r.summary.contains("SERVFAIL") {
+                                "SERVFAIL".to_string()
+                            } else {
+                                "OK".to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "NO_RESP".to_string());
+                    let sev = if status == "NXDOMAIN" || status == "SERVFAIL" || status == "NO_RESP"
+                    {
+                        Severity::Warn
+                    } else {
+                        Severity::Ok
+                    };
+                    let target = pkt
+                        .summary
+                        .strip_prefix("DNS Query ")
+                        .or_else(|| pkt.summary.strip_prefix("DNS "))
+                        .unwrap_or(&pkt.summary)
+                        .trim()
+                        .to_string();
+
+                    candidates.push(TraceSpanNode {
+                        flow_id: flow.id,
+                        tx_index: None,
+                        correlation: TraceSpanCorrelation::InferredWindow,
+                        protocol: "DNS".to_string(),
+                        service_name: flow.service_name.clone(),
+                        caller_service: caller_service.clone(),
+                        target_service: target_service.clone(),
+                        client_ip: client_ip.clone(),
+                        endpoint: flow.key.server.to_string(),
+                        process_name: flow.process.as_ref().map(|p| p.name.clone()),
+                        operation: "DNS".to_string(),
+                        target,
+                        status,
+                        severity: sev,
+                        trace: synthetic_inferred_trace(canonical_trace_id, "dns"),
+                        depth: 1,
+                        start_ns: pkt.timestamp_ns,
+                        end_ns,
+                        offset_ms: 0.0,
+                        duration_ms,
+                        gap_before_ms: None,
+                        gap_start_offset_ms: None,
+                        tcp_retransmissions: overlay.retransmissions,
+                        tcp_resets: overlay.resets,
+                        tls_handshake_ms: overlay.tls_handshake_ms,
+                        network_hint: overlay.hint.clone(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let txs = resolve_txs_for_flow(flow, extra_txs);
+        let mut emitted_tx = false;
+        for (tx_idx, tx) in txs.iter().enumerate() {
+            if !tx.traces.is_empty()
+                && !tx
+                    .traces
+                    .iter()
+                    .any(|t| t.trace_id.eq_ignore_ascii_case(canonical_trace_id))
+            {
+                continue;
+            }
+            let (tx_start, tx_end) = tx_time_window(flow, tx);
+            if tx_start < pre_ns || tx_start > post_ns {
+                continue;
+            }
+            emitted_tx = true;
+            let duration_ms = tx_end.saturating_sub(tx_start) as f64 / 1_000_000.0;
+            candidates.push(TraceSpanNode {
+                flow_id: flow.id,
+                tx_index: Some(tx_idx),
+                correlation: TraceSpanCorrelation::InferredWindow,
+                protocol: tx.kind.label().to_string(),
+                service_name: flow.service_name.clone(),
+                caller_service: caller_service.clone(),
+                target_service: target_service.clone(),
+                client_ip: client_ip.clone(),
+                endpoint: flow.key.server.to_string(),
+                process_name: flow.process.as_ref().map(|p| p.name.clone()),
+                operation: tx.operation.clone(),
+                target: tx.target.clone(),
+                status: tx.status_text.clone(),
+                severity: severity_from_tx(tx.severity),
+                trace: synthetic_inferred_trace(canonical_trace_id, tx.kind.label()),
+                depth: 1,
+                start_ns: tx_start,
+                end_ns: tx_end,
+                offset_ms: 0.0,
+                duration_ms,
+                gap_before_ms: None,
+                gap_start_offset_ms: None,
+                tcp_retransmissions: overlay.retransmissions,
+                tcp_resets: overlay.resets,
+                tls_handshake_ms: overlay.tls_handshake_ms,
+                network_hint: overlay.hint.clone(),
+            });
+        }
+
+        // Fallback if the DB/Redis flow started inside the window but had no structured tx dissected.
+        if !emitted_tx && flow.start_ns >= pre_ns && flow.start_ns <= post_ns {
+            candidates.push(TraceSpanNode {
+                flow_id: flow.id,
+                tx_index: None,
+                correlation: TraceSpanCorrelation::InferredWindow,
+                protocol: flow.app_proto.label().to_string(),
+                service_name: flow.service_name.clone(),
+                caller_service,
+                target_service,
+                client_ip,
+                endpoint: flow.key.server.to_string(),
+                process_name: flow.process.as_ref().map(|p| p.name.clone()),
+                operation: flow.app_proto.label().to_string(),
+                target: flow.title.clone(),
+                status: flow.flag_text.clone().unwrap_or_else(|| "OK".to_string()),
+                severity: flow.severity,
+                trace: synthetic_inferred_trace(canonical_trace_id, flow.app_proto.label()),
+                depth: 1,
+                start_ns: flow.start_ns,
+                end_ns: flow.end_ns,
+                offset_ms: 0.0,
+                duration_ms: flow.duration_ms(),
+                gap_before_ms: None,
+                gap_start_offset_ms: None,
+                tcp_retransmissions: overlay.retransmissions,
+                tcp_resets: overlay.resets,
+                tls_handshake_ms: overlay.tls_handshake_ms,
+                network_hint: overlay.hint,
+            });
+        }
+    }
+
+    if candidates.len() > MAX_INFERRED_SPANS {
+        // Keep the most significant (longest duration) spans, then re-sort chronologically.
+        candidates.sort_by(|a, b| {
+            b.duration_ms
+                .partial_cmp(&a.duration_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        candidates.truncate(MAX_INFERRED_SPANS);
+    }
+    candidates.sort_by_key(|n| (n.start_ns, n.flow_id.0, n.tx_index.unwrap_or(0)));
+    candidates
+}
+
+/// Builds a hierarchical, chronologically ordered waterfall for a single `trace_id`
+/// using explicit distributed trace headers only.
 ///
 /// `extra_txs` allows callers (e.g. Desktop UI with TLS decryption) to supply decrypted
 /// [`ProtocolTransaction`]s for encrypted flows that cannot be re-dissected from raw bytes alone.
@@ -174,15 +715,29 @@ pub fn build_trace_waterfall(
     trace_id: &str,
     extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
 ) -> Option<TraceWaterfall> {
+    build_trace_waterfall_with_options(flows, trace_id, extra_txs, false)
+}
+
+/// Builds a hierarchical waterfall for `trace_id`, optionally merging same-host time-window
+/// inferred downstream DB / Redis / DNS spans (`include_inferred = true`).
+pub fn build_trace_waterfall_with_options(
+    flows: &[FlowChain],
+    trace_id: &str,
+    extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+    include_inferred: bool,
+) -> Option<TraceWaterfall> {
     let target_lower = trace_id.trim().to_ascii_lowercase();
     if target_lower.is_empty() {
         return None;
     }
 
+    let mut service_dir = ServiceDirectory::learn(flows, extra_txs);
+
     let mut nodes: Vec<TraceSpanNode> = Vec::new();
     let mut matched_flows: BTreeSet<FlowId> = BTreeSet::new();
     let mut formats_set: BTreeSet<TraceFormat> = BTreeSet::new();
     let mut canonical_trace_id: Option<String> = None;
+    let mut participating_hosts: HashSet<String> = HashSet::new();
 
     for flow in flows {
         let flow_has_trace = flow
@@ -202,6 +757,8 @@ pub fn build_trace_waterfall(
         let overlay = compute_network_overlay(flow);
         let txs = resolve_txs_for_flow(flow, extra_txs);
         let mut emitted_for_flow = false;
+        let client_ip = flow.key.client.ip.to_string();
+        let server_ip = flow.key.server.ip.to_string();
 
         for (tx_idx, tx) in txs.iter().enumerate() {
             let Some(trace) = tx
@@ -214,18 +771,33 @@ pub fn build_trace_waterfall(
             emitted_for_flow = true;
             matched_flows.insert(flow.id);
             formats_set.insert(trace.format);
+            if !flow.key.client.ip.is_unspecified() {
+                participating_hosts.insert(client_ip.clone());
+            }
+            if !flow.key.server.ip.is_unspecified() {
+                participating_hosts.insert(server_ip.clone());
+            }
             if canonical_trace_id.is_none() {
                 canonical_trace_id = Some(trace.trace_id.clone());
             }
 
             let (start_ns, end_ns) = tx_time_window(flow, tx);
             let duration_ms = end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
+            let caller_service = trace
+                .parent_service
+                .clone()
+                .or_else(|| service_dir.single_service_for_ip(&client_ip));
+            let target_service = service_dir.resolve_target_service(flow, Some(trace));
 
             nodes.push(TraceSpanNode {
                 flow_id: flow.id,
                 tx_index: Some(tx_idx),
+                correlation: TraceSpanCorrelation::Explicit,
                 protocol: tx.kind.label().to_string(),
                 service_name: flow.service_name.clone(),
+                caller_service,
+                target_service,
+                client_ip: client_ip.clone(),
                 endpoint: flow.key.server.to_string(),
                 process_name: flow.process.as_ref().map(|p| p.name.clone()),
                 operation: tx.operation.clone(),
@@ -238,6 +810,8 @@ pub fn build_trace_waterfall(
                 end_ns,
                 offset_ms: 0.0,
                 duration_ms,
+                gap_before_ms: None,
+                gap_start_offset_ms: None,
                 tcp_retransmissions: overlay.retransmissions,
                 tcp_resets: overlay.resets,
                 tls_handshake_ms: overlay.tls_handshake_ms,
@@ -253,14 +827,29 @@ pub fn build_trace_waterfall(
         {
             matched_flows.insert(flow.id);
             formats_set.insert(trace.format);
+            if !flow.key.client.ip.is_unspecified() {
+                participating_hosts.insert(client_ip.clone());
+            }
+            if !flow.key.server.ip.is_unspecified() {
+                participating_hosts.insert(server_ip.clone());
+            }
             if canonical_trace_id.is_none() {
                 canonical_trace_id = Some(trace.trace_id.clone());
             }
+            let caller_service = trace
+                .parent_service
+                .clone()
+                .or_else(|| service_dir.single_service_for_ip(&client_ip));
+            let target_service = service_dir.resolve_target_service(flow, Some(trace));
             nodes.push(TraceSpanNode {
                 flow_id: flow.id,
                 tx_index: None,
+                correlation: TraceSpanCorrelation::Explicit,
                 protocol: flow.app_proto.label().to_string(),
                 service_name: flow.service_name.clone(),
+                caller_service,
+                target_service,
+                client_ip,
                 endpoint: flow.key.server.to_string(),
                 process_name: flow.process.as_ref().map(|p| p.name.clone()),
                 operation: flow.app_proto.label().to_string(),
@@ -273,6 +862,8 @@ pub fn build_trace_waterfall(
                 end_ns: flow.end_ns,
                 offset_ms: 0.0,
                 duration_ms: flow.duration_ms(),
+                gap_before_ms: None,
+                gap_start_offset_ms: None,
                 tcp_retransmissions: overlay.retransmissions,
                 tcp_resets: overlay.resets,
                 tls_handshake_ms: overlay.tls_handshake_ms,
@@ -285,17 +876,58 @@ pub fn build_trace_waterfall(
         return None;
     }
 
-    // Sort initially by start_ns ascending for deterministic tree ordering.
+    // Sort explicit spans chronologically, then refine endpoint->service names from nested hops.
     nodes.sort_by_key(|n| (n.start_ns, n.flow_id.0, n.tx_index.unwrap_or(0)));
+    service_dir.refine_from_explicit_spans(&nodes);
+    for n in &mut nodes {
+        if n.target_service.is_none()
+            && let Some(svc) = service_dir.endpoint_to_service.get(&n.endpoint)
+        {
+            n.target_service = Some(svc.clone());
+        }
+    }
+
+    let explicit_start_ns = nodes.iter().map(|n| n.start_ns).min().unwrap_or(0);
+    let explicit_end_ns = nodes
+        .iter()
+        .map(|n| n.end_ns)
+        .max()
+        .unwrap_or(explicit_start_ns);
+    let canonical_id = canonical_trace_id.unwrap_or_else(|| trace_id.to_string());
+
+    let inferred_candidates = collect_inferred_downstream_spans(
+        flows,
+        extra_txs,
+        &canonical_id,
+        &matched_flows,
+        &participating_hosts,
+        explicit_start_ns,
+        explicit_end_ns,
+        &service_dir,
+    );
+    let inferred_available = inferred_candidates.len();
+    let explicit_count = nodes.len();
+
+    if include_inferred {
+        for cand in inferred_candidates {
+            matched_flows.insert(cand.flow_id);
+            nodes.push(cand);
+        }
+    }
 
     let start_ns = nodes.iter().map(|n| n.start_ns).min().unwrap_or(0);
     let end_ns = nodes.iter().map(|n| n.end_ns).max().unwrap_or(start_ns);
     let total_duration_ms = end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
 
-    // Build parent_span_id -> child indices map (guarding against cycles with a visited set).
+    // Build parent -> children links:
+    // 1. Exact parent_span_id == span_id (W3C / B3 / Jaeger)
+    // 2. SkyWalking sw8 / nested RPC inference (containment + host/service/route handoff)
+    // 3. Inferred DB/Redis/DNS spans attach to their narrowest enclosing explicit span on same host
     let mut span_id_to_idx: HashMap<String, usize> = HashMap::new();
     for (idx, n) in nodes.iter().enumerate() {
-        if let Some(ref sid) = n.trace.span_id {
+        if n.correlation == TraceSpanCorrelation::Explicit
+            && let Some(ref sid) = n.trace.span_id
+        {
             span_id_to_idx
                 .entry(sid.to_ascii_lowercase())
                 .or_insert(idx);
@@ -304,14 +936,90 @@ pub fn build_trace_waterfall(
 
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut has_parent: Vec<bool> = vec![false; nodes.len()];
-    for (idx, n) in nodes.iter().enumerate() {
-        if let Some(ref psid) = n.trace.parent_span_id
-            && let Some(&parent_idx) = span_id_to_idx.get(&psid.to_ascii_lowercase())
-            && parent_idx != idx
-        {
-            children[parent_idx].push(idx);
-            has_parent[idx] = true;
+
+    for idx in 0..nodes.len() {
+        let n = &nodes[idx];
+        if n.correlation == TraceSpanCorrelation::Explicit {
+            // Rule 1: explicit parent_span_id
+            if let Some(ref psid) = n.trace.parent_span_id
+                && let Some(&parent_idx) = span_id_to_idx.get(&psid.to_ascii_lowercase())
+                && parent_idx != idx
+            {
+                children[parent_idx].push(idx);
+                has_parent[idx] = true;
+                continue;
+            }
+
+            // Rule 2: SkyWalking sw8 / nested call containment & route/service handoff
+            let c_seg = sw8_segment_id(&n.trace);
+            let mut best_parent: Option<(usize, u64)> = None; // (parent_idx, parent_duration)
+            for p_idx in 0..explicit_count {
+                if p_idx == idx {
+                    continue;
+                }
+                let p = &nodes[p_idx];
+                if p.start_ns > n.start_ns {
+                    continue;
+                }
+                // Same SkyWalking segment => siblings, never parent-child.
+                if c_seg.is_some() && c_seg == sw8_segment_id(&p.trace) {
+                    continue;
+                }
+                let p_server_ip = strip_port_from_addr(&p.endpoint);
+                let route_hit = routes_match(n.trace.parent_endpoint.as_deref(), &p.target);
+                let svc_hit = p.target_service.is_some() && p.target_service == n.caller_service;
+                let host_hop = p_server_ip == n.client_ip
+                    && (p.caller_service.is_none()
+                        || n.caller_service.is_none()
+                        || p.caller_service != n.caller_service);
+
+                let strictly_contained = n.start_ns <= p.end_ns.saturating_add(1_000_000);
+                let route_handoff = route_hit && n.start_ns <= p.end_ns.saturating_add(50_000_000);
+
+                if (strictly_contained && (host_hop || route_hit || svc_hit)) || route_handoff {
+                    let span_dur = p.end_ns.saturating_sub(p.start_ns);
+                    let replace = best_parent.is_none_or(|(_, best_dur)| span_dur < best_dur);
+                    if replace {
+                        best_parent = Some((p_idx, span_dur));
+                    }
+                }
+            }
+            if let Some((parent_idx, _)) = best_parent {
+                children[parent_idx].push(idx);
+                has_parent[idx] = true;
+            }
+        } else {
+            // Rule 3: attach inferred DB/Redis/DNS span to narrowest enclosing explicit span on same host
+            let mut best_parent: Option<(usize, u64)> = None;
+            for p_idx in 0..explicit_count {
+                let p = &nodes[p_idx];
+                let p_server_ip = strip_port_from_addr(&p.endpoint);
+                let host_match = n.client_ip == p_server_ip || n.client_ip == p.client_ip;
+                if host_match
+                    && n.start_ns >= p.start_ns
+                    && n.start_ns <= p.end_ns.saturating_add(2_000_000)
+                {
+                    let span_dur = p.end_ns.saturating_sub(p.start_ns);
+                    if best_parent.is_none_or(|(_, best_dur)| span_dur < best_dur) {
+                        best_parent = Some((p_idx, span_dur));
+                    }
+                }
+            }
+            if let Some((parent_idx, _)) = best_parent {
+                children[parent_idx].push(idx);
+                has_parent[idx] = true;
+            }
         }
+    }
+
+    for kids in &mut children {
+        kids.sort_by_key(|&i| {
+            (
+                nodes[i].start_ns,
+                nodes[i].flow_id.0,
+                nodes[i].tx_index.unwrap_or(0),
+            )
+        });
     }
 
     let mut ordered_indices: Vec<(usize, usize)> = Vec::with_capacity(nodes.len());
@@ -333,14 +1041,31 @@ pub fn build_trace_waterfall(
         }
     }
 
-    // Visit roots first (chronological order).
-    for (idx, _) in nodes.iter().enumerate() {
-        if !has_parent[idx] {
-            dfs(idx, 0, &children, &mut visited, &mut ordered_indices);
-        }
+    // Visit top-level items (explicit roots + gap-level inferred spans) in chronological order.
+    let mut roots: Vec<usize> = (0..nodes.len()).filter(|&i| !has_parent[i]).collect();
+    roots.sort_by_key(|&i| {
+        (
+            nodes[i].start_ns,
+            nodes[i].flow_id.0,
+            nodes[i].tx_index.unwrap_or(0),
+        )
+    });
+    for root_idx in roots {
+        let base_depth = if nodes[root_idx].correlation == TraceSpanCorrelation::InferredWindow {
+            1
+        } else {
+            0
+        };
+        dfs(
+            root_idx,
+            base_depth,
+            &children,
+            &mut visited,
+            &mut ordered_indices,
+        );
     }
-    // Visit any remaining nodes involved in cycles.
-    for (idx, _) in nodes.iter().enumerate() {
+    // Guard against any cycle among remaining nodes.
+    for idx in 0..nodes.len() {
         if !visited.contains(&idx) {
             dfs(idx, 0, &children, &mut visited, &mut ordered_indices);
         }
@@ -352,23 +1077,47 @@ pub fn build_trace_waterfall(
         .count();
 
     let mut spans: Vec<TraceSpanNode> = Vec::with_capacity(ordered_indices.len());
+    let mut running_max_end_ns: Option<u64> = None;
+    let mut total_gap_ms = 0.0f64;
+
     for (idx, depth) in ordered_indices {
         let mut node = nodes[idx].clone();
         node.depth = depth;
         node.offset_ms = node.start_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
+        if let Some(prev_end) = running_max_end_ns
+            && node.start_ns > prev_end
+        {
+            let gap_ms = node.start_ns.saturating_sub(prev_end) as f64 / 1_000_000.0;
+            if gap_ms >= MIN_DISPLAY_GAP_MS {
+                node.gap_before_ms = Some(gap_ms);
+                node.gap_start_offset_ms =
+                    Some(prev_end.saturating_sub(start_ns) as f64 / 1_000_000.0);
+                total_gap_ms += gap_ms;
+            }
+        }
+        running_max_end_ns = Some(running_max_end_ns.map_or(node.end_ns, |m| m.max(node.end_ns)));
         spans.push(node);
     }
 
     let total_spans = spans.len();
+    let inferred_spans = spans
+        .iter()
+        .filter(|s| s.correlation == TraceSpanCorrelation::InferredWindow)
+        .count();
+
     Some(TraceWaterfall {
-        trace_id: canonical_trace_id.unwrap_or_else(|| trace_id.to_string()),
+        trace_id: canonical_id,
         formats: formats_set.into_iter().collect(),
         total_flows: matched_flows.len(),
         total_spans,
+        explicit_spans: total_spans.saturating_sub(inferred_spans),
+        inferred_spans,
+        inferred_available,
         error_spans,
         start_ns,
         end_ns,
         total_duration_ms,
+        total_gap_ms,
         spans,
     })
 }
@@ -781,5 +1530,254 @@ mod tests {
             .find(|s| s.protocol == "MySQL")
             .expect("MySQL node");
         assert_eq!(mysql_node.trace.format, TraceFormat::SqlCommenter);
+    }
+
+    #[test]
+    fn infers_sw8_hierarchy_service_map_gaps_and_headless_db_redis_spans() {
+        // SkyWalking sw8 format: 1-<b64 trace>-<b64 seg>-<span_idx>-<b64 svc>-<b64 inst>-<b64 ep>-<b64 target>
+        // trace = "a8a3a32fb8c4428c.189.10001"
+        // seg1  = "seg-alarm-0001" -> "c2VnLWFsYXJtLTAwMDE="
+        // seg2  = "seg-system-0002" -> "c2VnLXN5c3RlbS0wMDAy"
+        // svc1  = "uniops-alarm" -> "dW5pb3BzLWFsYXJt"
+        // svc2  = "uniops-system" -> "dW5pb3BzLXN5c3RlbQ=="
+        // ep1   = "/api/alarm" -> "L2FwaS9hbGFybQ=="
+        // ep2   = "POST:/inner/v1/user/list" -> "UE9TVDovSW5uZXIvdjEvdXNlci9saXN0" (use exact path)
+        // target1 = "uniops-asset:8082" -> "dW5pb3BzLWFzc2V0OjgwODI="
+        // target2 = "192.40.0.217:13080" -> "MTkyLjQwLjAuMjE3OjEzMDgw"
+        let b64 = |s: &str| {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let bytes = s.as_bytes();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b0 = bytes[i];
+                let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+                let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+                out.push(TBL[(b0 >> 2) as usize] as char);
+                out.push(TBL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(if i + 1 < bytes.len() {
+                    TBL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if i + 2 < bytes.len() {
+                    TBL[(b2 & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                i += 3;
+            }
+            out
+        };
+
+        let tid = "a8a3a32fb8c4428c.189.10001";
+        let sw8_1 = format!(
+            "1-{}-{}-1-{}-{}-{}-{}",
+            b64(tid),
+            b64("a8a3a32fb8c4428c.189.10001"),
+            b64("uniops-component-alarm"),
+            b64("inst-1"),
+            b64("POST:/api/v1/alarm/fire"),
+            b64("uniops-component-asset:8082")
+        );
+        let sw8_2 = format!(
+            "1-{}-{}-3-{}-{}-{}-{}",
+            b64(tid),
+            b64("a8a3a32fb8c4428c.189.10001"),
+            b64("uniops-component-alarm"),
+            b64("inst-1"),
+            b64("POST:/api/v1/alarm/fire"),
+            b64("192.40.0.217:13080")
+        );
+        // Child hop emitted by uniops-component-system (running on 192.40.0.217) while sw8_2 is active!
+        let sw8_3 = format!(
+            "1-{}-{}-2-{}-{}-{}-{}",
+            b64(tid),
+            b64("d09797653b991100.42.10002"),
+            b64("uniops-component-system"),
+            b64("inst-2"),
+            b64("POST:/inner/v1/user/list-alarm-recipient"),
+            b64("192.40.0.218:9090")
+        );
+
+        let t0 = 5_000_000_000u64;
+        let http1_req = format!(
+            "GET /inner/v1/asset/owner HTTP/1.1\r\nHost: 192.40.0.217:8082\r\nsw8: {sw8_1}\r\n\r\n"
+        );
+        let http2_req = format!(
+            "POST /inner/v1/user/list-alarm-recipient HTTP/1.1\r\nHost: 192.40.0.217:13080\r\nsw8: {sw8_2}\r\n\r\n"
+        );
+        let http3_req = format!(
+            "GET /inner/v1/role/members HTTP/1.1\r\nHost: 192.40.0.218:9090\r\nsw8: {sw8_3}\r\n\r\n"
+        );
+        let ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+        // Headless MySQL query executed by alarm host (192.40.0.216) during the 20ms gap!
+        let mysql_gap_req =
+            build_mysql_query_packet("SELECT owner_id FROM alarm_rules WHERE id = 7");
+        let mysql_ok = [7, 0, 0, 1, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+        // Unrelated MySQL query outside trace window (must NOT be correlated!)
+        let mysql_late_req = build_mysql_query_packet("SELECT * FROM unrelated_table");
+
+        let pkts = vec![
+            // Span 1: 0..10ms
+            eth_ipv4_tcp(
+                1,
+                t0,
+                [192, 40, 0, 216],
+                [192, 40, 0, 217],
+                40001,
+                8082,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                http1_req.as_bytes(),
+            ),
+            eth_ipv4_tcp(
+                2,
+                t0 + 10_000_000,
+                [192, 40, 0, 217],
+                [192, 40, 0, 216],
+                8082,
+                40001,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+            // Headless MySQL query during gap: 14..26ms
+            eth_ipv4_tcp(
+                3,
+                t0 + 14_000_000,
+                [192, 40, 0, 216],
+                [192, 40, 0, 220],
+                40002,
+                3306,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &mysql_gap_req,
+            ),
+            eth_ipv4_tcp(
+                4,
+                t0 + 26_000_000,
+                [192, 40, 0, 220],
+                [192, 40, 0, 216],
+                3306,
+                40002,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &mysql_ok,
+            ),
+            // Span 2: 35..60ms
+            eth_ipv4_tcp(
+                5,
+                t0 + 35_000_000,
+                [192, 40, 0, 216],
+                [192, 40, 0, 217],
+                40003,
+                13080,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                http2_req.as_bytes(),
+            ),
+            // Span 3: 40..52ms (nested inside Span 2, emitted from 192.40.0.217!)
+            eth_ipv4_tcp(
+                6,
+                t0 + 40_000_000,
+                [192, 40, 0, 217],
+                [192, 40, 0, 218],
+                40004,
+                9090,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                http3_req.as_bytes(),
+            ),
+            eth_ipv4_tcp(
+                7,
+                t0 + 52_000_000,
+                [192, 40, 0, 218],
+                [192, 40, 0, 217],
+                9090,
+                40004,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+            eth_ipv4_tcp(
+                8,
+                t0 + 60_000_000,
+                [192, 40, 0, 217],
+                [192, 40, 0, 216],
+                13080,
+                40003,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+            // Unrelated late MySQL query at +500ms (must be excluded)
+            eth_ipv4_tcp(
+                9,
+                t0 + 500_000_000,
+                [192, 40, 0, 216],
+                [192, 40, 0, 220],
+                40005,
+                3306,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &mysql_late_req,
+            ),
+            eth_ipv4_tcp(
+                10,
+                t0 + 505_000_000,
+                [192, 40, 0, 220],
+                [192, 40, 0, 216],
+                3306,
+                40005,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &mysql_ok,
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        let empty = HashMap::new();
+
+        // 1) Explicit-only waterfall detects the 25ms gap and still reports 1 inferred DB candidate.
+        let wf_explicit = build_trace_waterfall_with_options(&flows, tid, &empty, false).unwrap();
+        assert_eq!(wf_explicit.explicit_spans, 3);
+        assert_eq!(wf_explicit.inferred_spans, 0);
+        assert_eq!(wf_explicit.inferred_available, 1);
+        assert!(wf_explicit.total_gap_ms >= 24.0);
+        // Span 1 learned target_service from sw8 target_address!
+        assert_eq!(
+            wf_explicit.spans[0].target_service.as_deref(),
+            Some("uniops-component-asset")
+        );
+        // Span 2 learned target_service ("uniops-component-system") from nested Span 3!
+        assert_eq!(
+            wf_explicit.spans[1].target_service.as_deref(),
+            Some("uniops-component-system")
+        );
+        // Span 3 must be indented under Span 2 (depth == 1)!
+        assert_eq!(wf_explicit.spans[1].depth, 0);
+        assert_eq!(wf_explicit.spans[2].depth, 1);
+
+        // 2) With include_inferred = true, the headless MySQL query fills the gap cleanly!
+        let wf_full = build_trace_waterfall_with_options(&flows, tid, &empty, true).unwrap();
+        assert_eq!(wf_full.explicit_spans, 3);
+        assert_eq!(wf_full.inferred_spans, 1);
+        assert_eq!(wf_full.spans.len(), 4);
+        assert_eq!(
+            wf_full.spans[1].correlation,
+            TraceSpanCorrelation::InferredWindow
+        );
+        assert_eq!(wf_full.spans[1].protocol, "MySQL");
+        assert!(wf_full.spans[1].target.contains("alarm_rules"));
+        assert!(wf_full.total_gap_ms < wf_explicit.total_gap_ms);
+
+        // 3) Compact span_id formatter preserves SkyWalking `:span_idx`!
+        assert_eq!(
+            format_short_span_id("a8a3a32fb8c4428c9c91ab241a768d18.189.17984429377161751:3"),
+            "a8a3a3…:3"
+        );
     }
 }

@@ -860,9 +860,20 @@ fn run_trace(
         );
         if let Some(spans) = val.get("spans").and_then(Value::as_array) {
             for sp in spans {
+                if let Some(gap) = sp.get("gap_before_ms").and_then(Value::as_f64) {
+                    println!("    ⋯ idle gap +{gap:.1}ms");
+                }
                 let depth = sp.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let indent = "  ".repeat(depth);
-                let branch = if depth == 0 { "●" } else { "└─" };
+                let is_inferred =
+                    sp.get("correlation").and_then(Value::as_str) == Some("inferred_window");
+                let branch = if is_inferred {
+                    "~└"
+                } else if depth == 0 {
+                    "●"
+                } else {
+                    "└─"
+                };
                 let fid = sp.get("flow_id").and_then(Value::as_u64).unwrap_or(0);
                 let proto = sp.get("protocol").and_then(Value::as_str).unwrap_or("-");
                 let op = sp.get("operation").and_then(Value::as_str).unwrap_or("-");
@@ -870,13 +881,14 @@ fn run_trace(
                 let status = sp.get("status").and_then(Value::as_str).unwrap_or("-");
                 let off_ms = sp.get("offset_ms").and_then(Value::as_f64).unwrap_or(0.0);
                 let dur_ms = sp.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0);
+                let inf_tag = if is_inferred { " [~inferred]" } else { "" };
                 let hint = sp
                     .get("network_hint")
                     .and_then(Value::as_str)
                     .map(|h| format!("  [NET: {h}]"))
                     .unwrap_or_default();
                 println!(
-                    "  {indent}{branch} +{off_ms:>6.1}ms ({dur_ms:>6.1}ms) Flow #{fid:<3} [{proto}] {op} {target} ({status}){hint}"
+                    "  {indent}{branch} +{off_ms:>6.1}ms ({dur_ms:>6.1}ms) Flow #{fid:<3} [{proto}]{inf_tag} {op} {target} ({status}){hint}"
                 );
             }
         }
