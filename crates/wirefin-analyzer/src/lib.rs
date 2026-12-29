@@ -1783,4 +1783,102 @@ mod tests {
             "expected ~ -50ms offset, got {ord_off}ns"
         );
     }
+
+    #[test]
+    fn ssh_sessions_never_misclassify_as_http() {
+        let client = [10, 0, 0, 10];
+        let server = [10, 0, 0, 20];
+        let t0 = 1_700_000_000_000_000_000u64;
+
+        // Simulated SSH aes-gcm@openssh.com packet colliding with HTTP/2 FRAME_DATA (type 0x00).
+        let mut ssh_data = vec![0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+        ssh_data.resize(9 + 512 + 32, 0xaa);
+        // Also craft a fake exact-length WINDOW_UPDATE-like frame (13 bytes) to prove port-22 and
+        // banner locking protect against even rarer single-packet binary collisions.
+        let fake_wu = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00];
+
+        let pkts = vec![
+            // Case 1: mid-stream capture on port 22 (no banner captured)
+            eth_ipv4_tcp(
+                1,
+                t0,
+                client,
+                server,
+                59902,
+                22,
+                100,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &ssh_data,
+            ),
+            eth_ipv4_tcp(
+                2,
+                t0 + 1_000_000,
+                server,
+                client,
+                22,
+                59902,
+                200,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &fake_wu,
+            ),
+            // Case 2: SSH on custom port 2222 with RFC 4253 banner
+            eth_ipv4_tcp(
+                3,
+                t0,
+                client,
+                server,
+                59903,
+                2222,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"SSH-2.0-OpenSSH_9.6\r\n",
+            ),
+            eth_ipv4_tcp(
+                4,
+                t0 + 1_000_000,
+                server,
+                client,
+                2222,
+                59903,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"SSH-2.0-OpenSSH_9.6p1\r\n",
+            ),
+            eth_ipv4_tcp(
+                5,
+                t0 + 2_000_000,
+                server,
+                client,
+                2222,
+                59903,
+                24,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &ssh_data,
+            ),
+            eth_ipv4_tcp(
+                6,
+                t0 + 3_000_000,
+                server,
+                client,
+                2222,
+                59903,
+                577,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &fake_wu,
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(flows.len(), 2);
+        for flow in &flows {
+            assert_eq!(flow.app_proto, wirefin_core::AppProto::Tcp);
+            assert!(
+                flow.stages
+                    .iter()
+                    .all(|st| !matches!(st.kind, StageKind::HttpExchange { .. })),
+                "SSH flow {} unexpectedly created an HttpExchange stage",
+                flow.title
+            );
+        }
+    }
 }

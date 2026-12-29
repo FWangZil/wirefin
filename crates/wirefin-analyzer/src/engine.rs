@@ -307,10 +307,23 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut has_warn = false;
     let mut detected_service: Option<String> = None;
     let mut detected_app: Option<AppProto> = None;
+    let mut is_ssh_flow = builder.key.proto == TransportProto::Tcp
+        && (builder.key.client.port == 22 || builder.key.server.port == 22);
     let mut title_hint: Option<String> = None;
     let mut packet_traces: Vec<wirefin_core::TraceContext> = Vec::new();
 
     for mut pkt in builder.packets {
+        if !is_ssh_flow
+            && builder.key.proto == TransportProto::Tcp
+            && let Some((_, range)) = extract_tcp_segment_info(&pkt.decoded)
+            && let Some(payload) = pkt.decoded.raw_bytes.get(range.start..range.end)
+            && wirefin_protocol::looks_like_ssh_banner(payload)
+        {
+            is_ssh_flow = true;
+            // Clear any speculative L7 label that may have collided before the SSH banner arrived.
+            detected_app = None;
+            title_hint = None;
+        }
         if !pkt.l7_meta.traces.is_empty() {
             packet_traces.extend(pkt.l7_meta.traces.iter().cloned());
         }
@@ -326,57 +339,59 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             Direction::Inbound
         };
 
-        // Track metadata for flow summary & service attribution
-        if let Some(ref sni) = pkt.l7_meta.tls_sni {
-            detected_service = Some(sni.clone());
-            detected_app = Some(AppProto::Https);
-        }
-        if let Some(ref host) = pkt.l7_meta.http_host
-            && detected_service.is_none()
-        {
-            detected_service = Some(host.clone());
-        }
-        if let Some(ref domain) = pkt.l7_meta.dns_domain
-            && detected_service.is_none()
-        {
-            detected_service = Some(domain.clone());
-            detected_app = Some(AppProto::Dns);
-        }
-        if pkt.app_proto == AppProto::Sip {
-            detected_app = Some(AppProto::Sip);
-            if let Some(ref host) = pkt.l7_meta.sip_host
+        // Track metadata for flow summary & service attribution (skip speculative L7 on SSH sessions)
+        if !is_ssh_flow {
+            if let Some(ref sni) = pkt.l7_meta.tls_sni {
+                detected_service = Some(sni.clone());
+                detected_app = Some(AppProto::Https);
+            }
+            if let Some(ref host) = pkt.l7_meta.http_host
                 && detected_service.is_none()
             {
                 detected_service = Some(host.clone());
             }
-        }
-        if matches!(
-            pkt.app_proto,
-            AppProto::Redis
-                | AppProto::MySql
-                | AppProto::Postgres
-                | AppProto::Kafka
-                | AppProto::Oracle
-                | AppProto::Bgp
-                | AppProto::Bfd
-        ) && detected_app.is_none()
-        {
-            detected_app = Some(pkt.app_proto);
-        } else if pkt.app_proto == AppProto::WebSocket {
-            detected_app = Some(AppProto::WebSocket);
-        } else if pkt.app_proto == AppProto::Grpc {
-            detected_app = Some(AppProto::Grpc);
-        } else if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
-            detected_app = Some(AppProto::Http1);
-        } else if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
-            detected_app = Some(AppProto::Tls);
+            if let Some(ref domain) = pkt.l7_meta.dns_domain
+                && detected_service.is_none()
+            {
+                detected_service = Some(domain.clone());
+                detected_app = Some(AppProto::Dns);
+            }
+            if pkt.app_proto == AppProto::Sip {
+                detected_app = Some(AppProto::Sip);
+                if let Some(ref host) = pkt.l7_meta.sip_host
+                    && detected_service.is_none()
+                {
+                    detected_service = Some(host.clone());
+                }
+            }
+            if matches!(
+                pkt.app_proto,
+                AppProto::Redis
+                    | AppProto::MySql
+                    | AppProto::Postgres
+                    | AppProto::Kafka
+                    | AppProto::Oracle
+                    | AppProto::Bgp
+                    | AppProto::Bfd
+            ) && detected_app.is_none()
+            {
+                detected_app = Some(pkt.app_proto);
+            } else if pkt.app_proto == AppProto::WebSocket {
+                detected_app = Some(AppProto::WebSocket);
+            } else if pkt.app_proto == AppProto::Grpc {
+                detected_app = Some(AppProto::Grpc);
+            } else if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
+                detected_app = Some(AppProto::Http1);
+            } else if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
+                detected_app = Some(AppProto::Tls);
+            }
         }
         if let Some(ref svc) = pkt.l2_service_name
             && detected_service.is_none()
         {
             detected_service = Some(svc.clone());
         }
-        if title_hint.is_none() {
+        if title_hint.is_none() && !is_ssh_flow {
             if let (Some(method), Some(path)) = (&pkt.l7_meta.http_method, &pkt.l7_meta.http_path) {
                 title_hint = Some(format!("{method} {path}"));
             } else if let (Some(method), Some(uri)) =
@@ -926,7 +941,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                         pkt.decoded.pair_id = Some(pid);
                         StageKind::TlsHandshake
                     }
-                } else if pkt.app_proto == AppProto::Http1 {
+                } else if !is_ssh_flow && pkt.app_proto == AppProto::Http1 {
                     in_tls_handshake = false;
                     if pkt.l7_meta.http_method.is_some() {
                         http_index += 1;

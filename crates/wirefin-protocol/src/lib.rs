@@ -32,6 +32,7 @@ pub use hpack::{HpackDecoder, huffman_decode, huffman_encode};
 pub use http1_stream::{dissect_http1_streams, looks_like_http1, parse_http1_messages};
 pub use http2::{
     H2FlowAnalysis, H2FrameSummary, HTTP2_CLIENT_PREFACE, dissect_http2_streams, looks_like_http2,
+    looks_like_http2_packet,
 };
 pub use kafka::{
     dissect_kafka_streams, kafka_api_name, kafka_error_name, looks_like_kafka,
@@ -40,7 +41,7 @@ pub use kafka::{
 pub use l2_l4::{LowerLayers, TcpFlags, dissect_lower_layers};
 pub use l7::{
     DissectContext, DnsDissector, Http1Dissector, L7Meta, L7Output, ProtocolDissector,
-    TlsDissector, dissect_builtin_l7,
+    TlsDissector, dissect_builtin_l7, looks_like_ssh_banner,
 };
 pub use mysql::{dissect_mysql_streams, looks_like_mysql, looks_like_mysql_packet};
 pub use oracle::{
@@ -100,6 +101,11 @@ pub fn dissect_protocol_streams(
     default_scheme: &str,
     hint_h2: bool,
 ) -> StreamDissectOutput {
+    // SSH streams are encrypted binary after their RFC 4253 banner; avoid speculative L7 collisions.
+    if looks_like_ssh_banner(&outbound.bytes) || looks_like_ssh_banner(&inbound.bytes) {
+        return StreamDissectOutput::default();
+    }
+
     // 1. HTTP/2 + gRPC (with Protobuf & trailer grpc-status upgrade)
     if looks_like_http2(&outbound.bytes)
         || looks_like_http2(&inbound.bytes)
