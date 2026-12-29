@@ -24743,6 +24743,20 @@ impl WirefinApp {
                                 segmented_track(pal)
                                     .child(
                                         segmented_item(
+                                            "ssh-snap-128",
+                                            "128B",
+                                            self.ssh_snaplen == 128,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ssh_snaplen = 128;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_item(
                                             "ssh-snap-256",
                                             "256B",
                                             self.ssh_snaplen == 256,
@@ -24786,13 +24800,74 @@ impl WirefinApp {
                             ),
                         ),
                 )
-                // Row 3: Remote BPF filter
-                .child(
+                // Row 3: Remote BPF filter + compact low-bandwidth presets
+                .child({
+                    let current_bpf = self.ssh_bpf_input.read(cx).value().trim().to_string();
+                    let presets: [(&'static str, &'static str, &'static str); 4] = [
+                        (
+                            "ssh-bpf-ctrl",
+                            self.t("ssh.bpf_preset.ctrl"),
+                            "tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0",
+                        ),
+                        ("ssh-bpf-small", self.t("ssh.bpf_preset.small"), "less 256"),
+                        (
+                            "ssh-bpf-http",
+                            self.t("ssh.bpf_preset.http"),
+                            "tcp port 80 or 443 or 8080 or 8443",
+                        ),
+                        (
+                            "ssh-bpf-db",
+                            self.t("ssh.bpf_preset.db"),
+                            "tcp port 3306 or 5432 or 6379 or 9092",
+                        ),
+                    ];
+                    let mut preset_row = h_flex().gap(tokens::SPACE_1).items_center();
+                    for (id, label, expr) in presets {
+                        let active = current_bpf == expr;
+                        let expr_owned = expr.to_string();
+                        preset_row = preset_row.child(
+                            div()
+                                .id(id)
+                                .px(tokens::SPACE_1_5)
+                                .py(tokens::SPACE_0_5)
+                                .rounded(tokens::RADIUS_SM)
+                                .border_1()
+                                .border_color(if active { pal.primary_bd } else { pal.border })
+                                .bg(if active { pal.primary_bg } else { pal.shell })
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(if active { pal.primary } else { pal.muted })
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .hover(|s| s.border_color(pal.primary_bd).text_color(pal.primary))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let next = if this.ssh_bpf_input.read(cx).value().trim()
+                                        == expr_owned.as_str()
+                                    {
+                                        String::new()
+                                    } else {
+                                        expr_owned.clone()
+                                    };
+                                    this.ssh_bpf_input.update(cx, |inp, cx| {
+                                        inp.set_value(next, window, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(label),
+                        );
+                    }
                     v_flex()
                         .gap_1()
-                        .child(field_lbl(self.t("ssh.field.bpf")))
-                        .child(wf_input(&self.ssh_bpf_input)),
-                )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap(tokens::SPACE_2)
+                                .child(field_lbl(self.t("ssh.field.bpf")))
+                                .child(preset_row),
+                        )
+                        .child(wf_input(&self.ssh_bpf_input))
+                })
                 // Row 4: Apple Settings-style collapsible switches (Private Key / Passwords / Jump Host / eBPF)
                 .child(
                     v_flex()

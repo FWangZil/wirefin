@@ -145,6 +145,15 @@ pub fn build_ssh_args_with_auth(
     )
 }
 
+/// Inserts `-o Compression=yes` immediately before the target host argument so OpenSSH
+/// compresses real-time packet streams / ELF uploads at the transport layer without extra framing.
+fn enable_ssh_compression(args: &mut Vec<String>) {
+    if let Some(host_pos) = args.len().checked_sub(1) {
+        args.insert(host_pos, "Compression=yes".to_string());
+        args.insert(host_pos, "-o".to_string());
+    }
+}
+
 fn build_ssh_args_for_binary(
     ssh_binary: &str,
     target: &SshTargetConfig,
@@ -279,17 +288,14 @@ impl RemoteExecTransport for OpenSshCliTransport {
         let has_pw = auth.ssh_password.is_some();
         let has_jump_pw = auth.jump_password.is_some();
         let ssh_bin = self.resolve_binary();
+        let mut args = build_ssh_args_for_binary(ssh_bin, target, has_pw, has_jump_pw);
+        enable_ssh_compression(&mut args);
         let mut cmd = Command::new(ssh_bin);
-        cmd.args(build_ssh_args_for_binary(
-            ssh_bin,
-            target,
-            has_pw,
-            has_jump_pw,
-        ))
-        .arg(remote_command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(args)
+            .arg(remote_command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let _askpass = if has_pw || has_jump_pw {
             let guard = EphemeralAskpass::create()?;
@@ -358,11 +364,7 @@ impl RemoteExecTransport for OpenSshCliTransport {
         let has_jump_pw = auth.jump_password.is_some();
         let ssh_bin = self.resolve_binary();
         let mut args = build_ssh_args_for_binary(ssh_bin, target, has_pw, has_jump_pw);
-        // Enable SSH stream compression right before the host argument to shrink static ELF upload ~2.5x.
-        if let Some(host_pos) = args.len().checked_sub(1) {
-            args.insert(host_pos, "Compression=yes".to_string());
-            args.insert(host_pos, "-o".to_string());
-        }
+        enable_ssh_compression(&mut args);
 
         let mut cmd = Command::new(ssh_bin);
         cmd.args(args)
@@ -451,21 +453,18 @@ impl RemoteExecTransport for OpenSshCliTransport {
         let has_pw = auth.ssh_password.is_some();
         let has_jump_pw = auth.jump_password.is_some();
         let ssh_bin = self.resolve_binary();
+        let mut args = build_ssh_args_for_binary(ssh_bin, target, has_pw, has_jump_pw);
+        enable_ssh_compression(&mut args);
         let mut cmd = Command::new(ssh_bin);
-        cmd.args(build_ssh_args_for_binary(
-            ssh_bin,
-            target,
-            has_pw,
-            has_jump_pw,
-        ))
-        .arg(remote_command)
-        .stdin(if initial_stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(args)
+            .arg(remote_command)
+            .stdin(if initial_stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let askpass = if has_pw || has_jump_pw {
             let guard = EphemeralAskpass::create()?;
@@ -650,5 +649,19 @@ mod tests {
             .expect("expected ProxyCommand");
         assert!(proxy2.contains("BatchMode=yes"));
         assert!(!proxy2.contains("WIREFIN_SSH_JUMP_PW_VAL"));
+    }
+
+    #[test]
+    fn enable_ssh_compression_inserts_before_host() {
+        let target = SshTargetConfig {
+            host: "10.0.0.10".into(),
+            ..Default::default()
+        };
+        let mut args = build_ssh_args(&target, false);
+        enable_ssh_compression(&mut args);
+        let len = args.len();
+        assert_eq!(args[len - 3], "-o");
+        assert_eq!(args[len - 2], "Compression=yes");
+        assert_eq!(args[len - 1], "10.0.0.10");
     }
 }
