@@ -30784,7 +30784,11 @@ impl WirefinApp {
                 )
             })
             .when(!configured_remotes.is_empty(), |card| {
-                let mut pills = h_flex().gap(tokens::SPACE_1_5).flex_wrap().items_center();
+                let mut pills = h_flex()
+                    .w_full()
+                    .gap(tokens::SPACE_1_5)
+                    .flex_wrap()
+                    .items_center();
                 pills = pills.child(
                     h_flex()
                         .h(px(22.))
@@ -30855,7 +30859,7 @@ impl WirefinApp {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(580.))
+                    .max_w(px(680.))
                     .gap_5()
                     .child(
                         v_flex()
@@ -30877,6 +30881,8 @@ impl WirefinApp {
                             )))
                             .child(
                                 div()
+                                    .w_full()
+                                    .text_center()
                                     .text_size(tokens::FONT_SUBHEAD)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
@@ -30884,20 +30890,26 @@ impl WirefinApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .text_center()
                                     .text_size(tokens::FONT_COMPACT)
                                     .text_color(pal.muted)
                                     .child(self.t("welcome.subtitle")),
                             )
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .mt_2()
-                                    .gap(tokens::SPACE_3)
+                                    .gap(tokens::SPACE_2)
                                     .items_center()
                                     .flex_wrap()
                                     .justify_center()
                                     .child(
                                         h_flex()
                                             .id("empty-start-capture")
+                                            .flex_shrink_0()
+                                            .max_w_full()
                                             .h(tokens::CONTROL_H_MD)
                                             .px(tokens::SPACE_3)
                                             .items_center()
@@ -30915,15 +30927,22 @@ impl WirefinApp {
                                                 this.trigger_live_capture_button(cx);
                                             }))
                                             .child(wf_icon(IconName::Play, tokens::ICON_SM))
-                                            .child(SharedString::from(format!(
-                                                "{}{})",
-                                                self.t("welcome.start_capture_prefix"),
-                                                self.selected_iface_display()
-                                            ))),
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .whitespace_nowrap()
+                                                    .child(SharedString::from(format!(
+                                                        "{}{})",
+                                                        self.t("welcome.start_capture_prefix"),
+                                                        self.selected_iface_display()
+                                                    ))),
+                                            ),
                                     )
                                     .child(
                                         h_flex()
                                             .id("empty-remote-ssh")
+                                            .flex_shrink_0()
                                             .h(tokens::CONTROL_H_MD)
                                             .px(tokens::SPACE_3)
                                             .items_center()
@@ -30936,6 +30955,7 @@ impl WirefinApp {
                                             .text_size(tokens::FONT_BODY)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.primary)
+                                            .whitespace_nowrap()
                                             .hover(|s| s.border_color(pal.primary))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_capture_modal_remote(window, cx);
@@ -30946,6 +30966,7 @@ impl WirefinApp {
                                     .child(
                                         h_flex()
                                             .id("empty-open-file")
+                                            .flex_shrink_0()
                                             .h(tokens::CONTROL_H_MD)
                                             .px(tokens::SPACE_3)
                                             .items_center()
@@ -30958,6 +30979,7 @@ impl WirefinApp {
                                             .text_size(tokens::FONT_BODY)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
+                                            .whitespace_nowrap()
                                             .hover(|s| {
                                                 s.bg(pal.surface_hover)
                                                     .border_color(pal.border_strong)
