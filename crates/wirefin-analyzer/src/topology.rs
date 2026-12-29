@@ -476,7 +476,13 @@ pub fn build_service_topology(
     let mut filtered_noise_flows = 0usize;
     let mut considered_flows: Vec<&FlowChain> = Vec::new();
     for flow in flows {
-        if !options.include_dns_and_control && is_noise_flow(flow) {
+        // Control-plane / broadcast chatter (ARP, ICMP, mDNS, SSDP, routing) is always hidden
+        // so the `include_dns_and_control` toggle strictly overlays DNS without polluting the graph.
+        if is_control_or_broadcast_noise(flow) {
+            filtered_noise_flows += 1;
+            continue;
+        }
+        if !options.include_dns_and_control && is_dns_flow(flow) {
             filtered_noise_flows += 1;
             continue;
         }
@@ -1085,30 +1091,70 @@ pub fn build_service_topology(
         .collect();
 
     // Anti-hairball node folding.
+    // Core business nodes always keep their top-N budget so toggling DNS on acts as a true
+    // non-destructive overlay (up to 8 bonus DNS slots) instead of evicting business services.
     let max_nodes = options.max_nodes.max(4);
     let mut collapsed_node_count = 0usize;
-    if nodes.len() > max_nodes {
-        let mut ranked: Vec<(usize, bool, usize)> = nodes
+    let is_pure_dns = |n: &TopologyNode| {
+        n.kind == TopologyNodeKind::Dns || (n.protocols.len() == 1 && n.protocols[0] == "DNS")
+    };
+    let business_count = nodes.iter().filter(|n| !is_pure_dns(n)).count();
+    let dns_count = nodes.len().saturating_sub(business_count);
+    let needs_fold = business_count > max_nodes
+        || (options.include_dns_and_control && dns_count > 8)
+        || (!options.include_dns_and_control && nodes.len() > max_nodes);
+    if needs_fold {
+        let score_node = |n: &TopologyNode| -> (bool, usize) {
+            let is_important = n.error_count > 0 || n.warn_count > 0;
+            let total_reqs = n.inbound_requests + n.outbound_requests;
+            let total_flows = n.inbound_flows + n.outbound_flows;
+            let score = total_reqs + total_flows * 2 + n.error_count * 10;
+            (is_important, score)
+        };
+        let mut biz_ranked: Vec<(usize, bool, usize)> = nodes
             .iter()
             .enumerate()
+            .filter(|(_, n)| !is_pure_dns(n))
             .map(|(idx, n)| {
-                let is_important = n.error_count > 0 || n.warn_count > 0;
-                let total_reqs = n.inbound_requests + n.outbound_requests;
-                let total_flows = n.inbound_flows + n.outbound_flows;
-                let score = total_reqs + total_flows * 2 + n.error_count * 10;
-                (idx, is_important, score)
+                let (imp, sc) = score_node(n);
+                (idx, imp, sc)
             })
             .collect();
-        // Keep all error/warn nodes first, then highest traffic score; leave 1 slot for __collapsed__.
-        ranked.sort_by(|a, b| {
+        biz_ranked.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| nodes[a.0].id.cmp(&nodes[b.0].id))
         });
-        let keep_limit = max_nodes.saturating_sub(1).max(1);
+
+        let mut dns_ranked: Vec<(usize, bool, usize)> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| is_pure_dns(n))
+            .map(|(idx, n)| {
+                let (imp, sc) = score_node(n);
+                (idx, imp, sc)
+            })
+            .collect();
+        dns_ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| nodes[a.0].id.cmp(&nodes[b.0].id))
+        });
+
+        let has_extra_dns_fold = options.include_dns_and_control && dns_ranked.len() > 8;
+        let biz_keep_limit = if business_count > max_nodes || has_extra_dns_fold {
+            max_nodes.saturating_sub(1).max(1)
+        } else {
+            max_nodes
+        };
         let mut keep_ids: HashSet<String> = HashSet::new();
-        for (idx, _, _) in ranked.iter().take(keep_limit) {
+        for (idx, _, _) in biz_ranked.iter().take(biz_keep_limit) {
             keep_ids.insert(nodes[*idx].id.clone());
+        }
+        if options.include_dns_and_control {
+            for (idx, _, _) in dns_ranked.iter().take(8) {
+                keep_ids.insert(nodes[*idx].id.clone());
+            }
         }
         let fold_ids: HashSet<String> = nodes
             .iter()
@@ -1495,8 +1541,38 @@ pub fn compute_orthogonal_routes(
         }
     }
 
-    // 2. Partition edges into routing classes.
+    // 2. Detect disjoint vertical swimlanes (Hybrid multi-node mode) so cross-lane edges
+    //    NEVER get stuffed into a narrow intra-lane gap or slice through swimlane headers.
+    let lane_keys: Vec<Option<&str>> = {
+        let mut seen: Vec<Option<&str>> = Vec::new();
+        for n in nodes {
+            if !seen.contains(&n.capture_node.as_deref()) {
+                seen.push(n.capture_node.as_deref());
+            }
+        }
+        seen
+    };
+    let mut lane_bounds: HashMap<Option<&str>, (f32, f32)> = HashMap::new();
+    for &lk in &lane_keys {
+        let mut lmin = f32::INFINITY;
+        let mut lmax = f32::NEG_INFINITY;
+        for n in nodes.iter().filter(|n| n.capture_node.as_deref() == lk) {
+            lmin = lmin.min(n.y);
+            lmax = lmax.max(n.y + node_h);
+        }
+        if lmin.is_finite() {
+            lane_bounds.insert(lk, (lmin, lmax));
+        }
+    }
+    let has_disjoint_swimlanes = lane_keys.len() >= 2 && {
+        let mut ranges: Vec<(f32, f32)> = lane_bounds.values().copied().collect();
+        ranges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        ranges.windows(2).all(|w| w[1].0 >= w[0].1 + 8.0)
+    };
+
+    // 3. Partition edges into routing classes.
     let mut adj_gaps: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut cross_lane_edges: Vec<usize> = Vec::new();
     let mut top_bus_edges: Vec<usize> = Vec::new();
     let mut bot_bus_edges: Vec<usize> = Vec::new();
     let mut self_loops: Vec<usize> = Vec::new();
@@ -1510,6 +1586,8 @@ pub fn compute_orthogonal_routes(
         };
         if src.id == dst.id {
             self_loops.push(idx);
+        } else if has_disjoint_swimlanes && src.capture_node != dst.capture_node {
+            cross_lane_edges.push(idx);
         } else if dst.layer == src.layer + 1 && dst.x > src.x + node_w {
             adj_gaps.entry(src.layer).or_default().push(idx);
         } else {
@@ -1522,7 +1600,7 @@ pub fn compute_orthogonal_routes(
         }
     }
 
-    // Case 1: Adjacent forward edges with dedicated vertical gap tracks.
+    // Case 1: Same-swimlane adjacent forward edges with dedicated vertical gap tracks.
     for group in adj_gaps.values_mut() {
         group.sort_by(|&a, &b| {
             out_ports[a]
@@ -1545,12 +1623,12 @@ pub fn compute_orthogonal_routes(
                 edges[eidx].route_points = simplify_orthogonal(vec![(x_out, y_out), (x_in, y_in)]);
             } else {
                 let gap = (x_in - x_out).max(0.0);
-                let track_step = ((gap - 36.0) / ((count + 1) as f32)).clamp(6.0, 14.0);
+                let track_step = ((gap - 24.0) / ((count + 1) as f32)).clamp(5.0, 12.0);
                 let total_span = ((count.saturating_sub(1)) as f32) * track_step;
                 let gap_mid = (x_out + x_in) * 0.5;
                 let raw_track = gap_mid - total_span * 0.5 + (rank as f32) * track_step;
-                let min_track = x_out + 18.0_f32.min(gap * 0.25);
-                let max_track = x_in - 18.0_f32.min(gap * 0.25);
+                let min_track = x_out + 12.0_f32.min(gap * 0.25);
+                let max_track = x_in - 12.0_f32.min(gap * 0.25);
                 let x_track = if min_track <= max_track {
                     raw_track.clamp(min_track, max_track)
                 } else {
@@ -1563,6 +1641,85 @@ pub fn compute_orthogonal_routes(
                     (x_in, y_in),
                 ]);
             }
+        }
+    }
+
+    // Case 1b: Hybrid cross-swimlane edges routed via per-lane horizontal gutters and a
+    // dedicated outer right-hand vertical bus outside ALL swimlane containers and headers.
+    if !cross_lane_edges.is_empty() {
+        cross_lane_edges.sort_by(|&a, &b| {
+            let sa = node_by_id[edges[a].source.as_str()];
+            let sb = node_by_id[edges[b].source.as_str()];
+            let da = node_by_id[edges[a].target.as_str()];
+            let db = node_by_id[edges[b].target.as_str()];
+            sa.y.partial_cmp(&sb.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| da.y.partial_cmp(&db.y).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| edges[a].id.cmp(&edges[b].id))
+        });
+        let mut src_lane_rank: HashMap<Option<&str>, usize> = HashMap::new();
+        let mut dst_lane_rank: HashMap<Option<&str>, usize> = HashMap::new();
+        let mut exit_col_rank: HashMap<(Option<&str>, usize), usize> = HashMap::new();
+        let mut entry_col_rank: HashMap<(Option<&str>, usize), usize> = HashMap::new();
+        for (bus_idx, &eidx) in cross_lane_edges.iter().enumerate() {
+            let src = node_by_id[edges[eidx].source.as_str()];
+            let dst = node_by_id[edges[eidx].target.as_str()];
+            let (x_out, y_out) = out_ports[eidx];
+            let (x_in, y_in) = in_ports[eidx];
+
+            let s_key = src.capture_node.as_deref();
+            let d_key = dst.capture_node.as_deref();
+            let (_, s_max_y) = lane_bounds
+                .get(&s_key)
+                .copied()
+                .unwrap_or((src.y, src.y + node_h));
+            let (_, d_max_y) = lane_bounds
+                .get(&d_key)
+                .copied()
+                .unwrap_or((dst.y, dst.y + node_h));
+
+            let sg_rank = {
+                let c = src_lane_rank.entry(s_key).or_insert(0);
+                let r = *c;
+                *c += 1;
+                r
+            };
+            let dg_rank = {
+                let c = dst_lane_rank.entry(d_key).or_insert(0);
+                let r = *c;
+                *c += 1;
+                r
+            };
+            let ex_r = {
+                let c = exit_col_rank.entry((s_key, src.layer)).or_insert(0);
+                let r = *c;
+                *c += 1;
+                r
+            };
+            let en_r = {
+                let c = entry_col_rank.entry((d_key, dst.layer)).or_insert(0);
+                let r = *c;
+                *c += 1;
+                r
+            };
+
+            let x_exit = x_out + 10.0 + ((ex_r % 6) as f32) * 5.0;
+            let x_entry = x_in - 10.0 - ((en_r % 6) as f32) * 5.0;
+            // Horizontal corridors sit strictly below each lane's card row and above the next header.
+            let y_src_gutter = s_max_y + 22.0 + ((sg_rank % 6) as f32) * 5.0;
+            let y_dst_gutter = d_max_y + 26.0 + ((dg_rank % 6) as f32) * 5.0;
+            let x_outer_bus = max_node_x + 30.0 + (bus_idx as f32) * 7.0;
+
+            edges[eidx].route_points = simplify_orthogonal(vec![
+                (x_out, y_out),
+                (x_exit, y_out),
+                (x_exit, y_src_gutter),
+                (x_outer_bus, y_src_gutter),
+                (x_outer_bus, y_dst_gutter),
+                (x_entry, y_dst_gutter),
+                (x_entry, y_in),
+                (x_in, y_in),
+            ]);
         }
     }
 
@@ -1695,15 +1852,22 @@ fn assign_layered_layout(
         return (PAD_X * 2.0 + NODE_W, PAD_Y * 2.0 + NODE_H);
     }
 
-    let id_to_idx: HashMap<&str, usize> = nodes
+    let id_to_idx: HashMap<String, usize> = nodes
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.id.as_str(), i))
+        .map(|(i, n)| (n.id.clone(), i))
         .collect();
 
     let n = nodes.len();
+    let is_aux_node = |idx: usize| {
+        matches!(
+            nodes[idx].kind,
+            TopologyNodeKind::Dns | TopologyNodeKind::CollapsedGroup
+        )
+    };
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut full_rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut in_deg: Vec<usize> = vec![0; n];
 
     for e in edges {
@@ -1713,7 +1877,18 @@ fn assign_layered_layout(
         ) else {
             continue;
         };
-        if u == v || adj[u].contains(&v) {
+        if u == v {
+            continue;
+        }
+        if !full_rev_adj[v].contains(&u) {
+            full_rev_adj[v].push(u);
+        }
+        // Keep DNS overlay & synthetic folded nodes out of the core DAG layering pass so
+        // toggling `含 DNS` or folding tail nodes never stretches a 2-column graph into 4 columns.
+        if is_aux_node(u) || is_aux_node(v) || e.primary_protocol == "DNS" {
+            continue;
+        }
+        if adj[u].contains(&v) {
             continue;
         }
         adj[u].push(v);
@@ -1721,13 +1896,15 @@ fn assign_layered_layout(
         in_deg[v] += 1;
     }
 
-    // Kahn-style topological pass with cycle breaking.
+    // Kahn-style topological pass with cycle breaking (core business nodes only).
     let mut layer: Vec<usize> = vec![0; n];
-    let mut visited: Vec<bool> = vec![false; n];
+    let mut visited: Vec<bool> = (0..n).map(is_aux_node).collect();
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut rem_in = in_deg.clone();
 
-    let mut seeds: Vec<usize> = (0..n).filter(|&i| rem_in[i] == 0).collect();
+    let mut seeds: Vec<usize> = (0..n)
+        .filter(|&i| !is_aux_node(i) && rem_in[i] == 0)
+        .collect();
     seeds.sort_by(|&a, &b| {
         let ka = matches!(nodes[a].kind, TopologyNodeKind::Client);
         let kb = matches!(nodes[b].kind, TopologyNodeKind::Client);
@@ -1737,8 +1914,9 @@ fn assign_layered_layout(
         queue.push_back(s);
     }
 
+    let core_total = visited.iter().filter(|&&v| !v).count();
     let mut processed = 0usize;
-    while processed < n {
+    while processed < core_total {
         let u = if let Some(u) = queue.pop_front() {
             if visited[u] {
                 continue;
@@ -1809,6 +1987,28 @@ fn assign_layered_layout(
                 break;
             }
         }
+    }
+
+    // Place auxiliary DNS & folded nodes cleanly next to their callers without stretching max_layer.
+    let aux_cap = if max_layer >= 1 { max_layer } else { 1 };
+    let mut aux_placed_any = false;
+    for i in 0..n {
+        if !is_aux_node(i) {
+            continue;
+        }
+        let max_pred = full_rev_adj[i]
+            .iter()
+            .filter(|&&p| !is_aux_node(p))
+            .map(|&p| layer[p])
+            .max();
+        layer[i] = match max_pred {
+            Some(pl) => (pl + 1).min(aux_cap),
+            None => aux_cap.min(1),
+        };
+        aux_placed_any = true;
+    }
+    if aux_placed_any && max_layer == 0 && layer.iter().any(|&l| l >= 1) {
+        max_layer = 1;
     }
 
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];
@@ -1886,8 +2086,31 @@ fn assign_layered_layout(
     }
 
     let num_cols = max_layer + 1;
-    let canvas_width =
-        PAD_X * 2.0 + (num_cols as f32) * NODE_W + ((num_cols.saturating_sub(1)) as f32) * COL_GAP;
+    // Dynamically widen column gap when Hybrid intra-swimlane gaps carry many vertical wires.
+    let effective_col_gap = if hybrid_swimlanes.is_some() {
+        let mut max_intra_edges = 0usize;
+        let mut gap_counts: HashMap<(Option<&str>, usize), usize> = HashMap::new();
+        for e in edges {
+            if let (Some(&u), Some(&v)) = (
+                id_to_idx.get(e.source.as_str()),
+                id_to_idx.get(e.target.as_str()),
+            ) && nodes[u].capture_node == nodes[v].capture_node
+                && nodes[v].layer == nodes[u].layer + 1
+            {
+                let c = gap_counts
+                    .entry((nodes[u].capture_node.as_deref(), nodes[u].layer))
+                    .or_insert(0);
+                *c += 1;
+                max_intra_edges = max_intra_edges.max(*c);
+            }
+        }
+        ((max_intra_edges as f32) * 8.0 + 44.0).max(COL_GAP)
+    } else {
+        COL_GAP
+    };
+    let canvas_width = PAD_X * 2.0
+        + (num_cols as f32) * NODE_W
+        + ((num_cols.saturating_sub(1)) as f32) * effective_col_gap;
 
     if let Some(capture_nodes) = hybrid_swimlanes {
         // Assign disjoint vertical swimlanes per capture_node so Hybrid server
@@ -1898,7 +2121,7 @@ fn assign_layered_layout(
             lane_keys.push(None);
         }
 
-        let lane_gap = GROUP_PAD * 2.0 + 48.0;
+        let lane_gap = GROUP_PAD * 2.0 + 60.0;
         let mut cur_y = PAD_Y;
         let mut laid_out_any = false;
 
@@ -1933,7 +2156,7 @@ fn assign_layered_layout(
                 let col_h = (col_nodes.len() as f32) * NODE_H
                     + ((col_nodes.len().saturating_sub(1)) as f32) * ROW_GAP;
                 let y_offset = (lane_h - col_h) * 0.5;
-                let x = PAD_X + (l as f32) * (NODE_W + COL_GAP);
+                let x = PAD_X + (l as f32) * (NODE_W + effective_col_gap);
                 for (pos, &idx) in col_nodes.iter().enumerate() {
                     nodes[idx].x = x;
                     nodes[idx].y = nodes_top + y_offset + (pos as f32) * (NODE_H + ROW_GAP);
@@ -2001,8 +2224,12 @@ fn build_group_boxes(
     boxes
 }
 
-fn is_noise_flow(flow: &FlowChain) -> bool {
-    if is_noise_proto(flow.app_proto) {
+fn is_dns_flow(flow: &FlowChain) -> bool {
+    flow.app_proto == AppProto::Dns
+}
+
+fn is_control_or_broadcast_noise(flow: &FlowChain) -> bool {
+    if is_control_noise_proto(flow.app_proto) {
         return true;
     }
     let dst_ip = flow.key.server.ip;
@@ -2025,11 +2252,10 @@ fn is_noise_flow(flow: &FlowChain) -> bool {
         && matches!(flow.key.server.port, 137 | 138 | 1900 | 5353 | 5355)
 }
 
-fn is_noise_proto(proto: AppProto) -> bool {
+fn is_control_noise_proto(proto: AppProto) -> bool {
     matches!(
         proto,
-        AppProto::Dns
-            | AppProto::Arp
+        AppProto::Arp
             | AppProto::Icmp
             | AppProto::Icmpv6
             | AppProto::Igmp
@@ -3704,6 +3930,146 @@ mod tests {
                     NODE_H
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dns_overlay_excludes_arp_and_preserves_business_layers() {
+        let mut f_http = make_flow(
+            1,
+            [192, 40, 0, 218],
+            51000,
+            [192, 40, 0, 219],
+            8080,
+            AppProto::Http1,
+            "order-svc",
+            1_000_000,
+            12_000_000,
+            Severity::Ok,
+            None,
+        );
+        f_http.stages[0].title = "GET /api/orders".to_string();
+        let f_arp = make_flow(
+            2,
+            [192, 40, 0, 113],
+            0,
+            [192, 40, 0, 245],
+            0,
+            AppProto::Arp,
+            "",
+            2_000_000,
+            500_000,
+            Severity::Ok,
+            None,
+        );
+        let f_dns = make_flow(
+            3,
+            [192, 40, 0, 218],
+            55000,
+            [8, 8, 8, 8],
+            53,
+            AppProto::Dns,
+            "",
+            3_000_000,
+            5_000_000,
+            Severity::Ok,
+            None,
+        );
+        let flows = vec![f_http, f_arp, f_dns];
+
+        let base = build_service_topology(&flows, &HashMap::new(), &TopologyOptions::default());
+        let with_dns = build_service_topology(
+            &flows,
+            &HashMap::new(),
+            &TopologyOptions {
+                include_dns_and_control: true,
+                ..Default::default()
+            },
+        );
+
+        // ARP must never leak in when toggling `含 DNS`.
+        assert!(
+            !with_dns.nodes.iter().any(|n| n.id.contains("192.40.0.245")),
+            "ARP node leaked into DNS overlay: {:?}",
+            with_dns.nodes.iter().map(|n| &n.id).collect::<Vec<_>>()
+        );
+        // DNS node is overlaid on top.
+        assert!(
+            with_dns.nodes.iter().any(|n| n.id.contains("8.8.8.8")),
+            "expected DNS server node in overlay"
+        );
+        // Existing business node layers stay identical.
+        let base_layers: HashMap<&str, usize> = base
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.layer))
+            .collect();
+        for n in &with_dns.nodes {
+            if let Some(&bl) = base_layers.get(n.id.as_str()) {
+                assert_eq!(n.layer, bl, "node {} shifted layer when DNS toggled", n.id);
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_cross_lane_edges_route_via_outer_bus() {
+        let f1 = make_flow(
+            1,
+            [192, 40, 0, 215],
+            50000,
+            [192, 40, 0, 215],
+            6379,
+            AppProto::Redis,
+            "",
+            1_000_000,
+            2_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.215"),
+        );
+        let f2 = make_flow(
+            2,
+            [192, 40, 0, 217],
+            50001,
+            [192, 40, 0, 215],
+            6379,
+            AppProto::Redis,
+            "",
+            2_000_000,
+            4_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.217"),
+        );
+        let graph = build_service_topology(
+            &[f1, f2],
+            &HashMap::new(),
+            &TopologyOptions {
+                granularity: TopologyGranularity::Hybrid,
+                ..Default::default()
+            },
+        );
+        let max_node_x = graph
+            .nodes
+            .iter()
+            .map(|n| n.x + NODE_W)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let cross_edges: Vec<&TopologyEdge> = graph
+            .edges
+            .iter()
+            .filter(|e| {
+                let s = graph.nodes.iter().find(|n| n.id == e.source);
+                let t = graph.nodes.iter().find(|n| n.id == e.target);
+                matches!((s, t), (Some(sn), Some(tn)) if sn.capture_node != tn.capture_node)
+            })
+            .collect();
+        for ce in cross_edges {
+            assert!(
+                ce.route_points
+                    .iter()
+                    .any(|&(px, _)| px > max_node_x + 16.0),
+                "cross-lane edge {} should use outer right bus (> {max_node_x}), got {:?}",
+                ce.id,
+                ce.route_points
+            );
         }
     }
 }
