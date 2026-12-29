@@ -36,7 +36,7 @@ use crate::ui_tokens::{UiPalette, node_badge_colors, node_color_index, tokens, u
 
 const TOPO_NODE_W: f32 = 200.0;
 const TOPO_NODE_H: f32 = 74.0;
-const ZOOM_MIN: f32 = 0.45;
+const ZOOM_MIN: f32 = 0.30;
 const ZOOM_MAX: f32 = 1.85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,6 +77,7 @@ pub(crate) struct TopologyViewState {
     pub zoom: f32,
     pub pan_x: f32,
     pub pan_y: f32,
+    pub needs_fit: bool,
     pub selected_node: Option<String>,
     pub selected_edge: Option<String>,
     pub hovered_node: Option<String>,
@@ -98,6 +99,7 @@ impl Default for TopologyViewState {
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
+            needs_fit: true,
             selected_node: None,
             selected_edge: None,
             hovered_node: None,
@@ -119,9 +121,68 @@ impl TopologyViewState {
         self.zoom = 1.0;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
+        self.needs_fit = true;
         self.node_offsets.clear();
         self.dragging_node = None;
         self.panning = None;
+    }
+
+    /// Computes an automatic zoom & pan so the entire graph (or its top-left entry
+    /// region when very large) sits cleanly inside the `ModalTier::Canvas` viewport.
+    pub fn fit_viewport(&mut self, graph: &TopologyGraph) {
+        self.needs_fit = false;
+        self.node_offsets.clear();
+        self.dragging_node = None;
+        self.panning = None;
+        if graph.nodes.is_empty() {
+            self.zoom = 1.0;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for n in &graph.nodes {
+            min_x = min_x.min(n.x);
+            min_y = min_y.min(n.y);
+            max_x = max_x.max(n.x + TOPO_NODE_W);
+            max_y = max_y.max(n.y + TOPO_NODE_H);
+        }
+        for grp in &graph.groups {
+            min_x = min_x.min(grp.x);
+            min_y = min_y.min(grp.y);
+            max_x = max_x.max(grp.x + grp.width);
+            max_y = max_y.max(grp.y + grp.height);
+        }
+        let content_w = (max_x - min_x).max(TOPO_NODE_W);
+        let content_h = (max_y - min_y).max(TOPO_NODE_H);
+
+        let vp_w = (f32::from(tokens::MODAL_CANVAS_W) - 2.0).max(400.0);
+        let vp_h = (f32::from(tokens::MODAL_CANVAS_H)
+            - f32::from(tokens::MODAL_HEADER_H)
+            - f32::from(tokens::MODAL_FOOTER_H)
+            - 2.0)
+            .max(300.0);
+
+        let fit_z = ((vp_w - 48.0) / content_w)
+            .min((vp_h - 48.0) / content_h)
+            .clamp(0.48, 1.0);
+        self.zoom = fit_z;
+
+        let scaled_w = content_w * fit_z;
+        let scaled_h = content_h * fit_z;
+        self.pan_x = if scaled_w <= vp_w - 24.0 {
+            (vp_w - scaled_w) * 0.5 - min_x * fit_z
+        } else {
+            24.0 - min_x * fit_z
+        };
+        self.pan_y = if scaled_h <= vp_h - 24.0 {
+            (vp_h - scaled_h) * 0.5 - min_y * fit_z
+        } else {
+            20.0 - min_y * fit_z
+        };
     }
 
     pub fn graph(&self) -> Option<&TopologyGraph> {
@@ -360,6 +421,7 @@ impl WirefinApp {
         }
         self.topology_state.selected_node = None;
         self.topology_state.selected_edge = None;
+        self.topology_state.needs_fit = true;
         self.topology_open = true;
         cx.notify();
     }
@@ -410,6 +472,12 @@ impl WirefinApp {
             .as_ref()
             .is_some_and(|(k, _)| *k == key)
         {
+            if self.topology_state.needs_fit
+                && let Some((_, g)) = self.topology_state.cached.as_ref()
+            {
+                let g_clone = g.clone();
+                self.topology_state.fit_viewport(&g_clone);
+            }
             return;
         }
 
@@ -433,6 +501,9 @@ impl WirefinApp {
             node_clock_offsets: (!offsets.is_empty()).then_some(offsets),
         };
         let graph = build_service_topology(&input_flows, &extra_txs, &opts);
+        if self.topology_state.needs_fit {
+            self.topology_state.fit_viewport(&graph);
+        }
         self.topology_state.cached = Some((key, graph));
     }
 
@@ -623,11 +694,13 @@ impl WirefinApp {
         let painted_edges_for_canvas = painted_edges;
         let zoom_for_canvas = zoom;
 
-        // Build canvas viewport
+        // Build canvas viewport (`.h_full()` is required inside `h_flex()` because all
+        // graph layers are `.absolute()` and contribute zero intrinsic height).
         let mut canvas_layer = div()
             .id("topo-canvas-viewport")
             .relative()
             .flex_1()
+            .h_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
@@ -798,7 +871,40 @@ impl WirefinApp {
         );
 
         // 3. Edge midpoint interactive metric pill badges
+        // On dense graphs (>14 edges) with no active focus, display anomaly & top-traffic
+        // pills by default so curves stay readable; hovering/selecting any node or edge
+        // reveals every connected pill immediately.
+        let mut prominent_edge_ids: HashSet<&str> = HashSet::new();
+        if !has_focus && edge_midpoints.len() > 14 {
+            let mut ranked: Vec<(&str, bool, u64)> = edge_midpoints
+                .iter()
+                .map(|(e, _, _, _)| {
+                    (
+                        e.id.as_str(),
+                        e.severity != Severity::Ok || e.error_count > 0,
+                        e.total_bytes
+                            .saturating_add((e.request_count as u64) * 1024),
+                    )
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            for (eid, is_anom, _) in ranked.into_iter().take(12) {
+                if is_anom || prominent_edge_ids.len() < 12 {
+                    prominent_edge_ids.insert(eid);
+                }
+            }
+        }
+
         for (ei, (edge, mid, base_col, is_lit)) in edge_midpoints.iter().enumerate() {
+            if !has_focus
+                && edge_midpoints.len() > 14
+                && !prominent_edge_ids.contains(edge.id.as_str())
+            {
+                continue;
+            }
+            if has_focus && !*is_lit {
+                continue;
+            }
             let eid = edge.id.clone();
             let eid_hover = eid.clone();
             let is_sel = self.topology_state.selected_edge.as_deref() == Some(eid.as_str());
@@ -866,7 +972,9 @@ impl WirefinApp {
 
         // 4. Crisp native GPUI node cards
         if let Some(g) = graph {
-            let show_node_tags = g.distinct_capture_nodes.len() >= 2;
+            // In Hybrid mode each capture_node already renders its own labeled swimlane box.
+            let show_node_tags =
+                g.distinct_capture_nodes.len() >= 2 && gran != TopologyGranularity::Hybrid;
             for (ni, node) in g.nodes.iter().enumerate() {
                 let Some(&(sx, sy)) = node_screen_pos.get(&node.id) else {
                     continue;
@@ -893,7 +1001,10 @@ impl WirefinApp {
                 let total_reqs = node.inbound_requests + node.outbound_requests;
                 let card_w = TOPO_NODE_W * zoom;
                 let card_h = TOPO_NODE_H * zoom;
-                let cap_tag = show_node_tags.then(|| node.capture_node.clone()).flatten();
+                let compact_card = zoom < 0.72;
+                let cap_tag = (show_node_tags && !compact_card)
+                    .then(|| node.capture_node.clone())
+                    .flatten();
                 let primary_proto = node.protocols.first().cloned().unwrap_or_default();
 
                 canvas_layer = canvas_layer.child(
@@ -904,8 +1015,17 @@ impl WirefinApp {
                         .top(px(sy))
                         .w(px(card_w))
                         .h(px(card_h))
-                        .px(tokens::SPACE_2)
-                        .py(tokens::SPACE_2)
+                        .px(if compact_card {
+                            tokens::SPACE_1_5
+                        } else {
+                            tokens::SPACE_2
+                        })
+                        .py(if compact_card {
+                            tokens::SPACE_1
+                        } else {
+                            tokens::SPACE_2
+                        })
+                        .overflow_hidden()
                         .justify_between()
                         .rounded(tokens::RADIUS_LG)
                         .border_1()
@@ -986,7 +1106,7 @@ impl WirefinApp {
                                                 .text_color(pal.fg)
                                                 .child(SharedString::from(node.label.clone())),
                                         )
-                                        .when(!node.subtitle.is_empty(), |col| {
+                                        .when(!compact_card && !node.subtitle.is_empty(), |col| {
                                             col.child(
                                                 div()
                                                     .truncate()
@@ -1358,6 +1478,7 @@ impl WirefinApp {
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .items_stretch()
                             .overflow_hidden()
                             .child(canvas_layer)
                             .when_some(detail_drawer, |row, drawer| row.child(drawer)),

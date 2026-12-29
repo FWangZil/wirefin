@@ -452,7 +452,7 @@ pub fn build_service_topology(
     let mut filtered_noise_flows = 0usize;
     let mut considered_flows: Vec<&FlowChain> = Vec::new();
     for flow in flows {
-        if !options.include_dns_and_control && is_noise_proto(flow.app_proto) {
+        if !options.include_dns_and_control && is_noise_flow(flow) {
             filtered_noise_flows += 1;
             continue;
         }
@@ -895,6 +895,10 @@ pub fn build_service_topology(
         nodes_map.retain(|id, _| active_nodes.contains(id.as_str()));
     }
 
+    // Collect enterprise/intranet IPv4 /16 prefixes observed on capture nodes so
+    // non-RFC1918 corporate LAN ranges (e.g. 192.40.x.x) are not misclassified as External.
+    let internal_v4_prefixes = collect_capture_v4_prefixes(&distinct_capture_nodes);
+
     // Materialize nodes.
     let mut nodes: Vec<TopologyNode> = nodes_map
         .into_values()
@@ -931,6 +935,7 @@ pub fn build_service_topology(
                 &ips,
                 acc.inbound_flows,
                 acc.outbound_flows,
+                &internal_v4_prefixes,
             );
 
             let subtitle = if !ips.is_empty() && ips.len() == 1 && acc.label != ips[0] {
@@ -1090,13 +1095,22 @@ pub fn build_service_topology(
         }
     }
 
-    // Deterministic Sugiyama-lite layered DAG layout.
-    let (canvas_width, canvas_height) = assign_layered_layout(&mut nodes, &edges);
+    // Deterministic Sugiyama-lite layered DAG layout (with disjoint horizontal
+    // capture-node swimlanes in multi-node Hybrid mode so group boxes never overlap).
+    let use_hybrid_swimlanes =
+        options.granularity == TopologyGranularity::Hybrid && distinct_capture_nodes.len() >= 2;
+    let (canvas_width, canvas_height) = assign_layered_layout(
+        &mut nodes,
+        &edges,
+        if use_hybrid_swimlanes {
+            Some(&distinct_capture_nodes)
+        } else {
+            None
+        },
+    );
 
     // Build Hybrid capture-node group boxes.
-    let groups = if options.granularity == TopologyGranularity::Hybrid
-        && distinct_capture_nodes.len() >= 2
-    {
+    let groups = if use_hybrid_swimlanes {
         build_group_boxes(&nodes, &distinct_capture_nodes)
     } else {
         Vec::new()
@@ -1168,7 +1182,11 @@ fn merge_edge_into(dst: &mut TopologyEdge, src: TopologyEdge) {
     dst.observed_on_nodes = obs.into_iter().collect();
 }
 
-fn assign_layered_layout(nodes: &mut [TopologyNode], edges: &[TopologyEdge]) -> (f32, f32) {
+fn assign_layered_layout(
+    nodes: &mut [TopologyNode],
+    edges: &[TopologyEdge],
+    hybrid_swimlanes: Option<&[String]>,
+) -> (f32, f32) {
     if nodes.is_empty() {
         return (PAD_X * 2.0 + NODE_W, PAD_Y * 2.0 + NODE_H);
     }
@@ -1339,6 +1357,67 @@ fn assign_layered_layout(nodes: &mut [TopologyNode], edges: &[TopologyEdge]) -> 
         }
     }
 
+    let num_cols = max_layer + 1;
+    let canvas_width =
+        PAD_X * 2.0 + (num_cols as f32) * NODE_W + ((num_cols.saturating_sub(1)) as f32) * COL_GAP;
+
+    if let Some(capture_nodes) = hybrid_swimlanes {
+        // Assign disjoint vertical swimlanes per capture_node so Hybrid server
+        // containers never overlap while preserving left-to-right topological layers.
+        let mut lane_keys: Vec<Option<&str>> =
+            capture_nodes.iter().map(|cn| Some(cn.as_str())).collect();
+        if nodes.iter().any(|n| n.capture_node.is_none()) {
+            lane_keys.push(None);
+        }
+
+        let lane_gap = GROUP_PAD * 2.0 + 24.0;
+        let mut cur_y = PAD_Y;
+        let mut laid_out_any = false;
+
+        for lane_key in lane_keys {
+            let mut per_col: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
+            for (l, bucket) in layers.iter().enumerate() {
+                for &idx in bucket {
+                    if nodes[idx].capture_node.as_deref() == lane_key {
+                        per_col[l].push(idx);
+                    }
+                }
+            }
+            let max_rows = per_col.iter().map(Vec::len).max().unwrap_or(0);
+            if max_rows == 0 {
+                continue;
+            }
+            if laid_out_any {
+                cur_y += lane_gap;
+            }
+            laid_out_any = true;
+
+            let header_pad = if lane_key.is_some() {
+                GROUP_HEADER_H + GROUP_PAD * 0.5
+            } else {
+                0.0
+            };
+            let nodes_top = cur_y + header_pad;
+            let lane_h =
+                (max_rows as f32) * NODE_H + ((max_rows.saturating_sub(1)) as f32) * ROW_GAP;
+
+            for (l, col_nodes) in per_col.iter().enumerate() {
+                let col_h = (col_nodes.len() as f32) * NODE_H
+                    + ((col_nodes.len().saturating_sub(1)) as f32) * ROW_GAP;
+                let y_offset = (lane_h - col_h) * 0.5;
+                let x = PAD_X + (l as f32) * (NODE_W + COL_GAP);
+                for (pos, &idx) in col_nodes.iter().enumerate() {
+                    nodes[idx].x = x;
+                    nodes[idx].y = nodes_top + y_offset + (pos as f32) * (NODE_H + ROW_GAP);
+                }
+            }
+            cur_y = nodes_top + lane_h;
+        }
+
+        let canvas_height = (cur_y + PAD_Y).max(PAD_Y * 2.0 + NODE_H);
+        return (canvas_width, canvas_height);
+    }
+
     let max_col_len = layers.iter().map(Vec::len).max().unwrap_or(1);
     let total_col_h =
         (max_col_len as f32) * NODE_H + ((max_col_len.saturating_sub(1)) as f32) * ROW_GAP;
@@ -1354,9 +1433,6 @@ fn assign_layered_layout(nodes: &mut [TopologyNode], edges: &[TopologyEdge]) -> 
         }
     }
 
-    let num_cols = max_layer + 1;
-    let canvas_width =
-        PAD_X * 2.0 + (num_cols as f32) * NODE_W + ((num_cols.saturating_sub(1)) as f32) * COL_GAP;
     let canvas_height = PAD_Y * 2.0 + total_col_h;
     (canvas_width, canvas_height)
 }
@@ -1395,6 +1471,30 @@ fn build_group_boxes(
         });
     }
     boxes
+}
+
+fn is_noise_flow(flow: &FlowChain) -> bool {
+    if is_noise_proto(flow.app_proto) {
+        return true;
+    }
+    let dst_ip = flow.key.server.ip;
+    if dst_ip.is_multicast() {
+        return true;
+    }
+    let is_v4_broadcast = match dst_ip {
+        IpAddr::V4(v4) => {
+            v4.is_broadcast()
+                || (v4.octets()[3] == 255
+                    && matches!(flow.app_proto, AppProto::Udp | AppProto::Unknown))
+        }
+        IpAddr::V6(_) => false,
+    };
+    if is_v4_broadcast {
+        return true;
+    }
+    // Well-known LAN discovery chatter (mDNS / SSDP / NetBIOS / LLMNR) when UDP/Unknown.
+    matches!(flow.app_proto, AppProto::Udp | AppProto::Unknown)
+        && matches!(flow.key.server.port, 137 | 138 | 1900 | 5353 | 5355)
 }
 
 fn is_noise_proto(proto: AppProto) -> bool {
@@ -1874,7 +1974,30 @@ fn resolve_callee_node(
     } else {
         server_ip.clone()
     };
-    (label.clone(), label, None)
+    let port_hint = infra_kind_for_port(server_port);
+    (label.clone(), label, port_hint)
+}
+
+fn infra_kind_for_port(port: u16) -> Option<TopologyNodeKind> {
+    match port {
+        3306 | 5432 | 5433 | 1521 | 7687 | 9200 | 27017 => Some(TopologyNodeKind::Database),
+        6379 | 11211 => Some(TopologyNodeKind::Cache),
+        9092 | 5672 | 4222 => Some(TopologyNodeKind::Queue),
+        _ => None,
+    }
+}
+
+fn collect_capture_v4_prefixes(capture_nodes: &[String]) -> HashSet<(u8, u8)> {
+    let mut prefixes = HashSet::new();
+    for cn in capture_nodes {
+        let host_part = cn.rsplit('@').next().unwrap_or(cn);
+        let host_only = strip_port(host_part);
+        if let Ok(IpAddr::V4(v4)) = host_only.parse::<IpAddr>() {
+            let o = v4.octets();
+            prefixes.insert((o[0], o[1]));
+        }
+    }
+    prefixes
 }
 
 fn infra_kind_for_proto(proto: AppProto) -> Option<TopologyNodeKind> {
@@ -1907,6 +2030,7 @@ fn classify_node_kind(
     ips: &[String],
     inbound_flows: usize,
     outbound_flows: usize,
+    internal_v4_prefixes: &HashSet<(u8, u8)>,
 ) -> TopologyNodeKind {
     if let Some(h) = hint {
         return h;
@@ -1917,18 +2041,27 @@ fn classify_node_kind(
     if inbound_flows == 0 && outbound_flows > 0 {
         return TopologyNodeKind::Client;
     }
-    if !ips.is_empty() && !is_meaningful_name(label) && ips.iter().all(|ip| is_public_ip_str(ip)) {
+    if !ips.is_empty()
+        && !is_meaningful_name(label)
+        && ips
+            .iter()
+            .all(|ip| is_public_ip_str(ip, internal_v4_prefixes))
+    {
         return TopologyNodeKind::External;
     }
     TopologyNodeKind::Service
 }
 
-fn is_public_ip_str(s: &str) -> bool {
+fn is_public_ip_str(s: &str, internal_v4_prefixes: &HashSet<(u8, u8)>) -> bool {
     let Ok(ip) = s.parse::<IpAddr>() else {
         return false;
     };
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if internal_v4_prefixes.contains(&(o[0], o[1])) {
+                return false;
+            }
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -2582,6 +2715,101 @@ mod tests {
                 .iter()
                 .any(|n| n.label.starts_with("OTLP Collector")),
             "expected OTLP Collector node label"
+        );
+    }
+
+    #[test]
+    fn hybrid_swimlanes_never_overlap_and_filter_multicast_and_intranet_hosts() {
+        let f_host_a = make_flow(
+            1,
+            [192, 40, 0, 215],
+            51000,
+            [192, 40, 0, 214],
+            5433,
+            AppProto::Tcp,
+            "192.40.0.214",
+            1_000_000,
+            5_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.215"),
+        );
+        let f_host_b = make_flow(
+            2,
+            [192, 40, 0, 217],
+            52000,
+            [192, 40, 0, 218],
+            8080,
+            AppProto::Http1,
+            "192.40.0.218",
+            2_000_000,
+            8_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.217"),
+        );
+        let f_mdns = make_flow(
+            3,
+            [192, 40, 0, 217],
+            5353,
+            [224, 0, 0, 251],
+            5353,
+            AppProto::Udp,
+            "224.0.0.251",
+            3_000_000,
+            1_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.217"),
+        );
+        let f_bcast = make_flow(
+            4,
+            [192, 40, 0, 215],
+            50000,
+            [192, 40, 0, 255],
+            9999,
+            AppProto::Udp,
+            "192.40.0.255",
+            4_000_000,
+            1_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.215"),
+        );
+
+        let graph = build_service_topology(
+            &[f_host_a, f_host_b, f_mdns, f_bcast],
+            &HashMap::new(),
+            &TopologyOptions {
+                granularity: TopologyGranularity::Hybrid,
+                ..Default::default()
+            },
+        );
+        assert_eq!(graph.filtered_noise_flows, 2);
+        assert!(graph.nodes.iter().all(|n| !n.label.contains("224.0.0.251")));
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .all(|n| !n.label.contains("192.40.0.255"))
+        );
+
+        // 192.40.0.214:5433 must be Database, 192.40.0.218:8080 must be Service (not External).
+        let pg = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "192.40.0.214:5433")
+            .expect("pg node");
+        assert_eq!(pg.kind, TopologyNodeKind::Database);
+        let svc = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "192.40.0.218:8080")
+            .expect("svc node");
+        assert_eq!(svc.kind, TopologyNodeKind::Service);
+
+        // Two capture-node Hybrid group boxes must be vertically disjoint.
+        assert_eq!(graph.groups.len(), 2);
+        let (a, b) = (&graph.groups[0], &graph.groups[1]);
+        assert!(
+            a.y + a.height <= b.y || b.y + b.height <= a.y,
+            "expected disjoint Hybrid group boxes, got a={a:?}, b={b:?}"
         );
     }
 }
