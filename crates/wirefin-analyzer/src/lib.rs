@@ -1,11 +1,13 @@
 //! Flow aggregation, request/response pairing, break-event diagnostics, and pcap/pcapng I/O.
 
+pub mod demo_topology;
 pub mod engine;
 pub mod pcap;
 pub mod report;
 pub mod topology;
 pub mod trace_graph;
 
+pub use demo_topology::build_demo_topology_packets;
 pub use engine::{analyze_packets, apply_clock_offset_ns, estimate_dual_vantage_clock_offsets};
 pub use pcap::{
     CaptureData, read_capture, read_capture_with_secrets, tag_packets_with_node, write_pcapng,
@@ -1880,5 +1882,48 @@ mod tests {
                 flow.title
             );
         }
+    }
+
+    #[test]
+    fn demo_topology_fixture_builds_multi_node_traces_and_layers() {
+        let pkts = build_demo_topology_packets();
+        let bytes = write_pcapng(&pkts);
+        let reloaded = read_capture(&bytes).expect("read_capture demo-topology");
+        let flows = analyze_packets(&reloaded);
+
+        assert!(
+            flows.len() >= 18,
+            "expected rich multi-service flows, got {}",
+            flows.len()
+        );
+        let offsets = estimate_dual_vantage_clock_offsets(&flows);
+        assert!(
+            offsets.len() >= 2,
+            "expected dual-vantage clock offsets, got {offsets:?}"
+        );
+
+        let empty_txs = std::collections::HashMap::new();
+        let traces = list_all_traces(&flows, &empty_txs);
+        assert!(
+            traces.len() >= 2,
+            "expected sw8 + W3C traces, got {}",
+            traces.len()
+        );
+
+        let topo = build_service_topology(&flows, &empty_txs, &TopologyOptions::default());
+        assert!(
+            topo.nodes.len() >= 8,
+            "expected >= 8 topology nodes, got {}",
+            topo.nodes.len()
+        );
+        assert!(
+            topo.edges.len() >= 8,
+            "expected >= 8 topology edges, got {}",
+            topo.edges.len()
+        );
+        assert!(
+            topo.edges.iter().any(|e| e.error_count > 0),
+            "expected error edge in checkout failure cascade"
+        );
     }
 }

@@ -12,8 +12,8 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use wirefin_analyzer::{
     TopologyGranularity, TopologyOptions, analyze_packets, build_demo_packets,
-    build_service_topology, estimate_dual_vantage_clock_offsets, format_flow_report,
-    read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
+    build_demo_topology_packets, build_service_topology, estimate_dual_vantage_clock_offsets,
+    format_flow_report, read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
@@ -206,6 +206,9 @@ enum Commands {
         /// 输出 .pcapng 文件路径
         #[arg(default_value = "fixtures/demo.pcapng")]
         output: PathBuf,
+        /// 生成脱敏多节点微服务调用拓扑与分布式 Trace 展示样本
+        #[arg(long)]
+        topology: bool,
     },
     /// 列出本机或远端 SSH 主机可用于实时抓包的网络接口。
     Interfaces {
@@ -488,7 +491,7 @@ fn main() {
             max_chars,
             no_redact,
         } => run_follow(&path, flow_id, &format, max_chars, no_redact),
-        Commands::GenFixture { output } => run_gen_fixture(&output),
+        Commands::GenFixture { output, topology } => run_gen_fixture(&output, topology),
         Commands::Interfaces {
             ssh,
             ssh_port,
@@ -1073,13 +1076,18 @@ fn run_follow(
     Ok(())
 }
 
-fn run_gen_fixture(output: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn run_gen_fixture(output: &PathBuf, topology: bool) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let bytes = write_pcapng(&build_demo_packets());
+    let packets = if topology {
+        build_demo_topology_packets()
+    } else {
+        build_demo_packets()
+    };
+    let bytes = write_pcapng(&packets);
     fs::write(output, bytes)?;
     println!("Wrote deterministic fixture to {}", output.display());
     Ok(())
