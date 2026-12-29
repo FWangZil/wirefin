@@ -441,7 +441,10 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
                 &[("Content-Type", "application/json"), ("sw8", &sw8_edge)],
                 r#"{"sku":"sku-42","qty":2,"customer":"acme-retail"}"#,
             ),
-            http_resp("201 Created", r#"{"order_id":"ORD-90421","status":"confirmed"}"#),
+            http_resp(
+                "201 Created",
+                r#"{"order_id":"ORD-90421","status":"confirmed"}"#,
+            ),
             215,
             false,
         ),
@@ -672,7 +675,10 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
         &[("Content-Type", "application/json"), ("sw8", &sw8_inv_ship)],
         r#"{"order_id":"ORD-90421","warehouse":"cn-west-2","carrier":"sf-express"}"#,
     );
-    let ship_resp = http_resp("201 Created", r#"{"waybill":"SF202612290042","eta_days":2}"#);
+    let ship_resp = http_resp(
+        "201 Created",
+        r#"{"waybill":"SF202612290042","eta_days":2}"#,
+    );
     b.http_flow(
         inv_node,
         inventory_ip,
@@ -761,7 +767,7 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
                 "500 Internal Server Error",
                 r#"{"error":"payment_upstream_failed","code":"UPSTREAM_BAD_GATEWAY"}"#,
             ),
-            642, // red slow error
+            642,  // red slow error
             true, // TCP retransmission
         ),
         (
@@ -845,13 +851,7 @@ fn proc_info(pid: u32, name: &str) -> Option<ProcessInfo> {
     })
 }
 
-fn http_req(
-    method: &str,
-    path: &str,
-    host: &str,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> Vec<u8> {
+fn http_req(method: &str, path: &str, host: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
     let mut s = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
     for (k, v) in headers {
         s.push_str(&format!("{k}: {v}\r\n"));
@@ -1435,17 +1435,7 @@ impl Builder {
         process: Option<ProcessInfo>,
     ) {
         self.dns(
-            node,
-            start_ms,
-            client,
-            dns_ip,
-            sport,
-            53,
-            txid,
-            false,
-            domain,
-            None,
-            process,
+            node, start_ms, client, dns_ip, sport, 53, txid, false, domain, None, process,
         );
         self.dns(
             node,

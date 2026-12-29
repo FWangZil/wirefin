@@ -1091,10 +1091,7 @@ mod tests {
             &[0x12, 0x34, 0, 0, 0, 1]
         )));
         assert!(!looks_like_http2(&encode_frame(
-            FRAME_DATA,
-            0x02,
-            1,
-            b"abc"
+            FRAME_DATA, 0x02, 1, b"abc"
         )));
         assert!(!looks_like_http2(&encode_frame(
             FRAME_WINDOW_UPDATE,
