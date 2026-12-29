@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>会话链优先的网络抓包、全协议深度拆包与 AI/MCP 排障工作台</strong>
+  <strong>会话链优先的网络抓包、服务调用拓扑、全协议拆包与 AI/MCP 排障工作台</strong>
 </p>
 
 <p align="center">
@@ -19,14 +19,14 @@
   <img alt="Rust 1.100+" src="https://img.shields.io/badge/rust-1.100%2B%20(Edition%202024)-orange.svg">
   <img alt="Safe Rust" src="https://img.shields.io/badge/unsafe__code-forbid-28A745.svg">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-555555.svg">
-  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-18%20Tools%20(stdio%20%2B%20HTTP)-7C3AED.svg">
+  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-19%20Tools%20(stdio%20%2B%20HTTP)-7C3AED.svg">
 </p>
 
 ---
 
-**Wirefin** 是使用 **Rust + GPUI** 从零原生构建的跨平台桌面端与命令行网络分析工具——核心协议解析、TCP 流重组、TLS/TLCP 解密、分布式调用链关联、AI/MCP 引擎与桌面 UI 全仓强制 `#![forbid(unsafe_code)]`（仅在 `wirefin-capture` 中隔离对接操作系统 `libpcap`/`wpcap` 的底层 FFI，以及在 `wirefin-ebpf` 中隔离 Linux `bpf()` 系统调用）。
+**Wirefin** 是使用 **Rust + GPUI** 从零原生构建的跨平台桌面端与命令行网络分析工具——核心协议解析、TCP 流重组、TLS/TLCP 解密、服务拓扑与分布式调用链关联、AI/MCP 引擎与桌面 UI 全仓强制 `#![forbid(unsafe_code)]`（仅在 `wirefin-capture` 中隔离对接操作系统 `libpcap`/`wpcap` 的底层 FFI，以及在 `wirefin-ebpf` 中隔离 Linux `bpf()` 系统调用）。
 
-它不以传统一维包表为中心，而是将海量网络包重组为**关联会话链与跨流分布式 Trace**——沿着 **DNS → TCP → TLS/TLCP → L7 协议事务 → APM 调用瀑布** 呈现双向时序与轻量括号关联线，直观标出延迟热点、重传、协议报错与连接断口；同时将同一套深度取证引擎通过 **双模式 MCP 服务** 暴露给外部 AI Agent，并内置可自主下钻排障的 AI 助手。
+它不以传统一维包表为中心，而是将海量网络包重组为**关联会话链、跨流分布式 Trace 与正交服务/节点调用拓扑**——沿着 **DNS → TCP → TLS/TLCP → L7 协议事务 → APM 调用瀑布 → 多主机拓扑图** 还原跨本机与多台远端主机的调用关系；同时将同一套深度取证引擎通过 **双模式 MCP 服务** 暴露给外部 AI Agent，并内置可自主下钻排障的 AI 助手。
 
 <p align="center">
   <img alt="Wirefin 桌面分析工作台" src="assets/screenshots/workbench-dark.jpg" width="100%">
@@ -38,21 +38,23 @@
   - **左栏（会话与分组）**：支持平铺 / 按服务 / 按进程分组，自动关联前置 DNS 与 SIP/RTP 媒体流、置顶会话，配备 **混合式 Tab 胶囊搜索框**（100% 兼容 Wireshark 括号、`and`/`or`/`not`、`in { ... }` 语法、实时上下文补全与一键排障模板）。
   - **中栏（报文 / 事务双视图）**：支持在「报文时序」与「L7 事务」之间一键切换，支持**列宽自由拖动与双击复位**；以轻量括号轨道线聚合请求/响应、角色化的「请求 / 响应」流向标注、延迟分级着色（`<100ms` / `100–500ms` / `≥500ms`）与一键隐藏纯 ACK。
   - **右栏（L7→L1 深度拆包）**：渐进式协议分层树（核心与异常字段直出、次要字段一键折叠/展开）、有界可滚动的结构化 JSON / SQL / Headers / Protobuf 载荷查看器，并与原始帧 / 重组流 / 解密明文多源 Hex+ASCII 字节联动。
-  - **自由布局体验**：支持任意拖拽分屏、AI 助手独立悬浮窗口、状态栏实时回流流量与带宽监控、深浅色主题与中英双语实时切换。
-- **零部署远程 SSH 抓包与跳板机（ProxyJump）**
-  - 无需在目标服务器预装 Agent、不开启交互式 Shell，直接复用 `~/.ssh/config`、`ssh-agent`、指定私钥或内存临时密码（SSH / Sudo 密码不落盘）以及完整跳板机配置，通过后台 `tcpdump`/`dumpcap` 实时流式拉取远端网卡报文。
-  - 自动注入防回声 BPF 规则排除当前 SSH 连接，提供 `256B` / `2KB` / `64KB` 省流量截断档位，并在底部状态栏实时监控回流速率（`B/s–MB/s`、`Mbps` 换算与高带宽变色预警）。
+  - **自由布局体验**：支持任意拖拽分屏、追加合并额外 `.pcap`/`.pcapng` 作为新采集节点、标题栏内联紧凑「重置筛选」胶囊、AI 助手独立悬浮窗口、状态栏实时回流带宽监控、遵循 [docs/UI_DESIGN_SPEC.md](docs/UI_DESIGN_SPEC.md) 的精细化深浅色主题（深色高对比选中态、去重嵌套边框、双编码状态提示）与中英双语实时切换。
+- **服务/节点调用拓扑与 Trace 联合工作台（`⌘⇧N` / `Ctrl+Shift+N`）**
+  - **正交多机拓扑引擎**：自动将捕获流量聚合成 **服务** / **主机** / **混合（多机泳道）** 三种视图，采用圆角曼哈顿正交布线、分布式端口锚点、泳道间水平走廊与最右侧独立垂直母线（零重叠、不穿标题）、动态列间距、`ALAP` 右靠齐平衡及完整 IPv4 健康状态节点卡。
+  - **一体化 `拓扑 | Trace` 弹窗**：支持 8 向无痕拖拽缩放与最大化（通过顶栏 `AI` 左侧的「拓扑」按钮或 **工具 → 调用拓扑与 Trace…** 打开）。支持从拓扑链路抽屉原地切入关联 Trace 瀑布，或从 Trace 瀑布一键切回对应作用域拓扑。
+  - **被动服务发现、无损 DNS 叠加与异常根因**：提取 **W3C `traceparent`/`tracestate`/`baggage`**、**Zipkin `X-B3-*`/`b3`**、**SkyWalking `sw8`**（`caller → target`）、**Jaeger**、**AWS X-Ray**、**`X-Request-Id`**、**Kafka RecordBatch v2 Header**、**SQL `sqlcommenter`**、**SIP `Call-ID`**，并旁听学习 **OTLP `service.name`** 及无 `sw8` 场景下的父子 Span 服务名反推。提供行内空白耗时标注（`≥2ms`）、无头 **MySQL / PostgreSQL / Oracle / Redis / DNS / Kafka** 同主机时间窗弱关联、严格仅叠加 DNS 的 **「含 DNS」** 开关（保底业务 Top-N 名额 + 最多 8 个 DNS 节点并冻结主链列深）、可点击直达会话的「异常根因」抽屉、「其余低频节点」折叠查看与逐级展开、多选采集节点范围下拉框、原生 macOS 双指捏合（`PinchEvent`）与围绕光标锚定的 `Ctrl/Cmd + 滚轮` 缩放、双端时钟偏移自动校准与一键导出 **Mermaid**。
+- **混合多通道抓包（本机 + 多 SSH）、多网卡复选与加密凭据库**
+  - **零部署多机联合会话**：通过 `820×580` 主从分栏配置窗在单次会话中联合抓取**本机 + 多台远程 Linux/Unix SSH 主机**，无需预装 Agent 或打开交互式 Shell。本机与远端均支持**多网卡复选**（`dumpcap` 原生多 `-i`，纯 `tcpdump` 自动派生同级子线程按增量汇总流量），完整复用 `~/.ssh/config`、`ssh-agent`、指定私钥与**跳板机（ProxyJump）**配置。
+  - **去重校验、后台并发复测与 `AES-256-GCM` 凭据库**：按 `(user, host, port)` 实时拦截重复主机，最多保存 **32 台常用主机**；密码经 `HKDF-SHA256 + AES-256-GCM`（`0600` 权限）加密存储于本地 `ssh_vault.enc`（删除主机同步清理密文）；持久化验证状态并在打开弹窗时后台低并发静默复核（最多 3 并发、`30s` 冷却），提供一键 **「全部测试」**、**「测试并保存」** 及圆点+短词双编码状态（`待验证` / `验证中` / `已就绪` / `异常`）。
+  - **高流量防掉帧与单节点断联隔离**：抓包采用 `4096` 批量排空循环与后台线程自适应节流分析（`450ms / 1100ms / 2000ms`），杜绝大流量主线程掉帧；远端自动施加 `nice -n 10`、防回声 BPF（含 `$SSH_CONNECTION` 缺失时的 `not (tcp and port {ssh_port})` 兜底）及 `256B` / `2KB` / `64KB` 截断档位。单个节点断联绝不拖停其他节点，顶栏弹出可关闭断联提示条并支持节点弹层内一键**重连**。
 - **Linux eBPF uprobe 无密钥 HTTPS 实时解密（按需开启）**
-  - 在远程 SSH 抓包中提供默认关闭的 **`HTTPS 解密 (eBPF)`** 选项，支持动态提取 **OpenSSL / BoringSSL** 与 **Go TLS**（含 stripped 二进制 `.gopclntab` 解析）的 TLS 1.2/1.3 会话密钥，经同一 SSH 通道实时解密并自动送入全部 L7 协议二次拆包。
-  - **纯 `/dev/shm` 内存临时注入与自动销毁**：优先复用远端探针；远端无探针时将全平台安装包内置的自包含静态 `musl` CO-RE 探针（`wirefin-ebpf`，内置 `x86_64` 与 `aarch64` 双架构）临时注入 `/dev/shm` 内存盘运行（不落磁盘），停抓、断连或到达超时熔断（`2m` / `5m` / `10m`）后立即卸载并彻底删除。
-- **分布式链路追踪（APM）与跨流调用瀑布**
-  - 自动从流中提取 **W3C `traceparent`/`tracestate`**、**Zipkin `X-B3-*`/`b3`**、**SkyWalking `sw8`**、**Jaeger**、**AWS X-Ray**、**`X-Request-Id`**、**Kafka RecordBatch v2 Header**、**SQL `sqlcommenter`** 与 **SIP `Call-ID`**。
-  - 构建跨流调用瀑布，支持 `sw8` 服务拓扑与父子层级推导（`caller → target`）、行内空白耗时标注（`≥2ms`）、同主机时间窗弱关联无 Trace 头的 **MySQL / PostgreSQL / Oracle / Redis / DNS / Kafka** 下游调用、底层 TCP 重传/TLS 握手叠加与原生右键菜单。
+  - 在远程 SSH 抓包中提供默认关闭的 **`HTTPS 解密 (eBPF)`** 选项，动态提取 **OpenSSL `1.1.1–3.5.x` / BoringSSL**（自动探测精确小版本、按版本独立配置 BPF Map 并通过 `/proc/<pid>/root` 穿透 Docker overlayfs 容器）与 **Go TLS**（含 `x86_64` 寄存器 ABI 校准的 stripped `.gopclntab` 二进制）的 TLS 1.2/1.3 会话密钥，经同一 SSH 通道实时解密并自动送入全部 L7 协议二次拆包。
+  - **纯 `/dev/shm` 快速单连接注入（约 0.5s）**：优先复用远端探针；无探针时通过单条压缩 SSH stdin 管道将全平台安装包内置的静态 `musl` CO-RE 探针（`wirefin-ebpf`，含 `x86_64` 与 `aarch64` 双架构）临时注入 `/dev/shm` 内存盘运行（零落盘），状态栏实时显示 hook 与密钥计数，停抓、断连或到达超时熔断（`2m` / `5m` / `10m`）后立即卸载并彻底删除。
 - **11 大企业级 L7 协议 + 路由控制面 + TLS/TLCP 解密**
   - 完整 TCP/UDP 流重组后送入统一事务解析器，并覆盖 13+ 种路由与网络控制面协议（详见下方协议矩阵）。
   - 支持 `SSLKEYLOGFILE`、PCAPNG DSB 内嵌密钥、Linux eBPF 实时提取密钥及国密 **TLCP**（`SM2` 静态密钥 / `SM4-CBC` / `SM4-GCM`），解密明文自动重新进入全部 L7 解析器。
-- **双模式 MCP 服务（18 个取证、链路追踪与无头抓包工具）**
-  - **免启动 `stdio` 模式**：零端口按需拉起，无需打开桌面端即可分析离线 `.pcap / .pcapng`、查询跨流 Trace 瀑布（`list_traces`、`get_trace_waterfall`），并支持 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
+- **双模式 MCP 服务（19 个取证、链路追踪、拓扑与无头抓包工具）**
+  - **免启动 `stdio` 模式**：零端口按需拉起，无需打开桌面端即可分析离线 `.pcap / .pcapng`、查询跨流 Trace 瀑布（`list_traces`、`get_trace_waterfall`）、**获取服务/节点调用拓扑**（`get_service_topology`），并支持 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
   - **本地回环实时 `Streamable HTTP` 模式**：强制仅监听 `127.0.0.1` / `::1`（拒绝 `0.0.0.0`），内置 `Host`/`Origin` DNS Rebinding 防护与可选 Bearer Token，实时同步桌面抓包流与 TLS/TLCP 解密明文。
   - **一键接入本机 AI 客户端**：内置自动识别、配置预览与一键安装/卸载，覆盖 **DeepSeek Harness (DSH)**、**Claude Code**、**Cursor**、**Codex**、**Gemini CLI**、**Antigravity** 与 **Claude Desktop**，并附 [scripts/install-mcp.sh](scripts/install-mcp.sh)。
 - **内置自主下钻 AI 助手、企业级脱敏与本地审计日志**
@@ -76,8 +78,9 @@
 | **PostgreSQL** | Simple Query 与 Extended Query（`Parse` / `Bind` / `Execute` / `Sync`）还原、SQL 提取与 `ErrorResponse` 字段解析 |
 | **Kafka** | v0–v12 帧解析、`CorrelationId` 请求响应配对、ApiKey、Topic/Partition 与 RecordBatch v2 Trace Header 解码 |
 | **Oracle TNS** | TNS Connect/Data/Redirect 包、嵌套描述符、SQL 提取与 `ORA-xxxxx` 报错诊断 |
-| **分布式链路追踪（APM）** | W3C `traceparent`/`tracestate`、Zipkin `X-B3-*`/`b3`、SkyWalking `sw8`（Base64 服务拓扑解析）、Jaeger、AWS X-Ray、`X-Request-Id`、Kafka Header、SQL `sqlcommenter` 与 SIP `Call-ID` 跨流瀑布 |
-| **TLS 1.2 / 1.3 与国密 TLCP** | 握手/SNI/ALPN/套件解析、`SSLKEYLOGFILE`、PCAPNG DSB、Linux eBPF uprobe 实时解密（OpenSSL / Go TLS）、国密 TLCP（`SM2` / `SM4-CBC` / `SM4-GCM`）解密并二次 L7 拆包 |
+| **分布式链路追踪（APM）** | W3C `traceparent`/`tracestate`/`baggage`、Zipkin `X-B3-*`/`b3`、SkyWalking `sw8`（`caller → target`）、Jaeger、AWS X-Ray、`X-Request-Id`、Kafka Header、SQL `sqlcommenter`、被动 OTLP `service.name` 与 SIP `Call-ID` 跨流瀑布 |
+| **服务 / 节点调用拓扑** | 正交 `服务` / `主机` / `混合` 多机泳道、健康/延迟/流量着色、无损 DNS 叠加、双端时钟偏移校准、异常根因抽屉、低频节点折叠与 Mermaid 导出 |
+| **TLS 1.2 / 1.3 与国密 TLCP** | 握手/SNI/ALPN/套件解析、`SSLKEYLOGFILE`、PCAPNG DSB、Linux eBPF uprobe 实时解密（OpenSSL `1.1.1–3.5.x` / Go TLS / Docker overlayfs）、国密 TLCP（`SM2` / `SM4-CBC` / `SM4-GCM`）解密并二次 L7 拆包 |
 
 ## 安装与使用
 
@@ -136,7 +139,7 @@ open target/release/Wirefin.app
 
 ## MCP 服务与 AI 客户端接入
 
-Wirefin 共暴露 **18 个 MCP 工具**：14 个深度取证与链路追踪工具（`open_capture`、`get_capture_summary`、`list_flows`、`get_flow_timeline`、`get_flow_transactions`、`search_payloads`、`get_expert_findings`、`get_packet_layers`、`get_packet_hex`、`follow_stream`、`get_dns_correlations`、`compare_flows`、`list_traces`、`get_trace_waterfall`）以及 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
+Wirefin 共暴露 **19 个 MCP 工具**：15 个深度取证、链路追踪与拓扑工具（`open_capture`、`get_capture_summary`、`list_flows`、`get_flow_timeline`、`get_flow_transactions`、`search_payloads`、`get_expert_findings`、`get_packet_layers`、`get_packet_hex`、`follow_stream`、`get_dns_correlations`、`compare_flows`、`list_traces`、`get_trace_waterfall`、`get_service_topology`）以及 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
 
 ### 一键安装脚本
 
@@ -186,6 +189,9 @@ wirefin expert fixtures/demo.pcapng [--severity error] [--json]
 wirefin trace fixtures/demo.pcapng [--format sw8] [--errors] [--json]
 wirefin trace fixtures/demo.pcapng "<trace-id>" [--json]
 
+# 生成服务 / 主机 / 混合多机调用拓扑（text / json / mermaid）
+wirefin topology fixtures/demo.pcapng [--granularity service|host|hybrid] [--only-anomalies] [--include-dns] [--trace "<trace-id>"] [--max-nodes 24] [--format text|json|mermaid]
+
 # 追踪单条会话重组流（json / text / hex）
 wirefin follow fixtures/demo.pcapng 2 --format json
 
@@ -213,6 +219,7 @@ wirefin audit [--limit 30] [--json] [--path]
 | 视图与导航 | `⌘⇧S` / `⌘⇧D` | `Ctrl+Shift+S` / `Ctrl+Shift+D` | 折叠/展开全部阶段 / 切换时间轴格式 |
 | 视图与导航 | `⌘⇧T` / `T` | `Ctrl+Shift+T` / `T` | 切换深浅色主题 |
 | 视图与导航 | `⌘⇧0` | `Ctrl+Shift+0` | 重置工作区布局 |
+| 深度分析 | `⌘⇧N` | `Ctrl+Shift+N` | 服务/节点调用拓扑与 Trace 联合工作台 |
 | 深度分析 | `⌘⇧F` / `⌘⇧Y` | `Ctrl+Shift+F` / `Ctrl+Shift+Y` | 追踪流（Follow Stream）/ 分布式 Trace 追踪列表与瀑布 |
 | 深度分析 | `⌘⇧X` / `⌘⇧G` / `⌘⇧L` | `Ctrl+Shift+X` / `Ctrl+Shift+G` / `Ctrl+Shift+L` | 专家异常信息 / 协议与端点统计 / TCP 趋势图 |
 | 深度分析 | `⌘⇧K` / `⌘⇧M` | `Ctrl+Shift+K` / `Ctrl+Shift+M` | 导入解密密钥（TLS/TLCP）/ MCP 服务设置 |
@@ -230,14 +237,14 @@ wirefin audit [--limit 30] [--json] [--path]
 crates/
   wirefin-core       统一领域模型、筛选与选区状态机、本地 NDJSON 审计与运行日志
   wirefin-protocol   L1–L7 零拷贝解析、TCP 重组、HPACK/HTTP2、11 大 L7 + 路由控制面、Trace 头与 TLS/TLCP 解密
-  wirefin-analyzer   .pcap / .pcapng（含 DSB 密钥）读写、会话链聚合、跨流 Trace 瀑布与断口诊断
-  wirefin-capture    跨平台本地抓包、零部署远端 SSH tcpdump 流式抓包与 /dev/shm eBPF 编排
-  wirefin-ebpf       自包含静态 Linux CO-RE eBPF uprobe TLS 密钥提取探针（OpenSSL / Go TLS）
+  wirefin-analyzer   .pcap / .pcapng（含 DSB 密钥）读写、会话链聚合、trace_graph.rs、topology.rs 与断口诊断
+  wirefin-capture    跨平台本地抓包、零部署远端 SSH tcpdump/dumpcap 流式抓包与 /dev/shm eBPF 编排
+  wirefin-ebpf       自包含静态 Linux CO-RE eBPF uprobe TLS 密钥提取探针（OpenSSL 1.1.1–3.5.x / Go TLS / overlayfs）
   wirefin-ai         敏感凭据与 PII 脱敏、多轮流式 HTTP/CLI 运行器、自主工具下钻协议与持久化
-  wirefin-mcp        双模式 MCP Server（stdio + 仅回环 Streamable HTTP，18 工具）与跨客户端安装器
+  wirefin-mcp        双模式 MCP Server（stdio + 仅回环 Streamable HTTP，19 工具）与跨客户端安装器
 apps/
-  wirefin-desktop    GPUI 原生桌面端（可拖拽分屏工作台 + Trace 瀑布 + SSH/eBPF 抓包 + 悬浮 AI + 系统设置）
-  wirefin-cli        命令行工具（inspect / txs / search / expert / trace / follow / interfaces / capture / mcp / audit）
+  wirefin-desktop    GPUI 原生桌面端（topology_view.rs、ssh_vault.rs、Trace 瀑布、多 SSH/eBPF 抓包、悬浮 AI）
+  wirefin-cli        命令行工具（inspect / txs / search / expert / trace / topology / follow / interfaces / capture / mcp / audit）
 scripts/
   build-ebpf.sh         跨架构静态 Linux CO-RE eBPF 探针构建脚本
   install-mcp.sh        一键链接 wirefin CLI 并向本机 AI 客户端注册 MCP
@@ -262,7 +269,7 @@ fixtures/            内置确定性演示抓包样本（demo.pcapng）
 - **零遥测承诺**：Wirefin 不包含任何统计埋点、遥测、崩溃自动上报或账号追踪。
 - **唯一默认外联（自动检查更新）**：桌面端默认在启动 2 秒后及每 4 小时请求一次 `https://api.github.com/repos/yaheeai/wirefin/releases/latest` 检查新版本（对端服务器可见你的请求 IP 与请求头）。可在 **设置 → 关于** 中关闭自动检查，或替换为企业内网更新源。
 - **AI 与 MCP 数据外发与脱敏边界**：主动使用内置 AI 助手或 MCP 工具时，`SecretRedactor` 会自动抹除常见 `Authorization` 请求头、Cookie、JWT、PEM 私钥、云厂商 API Key、数据库/Redis 口令、Hex 层敏感匹配与精准校验的 PII；但**启发式脱敏无法保证 100% 识别所有业务自定义敏感字段**——分析涉密或高敏感生产抓包（尤其是开启 TLS / eBPF 解密时），建议关闭云端 AI 或仅对接本地私有模型（如 Ollama / 内网模型网关）。
-- **本地配置、凭据与审计日志**：配置、AI 提供商档案及自动轮转的 `0600` 权限 NDJSON 日志（`audit.jsonl`、`wirefin.log.jsonl`）仅保存在本机用户目录（macOS：`~/Library/Application Support/wirefin/`，Windows：`%APPDATA%\wirefin\`，Linux：`~/.config/wirefin/`）。远程 SSH / Sudo 密码仅存于内存、绝不落盘；AI API Key 建议优先使用环境变量引用语法（如 `$OPENAI_API_KEY`）。
+- **本地配置、加密 SSH 凭据库与审计日志**：配置、AI 提供商档案、已保存的多主机 SSH 配置（最多 32 台）及自动轮转的 `0600` 权限 NDJSON 日志（`audit.jsonl`、`wirefin.log.jsonl`）仅保存在本机用户目录（macOS：`~/Library/Application Support/wirefin/`，Windows：`%APPDATA%\wirefin\`，Linux：`~/.config/wirefin/`）。桌面端中保存的 SSH / Sudo / 跳板机密码采用 `HKDF-SHA256 + AES-256-GCM` 加密持久化于 `ssh_vault.enc`（每条记录独立 96-bit 随机 Nonce、标签绑定 AAD、本地 256-bit 主密钥 `ssh_vault.key`，Unix 下均原子写入 `0600` 权限），删除主机时同步清理密文。AI API Key 建议优先使用环境变量引用语法（如 `$OPENAI_API_KEY`）。
 
 ## 安全反馈
 
