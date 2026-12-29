@@ -119,6 +119,10 @@ pub struct SavedSshHost {
     pub ebpf_stack: String,
     #[serde(default = "default_ebpf_timeout_secs")]
     pub ebpf_timeout_secs: u32,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub last_verified_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +294,8 @@ mod tests {
                 ebpf_target_proc: String::new(),
                 ebpf_stack: "auto".to_string(),
                 ebpf_timeout_secs: 300,
+                verified: true,
+                last_verified_at_ms: Some(1_700_000_000_000),
             }],
             redact_pii: false,
         };

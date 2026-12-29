@@ -1118,7 +1118,7 @@ impl RemoteCaptureSlot {
         Self {
             id,
             enabled: false,
-            verified: false,
+            verified: saved.verified,
             saved_label: (!saved.label.trim().is_empty()).then(|| saved.label.clone()),
             host: saved.host.clone(),
             port: saved.port.map(|p| p.to_string()).unwrap_or_default(),
@@ -1430,7 +1430,9 @@ pub(crate) struct WirefinApp {
     remote_slots: Vec<RemoteCaptureSlot>,
     next_remote_slot_id: u64,
     active_capture_slot: Option<u64>,
-    ssh_probing_slot_id: Option<u64>,
+    ssh_probing_slot_ids: BTreeSet<u64>,
+    ssh_slot_probe_gens: HashMap<u64, u64>,
+    ssh_last_auto_probe_at: Option<Instant>,
     ssh_save_notice: Option<String>,
     last_capture_flush: Instant,
     last_captured_len: usize,
@@ -2229,7 +2231,9 @@ impl WirefinApp {
             remote_slots: initial_remote_slots,
             next_remote_slot_id,
             active_capture_slot: None,
-            ssh_probing_slot_id: None,
+            ssh_probing_slot_ids: BTreeSet::new(),
+            ssh_slot_probe_gens: HashMap::new(),
+            ssh_last_auto_probe_at: None,
             ssh_save_notice: None,
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
@@ -5699,6 +5703,13 @@ impl WirefinApp {
             ebpf_target_proc: slot.ebpf_target_proc.trim().to_string(),
             ebpf_stack: slot.ebpf_stack.as_str().to_string(),
             ebpf_timeout_secs: slot.ebpf_timeout_secs,
+            verified: slot.verified,
+            last_verified_at_ms: slot.verified.then(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            }),
         };
         let prev_saved_label = slot.saved_label.clone();
         self.app_settings
@@ -5727,33 +5738,34 @@ impl WirefinApp {
         Ok(label)
     }
 
-    fn save_current_ssh_host(&mut self, cx: &mut Context<Self>) {
-        self.sync_active_remote_slot_from_inputs(cx);
-        let Some(active_id) = self.active_capture_slot else {
+    fn persist_slot_verification_status(&mut self, slot_id: u64, verified: bool) {
+        let Some(label) = self
+            .remote_slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .and_then(|s| s.saved_label.clone())
+        else {
             return;
         };
-        if let Some((_, dup_lbl)) = self.find_duplicate_remote_slot(active_id, cx) {
-            self.ssh_save_notice = None;
-            self.ssh_probe_error = Some(self.t("ssh.dup_warning").replace("{host}", &dup_lbl));
-            cx.notify();
-            return;
+        let mut changed = false;
+        if let Some(saved) = self
+            .app_settings
+            .saved_ssh_hosts
+            .iter_mut()
+            .find(|h| h.label == label)
+        {
+            saved.verified = verified;
+            saved.last_verified_at_ms = verified.then(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            });
+            changed = true;
         }
-        match self.persist_remote_slot_to_disk(active_id) {
-            Ok(label) => {
-                let msg = crate::tr_fmt!(
-                    "已加密保存主机 {label}（密码已存入本地加密库）",
-                    "Saved {label} (credentials stored in encrypted local vault)"
-                );
-                self.ssh_probe_error = None;
-                self.ssh_save_notice = Some(msg.clone());
-                self.update_status = msg;
-            }
-            Err(err) => {
-                self.ssh_save_notice = None;
-                self.ssh_probe_error = Some(err);
-            }
+        if changed {
+            let _ = self.app_settings.save();
         }
-        cx.notify();
     }
 
     fn verify_and_save_current_ssh_host(&mut self, cx: &mut Context<Self>) {
@@ -5818,7 +5830,7 @@ impl WirefinApp {
         // Set tracked values BEFORE set_value so Change subscriptions do not wipe this slot's state.
         self.ssh_last_host_value = slot.host.clone();
         self.ssh_last_jump_host_value = slot.jump_host.clone();
-        self.ssh_probing = self.ssh_probing_slot_id == Some(slot_id);
+        self.ssh_probing = self.ssh_probing_slot_ids.contains(&slot_id);
         self.ssh_save_notice = None;
         self.ssh_probe_result = slot.probe_result;
         self.ssh_probe_error = slot.probe_error;
@@ -5934,10 +5946,10 @@ impl WirefinApp {
                 let _ = delete_ssh_creds(lbl);
             }
         }
-        if self.ssh_probing_slot_id == Some(slot_id) {
-            self.ssh_probing_slot_id = None;
+        if self.ssh_probing_slot_ids.remove(&slot_id) && self.active_capture_slot == Some(slot_id) {
             self.ssh_probing = false;
         }
+        self.ssh_slot_probe_gens.remove(&slot_id);
         if self.active_capture_slot == Some(slot_id) {
             if let Some(first_id) = self.remote_slots.first().map(|s| s.id) {
                 self.load_remote_slot_into_inputs(first_id, window, cx);
@@ -5987,6 +5999,7 @@ impl WirefinApp {
         self.iface_picker_tab = "ssh";
         self.iface_picker_open = true;
         self.refresh_capture_probe(cx);
+        self.verify_all_ssh_hosts(false, cx);
     }
 
     fn open_capture_modal_multi(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6016,6 +6029,7 @@ impl WirefinApp {
         self.iface_picker_tab = "ssh";
         self.iface_picker_open = true;
         self.refresh_capture_probe(cx);
+        self.verify_all_ssh_hosts(false, cx);
     }
 
     fn local_selected_ifaces_vec(&self) -> Vec<String> {
@@ -6201,8 +6215,17 @@ impl WirefinApp {
 
     fn invalidate_ssh_probe_state(&mut self) {
         self.ssh_probe_generation = self.ssh_probe_generation.wrapping_add(1);
+        if let Some(active_id) = self.active_capture_slot {
+            self.ssh_probing_slot_ids.remove(&active_id);
+            let next_gen = self
+                .ssh_slot_probe_gens
+                .get(&active_id)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            self.ssh_slot_probe_gens.insert(active_id, next_gen);
+        }
         self.ssh_probing = false;
-        self.ssh_probing_slot_id = None;
         self.ssh_probe_result = None;
         self.ssh_probe_error = None;
         self.ssh_save_notice = None;
@@ -6229,12 +6252,155 @@ impl WirefinApp {
         }
     }
 
-    fn trigger_remote_ssh_probe_inner(&mut self, save_on_success: bool, cx: &mut Context<Self>) {
-        if self.ssh_probing {
+    fn verify_all_ssh_hosts(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !force
+            && let Some(last) = self.ssh_last_auto_probe_at
+            && last.elapsed() < Duration::from_secs(30)
+        {
             return;
         }
         self.sync_active_remote_slot_from_inputs(cx);
+        let mut jobs: Vec<(u64, u64, String, SshTargetConfig, SshRuntimeAuth)> = Vec::new();
+        for slot in &self.remote_slots {
+            if slot.host.trim().is_empty() || self.ssh_probing_slot_ids.contains(&slot.id) {
+                continue;
+            }
+            let Ok((cfg, auth)) = slot.build_capture_spec() else {
+                continue;
+            };
+            let node_key = cfg.target.effective_label();
+            let slot_gen = self
+                .ssh_slot_probe_gens
+                .get(&slot.id)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            self.ssh_slot_probe_gens.insert(slot.id, slot_gen);
+            self.ssh_probing_slot_ids.insert(slot.id);
+            if self.active_capture_slot == Some(slot.id) {
+                self.ssh_probing = true;
+            }
+            jobs.push((slot.id, slot_gen, node_key, cfg.target, auth));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.ssh_last_auto_probe_at = Some(Instant::now());
+        cx.notify();
+
+        let total = jobs.len();
+        let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let concurrency = total.min(3);
+        for _ in 0..concurrency {
+            let q = Arc::clone(&queue);
+            let tx_worker = tx.clone();
+            std::thread::spawn(move || {
+                let transport = OpenSshCliTransport::new();
+                loop {
+                    let next = q.lock().ok().and_then(|mut dq| dq.pop_front());
+                    let Some((slot_id, slot_gen, node_key, target, auth)) = next else {
+                        break;
+                    };
+                    let res = probe_remote_host(&transport, &target, &auth);
+                    let _ = tx_worker.send((slot_id, slot_gen, node_key, res));
+                }
+            });
+        }
+        drop(tx);
+
+        cx.spawn(async move |this, cx| {
+            let mut remaining = total;
+            while remaining > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let mut drained = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(item) => drained.push(item),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if !drained.is_empty() {
+                    let count = drained.len();
+                    remaining = remaining.saturating_sub(count);
+                    let _ = this.update(cx, |app, cx| {
+                        for (slot_id, slot_gen, node_key, result) in drained {
+                            if app.ssh_slot_probe_gens.get(&slot_id).copied() != Some(slot_gen) {
+                                continue;
+                            }
+                            app.ssh_probing_slot_ids.remove(&slot_id);
+                            let is_active = app.active_capture_slot == Some(slot_id);
+                            if is_active {
+                                app.ssh_probing = false;
+                            }
+                            match result {
+                                Ok(probe) => {
+                                    if let Some(off_ms) = probe.clock_offset_ms {
+                                        let k = if !node_key.is_empty() {
+                                            node_key
+                                        } else {
+                                            probe.hostname.clone()
+                                        };
+                                        if !k.is_empty() {
+                                            app.node_clock_offsets
+                                                .insert(k, off_ms.saturating_mul(1_000_000));
+                                        }
+                                    }
+                                    if let Some(slot) =
+                                        app.remote_slots.iter_mut().find(|s| s.id == slot_id)
+                                    {
+                                        slot.probe_result = Some(probe.clone());
+                                        slot.probe_error = None;
+                                        slot.verified = true;
+                                    }
+                                    if is_active {
+                                        app.ssh_probe_result = Some(probe);
+                                        app.ssh_probe_error = None;
+                                    }
+                                    app.persist_slot_verification_status(slot_id, true);
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    if let Some(slot) =
+                                        app.remote_slots.iter_mut().find(|s| s.id == slot_id)
+                                    {
+                                        slot.probe_error = Some(msg.clone());
+                                        slot.verified = false;
+                                    }
+                                    if is_active {
+                                        app.ssh_probe_error = Some(msg);
+                                        app.ssh_save_notice = None;
+                                    }
+                                    app.persist_slot_verification_status(slot_id, false);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                if disconnected {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_remote_ssh_probe_inner(&mut self, save_on_success: bool, cx: &mut Context<Self>) {
+        self.sync_active_remote_slot_from_inputs(cx);
         let slot_id = self.active_capture_slot;
+        if let Some(id) = slot_id
+            && self.ssh_probing_slot_ids.contains(&id)
+        {
+            return;
+        }
         let target = match self.build_ssh_target_from_inputs(cx) {
             Ok(t) => t,
             Err(err) => {
@@ -6251,10 +6417,21 @@ impl WirefinApp {
         };
         let node_key = target.effective_label();
         let auth = self.build_ssh_runtime_auth_from_inputs(cx);
-        let probe_gen = self.ssh_probe_generation.wrapping_add(1);
+        let probe_gen = if let Some(id) = slot_id {
+            let g = self
+                .ssh_slot_probe_gens
+                .get(&id)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            self.ssh_slot_probe_gens.insert(id, g);
+            self.ssh_probing_slot_ids.insert(id);
+            g
+        } else {
+            self.ssh_probe_generation.wrapping_add(1)
+        };
         self.ssh_probe_generation = probe_gen;
         self.ssh_probing = true;
-        self.ssh_probing_slot_id = slot_id;
         self.ssh_probe_error = None;
         self.ssh_save_notice = None;
         cx.notify();
@@ -6274,12 +6451,21 @@ impl WirefinApp {
                 match rx.try_recv() {
                     Ok(result) => {
                         let _ = this.update(cx, |app, cx| {
-                            if app.ssh_probe_generation != probe_gen {
+                            let stale = if let Some(id) = slot_id {
+                                app.ssh_slot_probe_gens.get(&id).copied() != Some(probe_gen)
+                            } else {
+                                app.ssh_probe_generation != probe_gen
+                            };
+                            if stale {
                                 return;
                             }
-                            app.ssh_probing = false;
-                            app.ssh_probing_slot_id = None;
+                            if let Some(id) = slot_id {
+                                app.ssh_probing_slot_ids.remove(&id);
+                            }
                             let is_active = slot_id == app.active_capture_slot;
+                            if is_active {
+                                app.ssh_probing = false;
+                            }
                             match result {
                                 Ok(probe) => {
                                     if let Some(off_ms) = probe.clock_offset_ms {
@@ -6322,14 +6508,12 @@ impl WirefinApp {
                                         app.ssh_probe_result = Some(probe);
                                         app.ssh_probe_error = None;
                                     }
-                                    if save_on_success
-                                        && let Some(id) = slot_id
-                                    {
+                                    if save_on_success && let Some(id) = slot_id {
                                         match app.persist_remote_slot_to_disk(id) {
                                             Ok(saved_lbl) => {
                                                 let msg = crate::tr_fmt!(
-                                                    "已验证并加密保存 {saved_lbl}（可直接开始抓包）",
-                                                    "Verified and saved {saved_lbl} (encrypted)"
+                                                    "已测试并加密保存 {saved_lbl}",
+                                                    "Tested and saved {saved_lbl} (encrypted)"
                                                 );
                                                 if is_active {
                                                     app.ssh_save_notice = Some(msg.clone());
@@ -6342,6 +6526,8 @@ impl WirefinApp {
                                                 }
                                             }
                                         }
+                                    } else if let Some(id) = slot_id {
+                                        app.persist_slot_verification_status(id, true);
                                     }
                                 }
                                 Err(err) => {
@@ -6363,6 +6549,9 @@ impl WirefinApp {
                                         app.ssh_probe_error = Some(msg);
                                         app.ssh_save_notice = None;
                                     }
+                                    if let Some(id) = slot_id {
+                                        app.persist_slot_verification_status(id, false);
+                                    }
                                 }
                             }
                             cx.notify();
@@ -6372,11 +6561,12 @@ impl WirefinApp {
                     Err(std::sync::mpsc::TryRecvError::Empty) => continue,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = this.update(cx, |app, cx| {
-                            if app.ssh_probe_generation != probe_gen {
-                                return;
+                            if let Some(id) = slot_id {
+                                app.ssh_probing_slot_ids.remove(&id);
                             }
-                            app.ssh_probing = false;
-                            app.ssh_probing_slot_id = None;
+                            if slot_id == app.active_capture_slot {
+                                app.ssh_probing = false;
+                            }
                             cx.notify();
                         });
                         break;
@@ -23772,7 +23962,7 @@ impl WirefinApp {
                 let is_checked = slot.enabled;
 
                 // Reflect live inputs immediately while editing this slot.
-                let is_slot_probing = self.ssh_probing_slot_id == Some(slot_id);
+                let is_slot_probing = self.ssh_probing_slot_ids.contains(&slot_id);
                 let is_slot_dup = self.find_duplicate_remote_slot(slot_id, cx).is_some();
                 let (live_label, has_host, live_iface, live_ebpf, live_verified, live_has_err) =
                     if is_editing {
@@ -24094,25 +24284,71 @@ impl WirefinApp {
                                     )
                                     .child(
                                         h_flex()
-                                            .id("cap-add-remote")
-                                            .h(px(22.))
-                                            .px(tokens::SPACE_1_5)
                                             .gap(tokens::SPACE_1)
                                             .items_center()
-                                            .rounded(tokens::RADIUS_SM)
-                                            .border_1()
-                                            .border_color(pal.primary_bd)
-                                            .bg(pal.primary_bg)
-                                            .cursor_pointer()
-                                            .text_size(tokens::FONT_MICRO)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.primary)
-                                            .hover(|s| s.border_color(pal.primary))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_remote_capture_slot(window, cx);
-                                            }))
-                                            .child(wf_icon(IconName::Plus, px(10.)))
-                                            .child(self.t("capture.add_remote")),
+                                            .when(!self.remote_slots.is_empty(), |hdr| {
+                                                let any_probing =
+                                                    !self.ssh_probing_slot_ids.is_empty();
+                                                hdr.child(
+                                                    h_flex()
+                                                        .id("cap-test-all-remote")
+                                                        .h(px(22.))
+                                                        .px(tokens::SPACE_1_5)
+                                                        .items_center()
+                                                        .rounded(tokens::RADIUS_SM)
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .bg(pal.surface)
+                                                        .when(!any_probing, |el| {
+                                                            el.cursor_pointer().hover(|s| {
+                                                                s.bg(pal.surface_hover)
+                                                                    .border_color(pal.border_strong)
+                                                            })
+                                                        })
+                                                        .text_size(tokens::FONT_MICRO)
+                                                        .text_color(if any_probing {
+                                                            pal.blue
+                                                        } else {
+                                                            pal.muted
+                                                        })
+                                                        .when(!any_probing, |el| {
+                                                            el.on_click(cx.listener(
+                                                                |this, _, _window, cx| {
+                                                                    this.verify_all_ssh_hosts(
+                                                                        true, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        })
+                                                        .child(if any_probing {
+                                                            self.t("ssh.btn.testing_all")
+                                                        } else {
+                                                            self.t("ssh.btn.test_all")
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .id("cap-add-remote")
+                                                    .h(px(22.))
+                                                    .px(tokens::SPACE_1_5)
+                                                    .gap(tokens::SPACE_1)
+                                                    .items_center()
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .border_1()
+                                                    .border_color(pal.primary_bd)
+                                                    .bg(pal.primary_bg)
+                                                    .cursor_pointer()
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.primary)
+                                                    .hover(|s| s.border_color(pal.primary))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.add_remote_capture_slot(window, cx);
+                                                    }))
+                                                    .child(wf_icon(IconName::Plus, px(10.)))
+                                                    .child(self.t("capture.add_remote")),
+                                            ),
                                     ),
                             )
                             .child(remote_list),
@@ -25697,7 +25933,7 @@ impl WirefinApp {
                             }
                         });
                         if let Some(s) = matched {
-                            let probing = self.ssh_probing_slot_id == Some(s.id);
+                            let probing = self.ssh_probing_slot_ids.contains(&s.id);
                             let has_err = if self.active_capture_slot == Some(s.id) {
                                 self.ssh_probe_error.is_some()
                             } else {
@@ -25762,24 +25998,21 @@ impl WirefinApp {
                 .gap(tokens::SPACE_2)
                 .items_center()
                 .when(is_remote_editing, |row| {
+                    let active_probing = self
+                        .active_capture_slot
+                        .is_some_and(|id| self.ssh_probing_slot_ids.contains(&id));
                     row.child(
-                        action_btn_ghost("ssh-save-host-btn", self.t("ssh.btn.save_only"), pal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_current_ssh_host(cx);
-                            })),
-                    )
-                    .child(
                         action_btn_secondary(
                             "ssh-verify-save-btn",
-                            if self.ssh_probing {
+                            if active_probing {
                                 self.t("ssh.btn.verifying")
                             } else {
                                 self.t("ssh.btn.verify_save")
                             },
-                            self.ssh_probing,
+                            active_probing,
                             pal,
                         )
-                        .when(!self.ssh_probing, |el| {
+                        .when(!active_probing, |el| {
                             el.on_click(cx.listener(|this, _, _, cx| {
                                 this.verify_and_save_current_ssh_host(cx);
                             }))
