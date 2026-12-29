@@ -31,7 +31,10 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
     let payment_ip = [10, 10, 3, 21];
     let inventory_ip = [10, 10, 3, 22];
     let pricing_ip = [10, 10, 2, 15];
+    let coupon_ip = [10, 10, 2, 16];
+    let user_ip = [10, 10, 2, 17];
     let notify_ip = [10, 10, 3, 25];
+    let shipping_ip = [10, 10, 3, 26];
     let redis_ip = [10, 10, 4, 31];
     let mysql_ip = [10, 10, 4, 32];
     let kafka_ip = [10, 10, 4, 33];
@@ -112,92 +115,192 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
     );
 
     // ------------------------------------------------------------------
-    // 1. Auth & Catalog read path (healthy, low-latency)
+    // 1. Auth & Catalog read paths (multi-request Keep-Alive flows)
     // ------------------------------------------------------------------
-    let auth_req = concat!(
-        "POST /oauth/token HTTP/1.1\r\n",
-        "Host: auth-svc:8080\r\n",
-        "Content-Type: application/json\r\n",
-        "baggage: caller.service=api-gateway\r\n",
-        "traceparent: 00-7d8e9f00112233445566778899aabbcc-1122334455667701-01\r\n",
-        "Content-Length: 42\r\n\r\n",
-        r#"{"grant_type":"client_credentials","ok":1}"#
-    );
-    let auth_resp = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Length: 41\r\n\r\n",
-        r#"{"token_type":"Bearer","expires_in":3600}"#
-    );
-    b.http_flow(
+    let auth_tid = "7d8e9f00112233445566778899aabbcc";
+    let auth_exchanges = [
+        (
+            http_req(
+                "GET",
+                "/.well-known/openid-configuration",
+                "auth-svc:8080",
+                &[
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{auth_tid}-1122334455667700-01")),
+                ],
+                "",
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"issuer":"https://auth.internal","token_endpoint":"/oauth/token"}"#,
+            ),
+            12,
+            false,
+        ),
+        (
+            http_req(
+                "POST",
+                "/oauth/token",
+                "auth-svc:8080",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{auth_tid}-1122334455667701-01")),
+                ],
+                r#"{"grant_type":"client_credentials","scope":"orders.write"}"#,
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"token_type":"Bearer","expires_in":3600,"scope":"orders.write"}"#,
+            ),
+            38,
+            false,
+        ),
+        (
+            http_req(
+                "POST",
+                "/oauth/introspect",
+                "auth-svc:8080",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{auth_tid}-1122334455667702-01")),
+                ],
+                r#"{"token_hint":"sess-991a"}"#,
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"active":true,"sub":"svc-checkout","exp":1735403600}"#,
+            ),
+            148, // amber latency highlight
+            false,
+        ),
+        (
+            http_req(
+                "GET",
+                "/oauth/jwks.json",
+                "auth-svc:8080",
+                &[
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{auth_tid}-1122334455667703-01")),
+                ],
+                "",
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"keys":[{"kid":"k-2026-01","kty":"EC","crv":"P-256"}]}"#,
+            ),
+            19,
+            false,
+        ),
+    ];
+    b.http_keepalive_flow(
         gw_node,
         gw_ip,
         auth_ip,
         42001,
         8080,
         100,
-        38,
-        auth_req.as_bytes(),
-        auth_resp.as_bytes(),
+        &auth_exchanges,
         java_gw.clone(),
-        false,
-        false,
+        FlowClose::Fin,
     );
 
-    let cat_req = concat!(
-        "GET /api/v1/products/sku-42 HTTP/1.1\r\n",
-        "Host: catalog-svc:8080\r\n",
-        "baggage: caller.service=api-gateway\r\n",
-        "traceparent: 00-8e9f00112233445566778899aabbccdd-2233445566778801-01\r\n",
-        "\r\n"
-    );
-    let cat_resp = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Length: 61\r\n\r\n",
-        r#"{"sku":"sku-42","name":"Edge Router Pro","price_cents":24900}"#
-    );
-    b.http_flow(
+    let cat_tid = "8e9f00112233445566778899aabbccdd";
+    let cat_exchanges = [
+        (
+            http_req(
+                "GET",
+                "/api/v1/products/sku-42",
+                "catalog-svc:8080",
+                &[
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{cat_tid}-2233445566778801-01")),
+                ],
+                "",
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"sku":"sku-42","name":"Edge Router Pro","price_cents":24900,"in_stock":true}"#,
+            ),
+            24,
+            false,
+        ),
+        (
+            http_req(
+                "GET",
+                "/api/v1/products/sku-42/specs",
+                "catalog-svc:8080",
+                &[
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{cat_tid}-2233445566778802-01")),
+                ],
+                "",
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"ports":"8x2.5G+2x10G","poe_budget_w":180,"rack_u":1}"#,
+            ),
+            18,
+            false,
+        ),
+    ];
+    b.http_keepalive_flow(
         gw_node,
         gw_ip,
         catalog_ip,
         42002,
         8080,
         160,
-        24,
-        cat_req.as_bytes(),
-        cat_resp.as_bytes(),
+        &cat_exchanges,
         java_gw.clone(),
-        false,
-        false,
+        FlowClose::Fin,
     );
 
-    // catalog-svc -> Redis (cache hit, 3ms)
-    b.redis_flow(
+    // catalog-svc -> Redis (3-command pipeline: GET + TTL + GET)
+    b.tcp_keepalive_exchanges(
         gw_node,
         catalog_ip,
         redis_ip,
         42100,
+        6379,
         166,
-        3,
-        b"*2\r\n$3\r\nGET\r\n$14\r\nproduct:sku-42\r\n",
-        b"$29\r\n{\"sku\":\"sku-42\",\"price\":2490}\r\n",
+        &[
+            (
+                b"*2\r\n$3\r\nGET\r\n$14\r\nproduct:sku-42\r\n".as_slice(),
+                b"$29\r\n{\"sku\":\"sku-42\",\"price\":2490}\r\n".as_slice(),
+                3,
+                false,
+            ),
+            (
+                b"*2\r\n$3\r\nTTL\r\n$14\r\nproduct:sku-42\r\n".as_slice(),
+                b":284\r\n".as_slice(),
+                2,
+                false,
+            ),
+            (
+                b"*2\r\n$3\r\nGET\r\n$19\r\nproduct:sku-42:spec\r\n".as_slice(),
+                b"$22\r\n{\"ports\":\"8x2.5G+10G\"}\r\n".as_slice(),
+                4,
+                false,
+            ),
+        ],
         None,
+        FlowClose::KeepOpen,
     );
-    // catalog-svc -> pricing-svc (links 10.10.2.12 to catalog-svc in service topology)
-    let price_req = concat!(
-        "GET /v1/discounts/sku-42 HTTP/1.1\r\n",
-        "Host: pricing-svc:8080\r\n",
-        "baggage: caller.service=catalog-svc\r\n",
-        "traceparent: 00-8e9f00112233445566778899aabbccdd-2233445566778802-01\r\n",
-        "\r\n"
+
+    // catalog-svc -> pricing-svc & user-svc -> coupon-svc
+    let price_req = http_req(
+        "GET",
+        "/v1/discounts/sku-42",
+        "pricing-svc:8080",
+        &[
+            ("baggage", "caller.service=catalog-svc"),
+            ("traceparent", &format!("00-{cat_tid}-2233445566778803-01")),
+        ],
+        "",
     );
-    let price_resp = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Length: 32\r\n\r\n",
-        r#"{"discount_pct":10,"tier":"vip"}"#
-    );
+    let price_resp = http_resp("200 OK", r#"{"discount_pct":10,"tier":"vip"}"#);
     b.http_flow(
         gw_node,
         catalog_ip,
@@ -206,9 +309,65 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
         8080,
         171,
         11,
-        price_req.as_bytes(),
-        price_resp.as_bytes(),
+        &price_req,
+        &price_resp,
         None,
+        false,
+        false,
+    );
+
+    let coupon_req = http_req(
+        "POST",
+        "/v1/coupons/apply",
+        "coupon-svc:8080",
+        &[
+            ("Content-Type", "application/json"),
+            ("baggage", "caller.service=pricing-svc"),
+            ("traceparent", &format!("00-{cat_tid}-2233445566778804-01")),
+        ],
+        r#"{"code":"WINTER10","sku":"sku-42"}"#,
+    );
+    let coupon_resp = http_resp("200 OK", r#"{"valid":true,"deduct_cents":2490}"#);
+    b.http_flow(
+        gw_node,
+        pricing_ip,
+        coupon_ip,
+        42102,
+        8080,
+        175,
+        16,
+        &coupon_req,
+        &coupon_resp,
+        None,
+        false,
+        false,
+    );
+
+    let user_req = http_req(
+        "GET",
+        "/v1/profiles/acme-retail",
+        "user-svc:8080",
+        &[
+            ("baggage", "caller.service=api-gateway"),
+            ("traceparent", &format!("00-{auth_tid}-1122334455667704-01")),
+        ],
+        "",
+    );
+    let user_resp = http_resp(
+        "200 OK",
+        r#"{"account":"acme-retail","tier":"enterprise","region":"cn-west"}"#,
+    );
+    b.http_flow(
+        gw_node,
+        gw_ip,
+        user_ip,
+        42103,
+        8080,
+        195,
+        22,
+        &user_req,
+        &user_resp,
+        java_gw.clone(),
         false,
         false,
     );
@@ -255,28 +414,63 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
         "inventory-svc:8080",
     );
 
-    let edge_order_req = format!(
-        "POST /api/v1/orders HTTP/1.1\r\nHost: api-gateway:8080\r\nContent-Type: application/json\r\nsw8: {sw8_edge}\r\nContent-Length: 49\r\n\r\n{{\"sku\":\"sku-42\",\"qty\":2,\"customer\":\"acme-retail\"}}"
-    );
-    let edge_order_resp = concat!(
-        "HTTP/1.1 201 Created\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Length: 45\r\n\r\n",
-        r#"{"order_id":"ORD-90421","status":"confirmed"}"#
-    );
-    b.http_flow(
+    let edge_order_exchanges = [
+        (
+            http_req("GET", "/healthz", "api-gateway:8080", &[], ""),
+            http_resp("200 OK", r#"{"status":"ok","node":"gw-01"}"#),
+            4,
+            false,
+        ),
+        (
+            http_req(
+                "POST",
+                "/api/v1/cart/validate",
+                "api-gateway:8080",
+                &[("Content-Type", "application/json"), ("sw8", &sw8_edge)],
+                r#"{"sku":"sku-42","qty":2}"#,
+            ),
+            http_resp("200 OK", r#"{"valid":true,"subtotal_cny":49800}"#),
+            18,
+            false,
+        ),
+        (
+            http_req(
+                "POST",
+                "/api/v1/orders",
+                "api-gateway:8080",
+                &[("Content-Type", "application/json"), ("sw8", &sw8_edge)],
+                r#"{"sku":"sku-42","qty":2,"customer":"acme-retail"}"#,
+            ),
+            http_resp("201 Created", r#"{"order_id":"ORD-90421","status":"confirmed"}"#),
+            215,
+            false,
+        ),
+        (
+            http_req(
+                "GET",
+                "/api/v1/orders/ORD-90421",
+                "api-gateway:8080",
+                &[("sw8", &sw8_edge)],
+                "",
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"order_id":"ORD-90421","payment":"paid","shipping":"scheduled"}"#,
+            ),
+            31,
+            false,
+        ),
+    ];
+    b.http_keepalive_flow(
         gw_node,
         edge_ip,
         gw_ip,
         43001,
         8080,
         240,
-        215,
-        edge_order_req.as_bytes(),
-        edge_order_resp.as_bytes(),
+        &edge_order_exchanges,
         nginx,
-        false,
-        false,
+        FlowClose::Fin,
     );
 
     // Dual-vantage transit hop captured on BOTH gw-01 (true time) and order-01 (+12ms clock skew)
@@ -318,15 +512,21 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
         false,
     );
 
-    // order-svc -> MySQL (INSERT order, 18ms)
-    b.mysql_flow(
+    // order-svc -> MySQL (3-statement transaction: BEGIN / INSERT / COMMIT)
+    b.mysql_tx_flow(
         order_node,
         order_ip,
         mysql_ip,
         43101,
         266,
-        18,
-        "INSERT INTO orders (id, sku, qty, status) VALUES ('ORD-90421', 'sku-42', 2, 'pending') /*traceparent='00-4bf92f3577b34da6a3ce929d0e0e4701-00f067aa0ba90211-01'*/",
+        &[
+            ("BEGIN", 2),
+            (
+                "INSERT INTO orders (id, sku, qty, status) VALUES ('ORD-90421', 'sku-42', 2, 'pending') /*traceparent='00-4bf92f3577b34da6a3ce929d0e0e4701-00f067aa0ba90211-01'*/",
+                18,
+            ),
+            ("COMMIT", 4),
+        ],
         java_order.clone(),
     );
 
@@ -355,17 +555,36 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
         false,
     );
 
-    // payment-svc -> Redis idempotency check (2ms)
-    b.redis_flow(
+    // payment-svc -> Redis idempotency check + TTL + ledger lock
+    b.tcp_keepalive_exchanges(
         pay_node,
         payment_ip,
         redis_ip,
         43102,
+        6379,
         288,
-        2,
-        b"*3\r\n$5\r\nSETNX\r\n$13\r\nidem:pay-7710\r\n$1\r\n1\r\n",
-        b":1\r\n",
+        &[
+            (
+                b"*3\r\n$5\r\nSETNX\r\n$13\r\nidem:pay-7710\r\n$1\r\n1\r\n".as_slice(),
+                b":1\r\n".as_slice(),
+                2,
+                false,
+            ),
+            (
+                b"*3\r\n$6\r\nEXPIRE\r\n$13\r\nidem:pay-7710\r\n$3\r\n300\r\n".as_slice(),
+                b":1\r\n".as_slice(),
+                2,
+                false,
+            ),
+            (
+                b"*2\r\n$3\r\nGET\r\n$14\r\nrate:acme:card\r\n".as_slice(),
+                b"$2\r\n14\r\n".as_slice(),
+                3,
+                false,
+            ),
+        ],
         java_pay.clone(),
+        FlowClose::KeepOpen,
     );
 
     // order-svc -> inventory-svc (142ms amber latency)
@@ -420,12 +639,7 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
         "POST /v1/events/reserved HTTP/1.1\r\nHost: notify-svc:8080\r\nContent-Type: application/json\r\nsw8: {sw8_inv_notify}\r\nContent-Length: {}\r\n\r\n{notify_body}",
         notify_body.len()
     );
-    let notify_resp = concat!(
-        "HTTP/1.1 202 Accepted\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Length: 15\r\n\r\n",
-        r#"{"queued":true}"#
-    );
+    let notify_resp = http_resp("202 Accepted", r#"{"queued":true}"#);
     b.http_flow(
         inv_node,
         inventory_ip,
@@ -435,7 +649,40 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
         336,
         14,
         notify_req.as_bytes(),
-        notify_resp.as_bytes(),
+        &notify_resp,
+        None,
+        false,
+        false,
+    );
+
+    // inventory-svc -> shipping-svc (dispatch label creation)
+    let sw8_inv_ship = encode_sw8(
+        sw8_trace_id,
+        "seg-inv-01",
+        5,
+        "inventory-svc",
+        "inventory-01",
+        "/v1/shipments",
+        "shipping-svc:8080",
+    );
+    let ship_req = http_req(
+        "POST",
+        "/v1/shipments",
+        "shipping-svc:8080",
+        &[("Content-Type", "application/json"), ("sw8", &sw8_inv_ship)],
+        r#"{"order_id":"ORD-90421","warehouse":"cn-west-2","carrier":"sf-express"}"#,
+    );
+    let ship_resp = http_resp("201 Created", r#"{"waybill":"SF202612290042","eta_days":2}"#);
+    b.http_flow(
+        inv_node,
+        inventory_ip,
+        shipping_ip,
+        43106,
+        8080,
+        345,
+        36,
+        &ship_req,
+        &ship_resp,
         None,
         false,
         false,
@@ -460,28 +707,93 @@ pub fn build_demo_topology_packets() -> Vec<RawPacket> {
     //    with slow MySQL + TCP retransmission on payment-svc
     // ------------------------------------------------------------------
     let w3c_tid = "4bf92f3577b34da6a3ce929d0e0e4736";
-    let co_edge_req = format!(
-        "POST /api/v1/checkout HTTP/1.1\r\nHost: checkout-svc:8080\r\nContent-Type: application/json\r\nbaggage: caller.service=api-gateway\r\ntraceparent: 00-{w3c_tid}-00f067aa0ba902b7-01\r\nContent-Length: 43\r\n\r\n{{\"cart_id\":\"CART-8812\",\"method\":\"card_vip\"}}"
-    );
-    let co_edge_resp = concat!(
-        "HTTP/1.1 500 Internal Server Error\r\n",
-        "Content-Type: application/json\r\n",
-        "Content-Length: 65\r\n\r\n",
-        r#"{"error":"payment_upstream_failed","code":"UPSTREAM_BAD_GATEWAY"}"#
-    );
-    b.http_flow(
+    let co_exchanges = [
+        (
+            http_req(
+                "GET",
+                "/api/v1/carts/CART-8812",
+                "checkout-svc:8080",
+                &[
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{w3c_tid}-00f067aa0ba902b5-01")),
+                ],
+                "",
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"cart_id":"CART-8812","items":3,"amount_cny":199900}"#,
+            ),
+            16,
+            false,
+        ),
+        (
+            http_req(
+                "POST",
+                "/api/v1/carts/CART-8812/quote",
+                "checkout-svc:8080",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{w3c_tid}-00f067aa0ba902b6-01")),
+                ],
+                r#"{"coupon":"WINTER10","region":"cn-west"}"#,
+            ),
+            http_resp(
+                "200 OK",
+                r#"{"payable_cny":179910,"tax_cny":0,"quote_id":"Q-4410"}"#,
+            ),
+            134, // amber latency
+            false,
+        ),
+        (
+            http_req(
+                "POST",
+                "/api/v1/checkout",
+                "checkout-svc:8080",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{w3c_tid}-00f067aa0ba902b7-01")),
+                ],
+                r#"{"cart_id":"CART-8812","method":"card_vip"}"#,
+            ),
+            http_resp(
+                "500 Internal Server Error",
+                r#"{"error":"payment_upstream_failed","code":"UPSTREAM_BAD_GATEWAY"}"#,
+            ),
+            642, // red slow error
+            true, // TCP retransmission
+        ),
+        (
+            http_req(
+                "POST",
+                "/api/v1/checkout/retry",
+                "checkout-svc:8080",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("baggage", "caller.service=api-gateway"),
+                    ("traceparent", &format!("00-{w3c_tid}-00f067aa0ba902ba-01")),
+                ],
+                r#"{"cart_id":"CART-8812","attempt":2}"#,
+            ),
+            http_resp(
+                "503 Service Unavailable",
+                r#"{"error":"circuit_breaker_open","retry_after_s":15}"#,
+            ),
+            512, // red error
+            false,
+        ),
+    ];
+    b.http_keepalive_flow(
         gw_node,
         gw_ip,
         checkout_ip,
         44001,
         8080,
         520,
-        642,
-        co_edge_req.as_bytes(),
-        co_edge_resp.as_bytes(),
+        &co_exchanges,
         java_gw,
-        false,
-        false,
+        FlowClose::Rst,
     );
 
     let pay_err_req = format!(
@@ -531,6 +843,40 @@ fn proc_info(pid: u32, name: &str) -> Option<ProcessInfo> {
         name: name.to_string(),
         exe_path: None,
     })
+}
+
+fn http_req(
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Vec<u8> {
+    let mut s = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    for (k, v) in headers {
+        s.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        s.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    s.push_str("\r\n");
+    s.push_str(body);
+    s.into_bytes()
+}
+
+fn http_resp(status: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+#[derive(Clone, Copy)]
+enum FlowClose {
+    KeepOpen,
+    Fin,
+    Rst,
 }
 
 struct Builder {
@@ -600,6 +946,250 @@ impl Builder {
             iface: Some("eth0".to_string()),
             capture_node: Some(node.to_string()),
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_keepalive_exchanges(
+        &mut self,
+        node: &str,
+        client: [u8; 4],
+        server: [u8; 4],
+        sport: u16,
+        dport: u16,
+        start_ms: u64,
+        exchanges: &[(&[u8], &[u8], u64, bool)],
+        process: Option<ProcessInfo>,
+        close: FlowClose,
+    ) {
+        self.tcp(
+            node,
+            start_ms,
+            client,
+            server,
+            sport,
+            dport,
+            1,
+            0,
+            TcpFlags::SYN,
+            &[],
+            process,
+        );
+        self.tcp(
+            node,
+            start_ms + 2,
+            server,
+            client,
+            dport,
+            sport,
+            1000,
+            2,
+            TcpFlags::SYN | TcpFlags::ACK,
+            &[],
+            None,
+        );
+        self.tcp(
+            node,
+            start_ms + 3,
+            client,
+            server,
+            sport,
+            dport,
+            2,
+            1001,
+            TcpFlags::ACK,
+            &[],
+            None,
+        );
+
+        let mut t = start_ms + 4;
+        let mut cseq = 2u32;
+        let mut sseq = 1001u32;
+
+        for (req, resp, latency_ms, with_retrans) in exchanges {
+            self.tcp(
+                node,
+                t,
+                client,
+                server,
+                sport,
+                dport,
+                cseq,
+                sseq,
+                TcpFlags::PSH | TcpFlags::ACK,
+                req,
+                None,
+            );
+            if *with_retrans {
+                self.tcp(
+                    node,
+                    t + (*latency_ms / 4).max(18).min(120),
+                    client,
+                    server,
+                    sport,
+                    dport,
+                    cseq,
+                    sseq,
+                    TcpFlags::PSH | TcpFlags::ACK,
+                    req,
+                    None,
+                );
+            }
+            cseq = cseq.wrapping_add(req.len() as u32);
+            t += *latency_ms;
+            self.tcp(
+                node,
+                t,
+                server,
+                client,
+                dport,
+                sport,
+                sseq,
+                cseq,
+                TcpFlags::PSH | TcpFlags::ACK,
+                resp,
+                None,
+            );
+            sseq = sseq.wrapping_add(resp.len() as u32);
+            t += 1;
+            self.tcp(
+                node,
+                t,
+                client,
+                server,
+                sport,
+                dport,
+                cseq,
+                sseq,
+                TcpFlags::ACK,
+                &[],
+                None,
+            );
+            t += 4;
+        }
+
+        match close {
+            FlowClose::KeepOpen => {}
+            FlowClose::Fin => {
+                self.tcp(
+                    node,
+                    t,
+                    client,
+                    server,
+                    sport,
+                    dport,
+                    cseq,
+                    sseq,
+                    TcpFlags::FIN | TcpFlags::ACK,
+                    &[],
+                    None,
+                );
+                self.tcp(
+                    node,
+                    t + 1,
+                    server,
+                    client,
+                    dport,
+                    sport,
+                    sseq,
+                    cseq + 1,
+                    TcpFlags::FIN | TcpFlags::ACK,
+                    &[],
+                    None,
+                );
+                self.tcp(
+                    node,
+                    t + 2,
+                    client,
+                    server,
+                    sport,
+                    dport,
+                    cseq + 1,
+                    sseq + 1,
+                    TcpFlags::ACK,
+                    &[],
+                    None,
+                );
+            }
+            FlowClose::Rst => {
+                self.tcp(
+                    node,
+                    t,
+                    server,
+                    client,
+                    dport,
+                    sport,
+                    sseq,
+                    cseq,
+                    TcpFlags::RST | TcpFlags::ACK,
+                    &[],
+                    None,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn http_keepalive_flow(
+        &mut self,
+        node: &str,
+        client: [u8; 4],
+        server: [u8; 4],
+        sport: u16,
+        dport: u16,
+        start_ms: u64,
+        exchanges: &[(Vec<u8>, Vec<u8>, u64, bool)],
+        process: Option<ProcessInfo>,
+        close: FlowClose,
+    ) {
+        let refs: Vec<(&[u8], &[u8], u64, bool)> = exchanges
+            .iter()
+            .map(|(q, r, l, rt)| (q.as_slice(), r.as_slice(), *l, *rt))
+            .collect();
+        self.tcp_keepalive_exchanges(
+            node, client, server, sport, dport, start_ms, &refs, process, close,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mysql_tx_flow(
+        &mut self,
+        node: &str,
+        client: [u8; 4],
+        server: [u8; 4],
+        sport: u16,
+        start_ms: u64,
+        statements: &[(&str, u64)],
+        process: Option<ProcessInfo>,
+    ) {
+        let ok = [7u8, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+        let mut reqs = Vec::with_capacity(statements.len());
+        for (sql, _) in statements {
+            let mut req = Vec::with_capacity(5 + sql.len());
+            let len = (1 + sql.len()) as u32;
+            req.push((len & 0xff) as u8);
+            req.push(((len >> 8) & 0xff) as u8);
+            req.push(((len >> 16) & 0xff) as u8);
+            req.push(0);
+            req.push(0x03);
+            req.extend_from_slice(sql.as_bytes());
+            reqs.push(req);
+        }
+        let refs: Vec<(&[u8], &[u8], u64, bool)> = reqs
+            .iter()
+            .zip(statements.iter())
+            .map(|(q, (_, lat))| (q.as_slice(), ok.as_slice(), *lat, false))
+            .collect();
+        self.tcp_keepalive_exchanges(
+            node,
+            client,
+            server,
+            sport,
+            3306,
+            start_ms,
+            &refs,
+            process,
+            FlowClose::KeepOpen,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,25 +1319,6 @@ impl Builder {
                 None,
             );
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn redis_flow(
-        &mut self,
-        node: &str,
-        client: [u8; 4],
-        server: [u8; 4],
-        sport: u16,
-        start_ms: u64,
-        latency_ms: u64,
-        cmd: &[u8],
-        resp: &[u8],
-        process: Option<ProcessInfo>,
-    ) {
-        self.http_flow(
-            node, client, server, sport, 6379, start_ms, latency_ms, cmd, resp, process, false,
-            false,
-        );
     }
 
     #[allow(clippy::too_many_arguments)]
