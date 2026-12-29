@@ -10227,22 +10227,13 @@ impl WirefinApp {
         v_flex()
             .gap_4()
             .child(
-                v_flex().gap(px(3.)).child(
-                    div()
-                        .text_size(tokens::FONT_SUBHEAD)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.fg)
-                        .child(self.t("view.theme.heading")),
-                ),
-            )
-            .child(
                 v_flex()
                     .gap_2()
                     .child(
                         div()
-                            .text_size(tokens::FONT_COMPACT)
+                            .text_size(tokens::FONT_SUBHEAD)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.muted)
+                            .text_color(pal.fg)
                             .child(self.t("view.theme.heading")),
                     )
                     .child(
@@ -23968,23 +23959,71 @@ impl WirefinApp {
                                                     .child("eBPF"),
                                             )
                                         })
+                                        .when(is_slot_probing, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(pal.blue)
+                                                    .child(self.t("ssh.state.probing")),
+                                            )
+                                        })
                                         .when(
                                             live_verified && !live_has_err && !is_slot_probing,
                                             |el| {
-                                                el.child(wf_icon_colored(
-                                                    IconName::Check,
-                                                    px(10.),
-                                                    ok,
-                                                ))
+                                                el.child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .gap(px(2.))
+                                                        .items_center()
+                                                        .child(wf_icon_colored(
+                                                            IconName::Check,
+                                                            px(10.),
+                                                            ok,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(tokens::FONT_MICRO)
+                                                                .text_color(ok)
+                                                                .child(self.t("ssh.state.ready")),
+                                                        ),
+                                                )
                                             },
                                         )
                                         .when(live_has_err && !is_slot_probing, |el| {
-                                            el.child(wf_icon_colored(
-                                                IconName::CircleAlert,
-                                                px(10.),
-                                                pal.red,
-                                            ))
-                                        }),
+                                            el.child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap(px(2.))
+                                                    .items_center()
+                                                    .child(wf_icon_colored(
+                                                        IconName::CircleAlert,
+                                                        px(10.),
+                                                        pal.red,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(tokens::FONT_MICRO)
+                                                            .text_color(pal.red)
+                                                            .child(self.t("ssh.state.error")),
+                                                    ),
+                                            )
+                                        })
+                                        .when(
+                                            !live_verified
+                                                && !live_has_err
+                                                && !is_slot_probing
+                                                && has_host,
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(tokens::FONT_MICRO)
+                                                        .text_color(pal.muted)
+                                                        .child(self.t("ssh.state.unverified")),
+                                                )
+                                            },
+                                        ),
                                 ),
                         )
                         .child(
@@ -24078,17 +24117,6 @@ impl WirefinApp {
                             )
                             .child(remote_list),
                     ),
-            )
-            .child(
-                div()
-                    .px(tokens::SPACE_3)
-                    .py(tokens::SPACE_2)
-                    .border_t_1()
-                    .border_color(border)
-                    .text_size(tokens::FONT_MICRO)
-                    .text_color(muted)
-                    .whitespace_normal()
-                    .child(self.t("capture.sidebar_hint")),
             );
 
         // ---- Right Editor Pane A: Local Capture Configuration ----

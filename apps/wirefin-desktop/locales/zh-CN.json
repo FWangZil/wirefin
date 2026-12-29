@@ -73,7 +73,7 @@
   "detail.col_delta": "间隔 Δt",
 
   "welcome.title": "拖入抓包文件，或开始实时抓包",
-  "welcome.subtitle": "支持拖入 .pcap / .pcapng / .cap，或配置本机与多台远程服务器联合抓包",
+  "welcome.subtitle": "拖入 .pcap / .pcapng / .cap，或启动本地与多机抓包",
   "welcome.start_capture_prefix": "开始抓包 (",
   "welcome.open_file": "打开抓包文件…",
   "welcome.remote_ssh": "远程 SSH 抓包…",
@@ -81,7 +81,7 @@
   "welcome.multi.title": "多通道联合抓包",
   "welcome.multi.badge": "本机 + SSH",
   "welcome.multi.action": "配置多通道 →",
-  "welcome.multi.desc": "在同一会话中同时抓取本机网卡与多台远程服务器，自动关联跨节点 Trace 与调用拓扑",
+  "welcome.multi.desc": "本机与多台 SSH 主机联合抓包，关联跨节点 Trace 与拓扑",
   "welcome.quick_ifaces": "快速选择网卡",
   "welcome.all_ifaces": "全部网卡与权限…",
   "welcome.click_capture": "点击抓包 →",
@@ -122,9 +122,7 @@
   "settings.tab.update": "关于",
 
   "view.theme.heading": "外观主题",
-  "view.theme.desc": "选择固定深浅色，或自动跟随桌面系统外观切换。",
   "view.theme.system": "跟随系统",
-  "view.theme.system_desc": "自动跟随操作系统深色 / 浅色模式",
   "view.theme.dark": "深色炭灰",
   "view.theme.light": "浅色亮白",
   "view.theme.status_system_dark": "外观主题已设为跟随系统（当前：深色）",
@@ -142,7 +140,6 @@
   "view.layer_fields.status_expanded": "协议分层次要字段已设为默认展开",
 
   "lang.title": "语言",
-  "lang.desc": "选择 Wirefin 桌面端界面显示语言，或自动跟随操作系统语言。",
   "lang.auto.title": "跟随系统",
   "lang.auto.desc_prefix": "自动跟随操作系统语言 · 当前识别：",
   "lang.zh_cn.title": "简体中文",
@@ -153,7 +150,6 @@
   "lang.status.auto_en": "Language set to follow system (active: English)",
   "lang.status.zh": "界面语言已切换为简体中文",
   "lang.status.en": "Interface language switched to English (en-US)",
-  "lang.open_source_note": "面向 GitHub 开源：新增语言只需复制 apps/wirefin-desktop/locales/en-US.json 翻译并提交 PR，缺失词条将自动回退至 English。",
 
   "update.btn_available": "更新",
   "update.btn_downloading": "下载中",
@@ -341,8 +337,6 @@
   "trace.back_list": "返回全部 Trace",
   "trace.copy_id": "复制 Trace ID",
   "trace.filter_by": "按此 Trace 过滤",
-  "trace.click_span_hint": "点击任意 Span 直达对应会话",
-  "trace.click_row_hint": "点击任意 Trace 展开跨流调用瀑布与网络诊断",
   "trace.col.span": "调用链路 / 协议",
   "trace.col.status": "状态",
   "trace.col.network": "网络诊断",
@@ -505,7 +499,6 @@
   "capture.add_remote": "添加",
   "capture.remote_empty": "点击添加远程 SSH 主机",
   "capture.remote_untitled": "新远程主机（待填写）",
-  "capture.sidebar_hint": "勾选多个通道即可在同一次会话中同时抓取本机与多台服务器流量。",
   "capture.quick_single_tip": "仅抓取此网卡",
   "capture.local_ready": "本机抓包权限已就绪",
   "capture.footer.none_selected": "未勾选通道，将默认启动当前编辑项",
@@ -527,5 +520,9 @@
   "topo.scope.nodes_count": "{n} 节点",
   "topo.scope.nodes_header": "按采集节点多选",
   "topo.scope.clear_nodes": "清空",
-  "topo.trace.view_graph": "查看此 Trace 拓扑"
+  "topo.trace.view_graph": "查看此 Trace 拓扑",
+  "ssh.state.probing": "验证中",
+  "ssh.state.error": "异常",
+  "ssh.state.ready": "已就绪",
+  "ssh.state.unverified": "待验证"
 }

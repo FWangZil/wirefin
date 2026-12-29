@@ -105,7 +105,7 @@ pub fn segmented_item(
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
-            FontWeight::MEDIUM
+            FontWeight::NORMAL
         })
         .bg(if active { pal.surface } else { pal.transparent })
         .text_color(if active { pal.fg } else { pal.muted })
@@ -191,7 +191,7 @@ pub fn action_btn_ghost(
         .rounded(tokens::RADIUS_MD)
         .cursor_pointer()
         .text_size(tokens::FONT_COMPACT)
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::NORMAL)
         .text_color(pal.muted)
         .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
         .child(label.into())

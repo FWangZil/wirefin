@@ -73,7 +73,7 @@
   "detail.col_delta": "Delta Δt",
 
   "welcome.title": "Drop a capture file, or start live capture",
-  "welcome.subtitle": "Drop .pcap / .pcapng / .cap files, or capture local and multi-host traffic",
+  "welcome.subtitle": "Drop .pcap / .pcapng / .cap, or start local / multi-host capture",
   "welcome.start_capture_prefix": "Start Capture (",
   "welcome.open_file": "Open Capture File…",
   "welcome.remote_ssh": "Remote SSH Capture…",
@@ -81,7 +81,7 @@
   "welcome.multi.title": "Multi-Channel Capture",
   "welcome.multi.badge": "Local + SSH",
   "welcome.multi.action": "Configure →",
-  "welcome.multi.desc": "Capture your local NIC and multiple remote SSH servers together for unified Trace & topology analysis",
+  "welcome.multi.desc": "Combined local & SSH capture with cross-node Trace & topology",
   "welcome.quick_ifaces": "Quick Select Interface",
   "welcome.all_ifaces": "All Interfaces & Permissions…",
   "welcome.click_capture": "Capture →",
@@ -122,9 +122,7 @@
   "settings.tab.update": "About",
 
   "view.theme.heading": "Appearance",
-  "view.theme.desc": "Choose a fixed theme or automatically follow your desktop dark/light mode.",
   "view.theme.system": "Follow System",
-  "view.theme.system_desc": "Automatically sync with OS dark / light appearance",
   "view.theme.dark": "Dark Charcoal",
   "view.theme.light": "Light",
   "view.theme.status_system_dark": "Theme set to follow system (current: Dark)",
@@ -142,7 +140,6 @@
   "view.layer_fields.status_expanded": "Secondary protocol layer fields set to expanded by default",
 
   "lang.title": "Language",
-  "lang.desc": "Choose the Wirefin interface language or automatically follow your OS language.",
   "lang.auto.title": "Follow System",
   "lang.auto.desc_prefix": "Follow OS language automatically · Detected: ",
   "lang.zh_cn.title": "简体中文",
@@ -153,7 +150,6 @@
   "lang.status.auto_en": "Language set to follow system (active: English)",
   "lang.status.zh": "界面语言已切换为简体中文",
   "lang.status.en": "Interface language switched to English (en-US)",
-  "lang.open_source_note": "Open-source ready: to add a language, copy apps/wirefin-desktop/locales/en-US.json, translate, and submit a PR. Missing keys automatically fall back to English.",
 
   "update.btn_available": "Update",
   "update.btn_downloading": "Downloading",
@@ -341,8 +337,6 @@
   "trace.back_list": "All Traces",
   "trace.copy_id": "Copy Trace ID",
   "trace.filter_by": "Filter Flows",
-  "trace.click_span_hint": "Click any span row to jump directly to its flow",
-  "trace.click_row_hint": "Click any trace to open its cross-flow waterfall & network diagnostics",
   "trace.col.span": "Span Hierarchy / Protocol",
   "trace.col.status": "Status",
   "trace.col.network": "Network Overlay",
@@ -505,7 +499,6 @@
   "capture.add_remote": "Add",
   "capture.remote_empty": "Click to add a remote SSH host",
   "capture.remote_untitled": "New remote host",
-  "capture.sidebar_hint": "Check multiple channels to capture local and remote servers together in one session.",
   "capture.quick_single_tip": "Capture this interface only",
   "capture.local_ready": "Local capture permission ready",
   "capture.footer.none_selected": "No channels checked — will start current editor",
@@ -527,5 +520,9 @@
   "topo.scope.nodes_count": "{n} nodes",
   "topo.scope.nodes_header": "Capture Nodes (Multi)",
   "topo.scope.clear_nodes": "Clear",
-  "topo.trace.view_graph": "View Trace Topology"
+  "topo.trace.view_graph": "View Trace Topology",
+  "ssh.state.probing": "Checking",
+  "ssh.state.error": "Error",
+  "ssh.state.ready": "Ready",
+  "ssh.state.unverified": "Unverified"
 }

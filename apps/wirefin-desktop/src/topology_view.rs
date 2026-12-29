@@ -1728,10 +1728,40 @@ impl WirefinApp {
                                                                 .border_color(pal.red_bd)
                                                                 .font_family(mono.clone())
                                                                 .text_size(tokens::FONT_MICRO)
-                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .font_weight(FontWeight::MEDIUM)
                                                                 .text_color(pal.red)
                                                                 .child(SharedString::from(err_lbl)),
                                                         )
+                                                    },
+                                                )
+                                                // Non-color-only state dual-encoding when compact zoom hides the text chip.
+                                                .when(
+                                                    node.error_count > 0
+                                                        && !show_err_chip
+                                                        && card_w >= 86.0,
+                                                    |row| {
+                                                        row.child(div().flex_shrink_0().child(
+                                                            wf_icon_colored(
+                                                                IconName::TriangleAlert,
+                                                                px(10.),
+                                                                pal.red,
+                                                            ),
+                                                        ))
+                                                    },
+                                                )
+                                                .when(
+                                                    node.error_count == 0
+                                                        && node.warn_count > 0
+                                                        && !show_err_chip
+                                                        && card_w >= 112.0,
+                                                    |row| {
+                                                        row.child(div().flex_shrink_0().child(
+                                                            wf_icon_colored(
+                                                                IconName::TriangleAlert,
+                                                                px(10.),
+                                                                pal.amber,
+                                                            ),
+                                                        ))
                                                     },
                                                 ),
                                         )
@@ -3072,11 +3102,9 @@ impl WirefinApp {
                     .justify_between()
                     .rounded(tokens::RADIUS_SM)
                     .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
                     .when(sample_fid.is_some(), |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.border_color(col))
+                            .hover(|s| s.bg(pal.surface_hover))
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 if let Some(fid) = sample_fid {
                                     this.topology_open = false;
@@ -3141,8 +3169,6 @@ impl WirefinApp {
                 .p(tokens::SPACE_2)
                 .gap(tokens::SPACE_0_5)
                 .rounded(tokens::RADIUS_MD)
-                .border_1()
-                .border_color(pal.border)
                 .bg(pal.surface)
                 .child(
                     div()
@@ -3346,8 +3372,6 @@ impl WirefinApp {
                         .items_center()
                         .justify_between()
                         .rounded(tokens::RADIUS_SM)
-                        .border_1()
-                        .border_color(pal.border)
                         .bg(pal.surface)
                         .child(
                             div()
@@ -3577,8 +3601,6 @@ impl WirefinApp {
                         .flex_1()
                         .p(tokens::SPACE_2)
                         .rounded(tokens::RADIUS_MD)
-                        .border_1()
-                        .border_color(pal.border)
                         .bg(pal.surface)
                         .child(
                             div()
@@ -3603,8 +3625,6 @@ impl WirefinApp {
                         .flex_1()
                         .p(tokens::SPACE_2)
                         .rounded(tokens::RADIUS_MD)
-                        .border_1()
-                        .border_color(pal.border)
                         .bg(pal.surface)
                         .child(
                             div()
@@ -3637,8 +3657,6 @@ impl WirefinApp {
                         .items_center()
                         .justify_between()
                         .rounded(tokens::RADIUS_SM)
-                        .border_1()
-                        .border_color(pal.border)
                         .bg(pal.surface)
                         .child(
                             div()
