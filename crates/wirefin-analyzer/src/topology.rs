@@ -12,14 +12,14 @@ use wirefin_protocol::{
     extract_otlp_service_names, is_otlp_export_target, reassemble_flow_streams,
 };
 
-const NODE_W: f32 = 200.0;
-const NODE_H: f32 = 74.0;
-const COL_GAP: f32 = 140.0;
-const ROW_GAP: f32 = 44.0;
+const NODE_W: f32 = 216.0;
+const NODE_H: f32 = 68.0;
+const COL_GAP: f32 = 180.0;
+const ROW_GAP: f32 = 34.0;
 const PAD_X: f32 = 64.0;
 const PAD_Y: f32 = 56.0;
 const GROUP_PAD: f32 = 24.0;
-const GROUP_HEADER_H: f32 = 32.0;
+const GROUP_HEADER_H: f32 = 42.0;
 
 const COLLAPSED_NODE_ID: &str = "__collapsed__";
 
@@ -1370,7 +1370,7 @@ fn assign_layered_layout(
             lane_keys.push(None);
         }
 
-        let lane_gap = GROUP_PAD * 2.0 + 24.0;
+        let lane_gap = GROUP_PAD * 2.0 + 48.0;
         let mut cur_y = PAD_Y;
         let mut laid_out_any = false;
 

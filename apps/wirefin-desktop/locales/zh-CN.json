@@ -472,6 +472,8 @@
   "topo.scope.trace": "当前 Trace",
   "topo.btn.reset": "重置",
   "topo.btn.copy_mermaid": "复制 Mermaid",
+  "topo.btn.maximize": "最大化拓扑窗口",
+  "topo.btn.restore": "还原默认大小",
   "topo.empty.title": "当前筛选条件下没有可展示的调用关系",
   "topo.empty.hint": "尝试关闭「仅异常」、开启「含 DNS」或切换粒度视图",
   "topo.unit.nodes": "节点",

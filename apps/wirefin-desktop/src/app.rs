@@ -29689,7 +29689,8 @@ impl Render for WirefinApp {
         self.reconcile_selection();
         self.ensure_current_flow_deep_cached();
         self.ensure_trace_modal_cached();
-        self.ensure_topology_modal_cached();
+        let vp = window.viewport_size();
+        self.ensure_topology_modal_cached(f32::from(vp.width), f32::from(vp.height));
         let menu_state = self.current_menu_state();
         self.sync_native_menus_if_needed(cx);
 
@@ -29811,7 +29812,7 @@ impl Render for WirefinApp {
                 this.child(self.render_trace_waterfall_modal(cx))
             })
             .when(self.topology_open, |this| {
-                this.child(self.render_topology_modal(cx))
+                this.child(self.render_topology_modal(window, cx))
             })
             .when_some(self.trace_ctx_menu.as_ref(), |this, menu| {
                 this.child(self.render_trace_ctx_menu(menu, window, cx))

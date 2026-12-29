@@ -472,6 +472,8 @@
   "topo.scope.trace": "Trace",
   "topo.btn.reset": "Reset",
   "topo.btn.copy_mermaid": "Copy Mermaid",
+  "topo.btn.maximize": "Maximize Topology Window",
+  "topo.btn.restore": "Restore Default Size",
   "topo.empty.title": "No call edges match the current topology filters",
   "topo.empty.hint": "Try disabling 'Anomalies', enabling 'DNS', or switching granularity",
   "topo.unit.nodes": "nodes",
