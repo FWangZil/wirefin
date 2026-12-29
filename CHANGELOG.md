@@ -5,6 +5,22 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.12] - 2026-12-29
+
+### Fixes / 问题修复
+- **修复 SSH 加密流量被误识别为 HTTP/2（Fix SSH Streams Misclassified as HTTP/2）**：
+  - 加固 RFC 7540 HTTP/2 帧头校验（`validate_http2_frame`）：严格检查各帧类型 `flags` 掩码、`SETTINGS` 标识符范围（`1..=6 | 8 | 9`）、`WINDOW_UPDATE` 增量及 `PADDED`/`PRIORITY`/`PUSH_PROMISE`/`GOAWAY` 长度与保留位。
+  - 新增 `looks_like_http2_packet` 供逐包启发式探测使用，拒绝无 Preface 的孤立模糊帧（避免 OpenSSH `aes-gcm@openssh.com` 等明文 4 字节长度包头撞车 `FRAME_DATA` 产生虚假 `HTTP` 徽章与 `N reqs`）。
+  - 新增 `looks_like_ssh_banner`（识别 `SSH-2.0-` / `SSH-1.99-` / `SSH-1.5-`）：`EnterpriseTcpL7Dissector` 与 `dissect_protocol_streams` 自动跳过端口 `22` 与 SSH 横幅会话的猜测性明文二进制 L7 探测，会话引擎对端口 `22` 或含 SSH 横幅的 TCP 流（覆盖 `2222` 等自定义端口）锁定为 `TCP` 并禁止生成 `HttpExchange` 阶段。
+- **修复欢迎页英文按钮溢出卡片边框（Fix Welcome Screen English Button Overflow）**：
+  - 将欢迎页容器宽由 `580px` 放宽至 `680px` 并调整按钮间距为 `8px`；为按钮行补齐 `.w_full().min_w_0()`、为按钮补齐 `.flex_shrink_0()` / `.whitespace_nowrap()` 并对网卡名标签加 `.truncate()`，窄窗或长网卡名下不再冲出圆角边框。
+
+### Docs & Samples / 文档与示例
+- **全面更新中英文 `README` 至 `v0.1.11+` 能力矩阵**：修正 MCP 工具数为 `19`（含 `get_service_topology`），更新 `wirefin topology` CLI 与 `⌘⇧N` 快捷键说明，将凭据存储声明校准为真实 `ssh_vault.enc`（`HKDF-SHA256 + AES-256-GCM`、`0600` 权限），并替换为最新工作台首图与多节点混合拓扑图。
+- **新增脱敏多节点微服务演示样本（`fixtures/demo-topology.pcapng`）**：通过 `wirefin gen-fixture --topology` 确定性生成（`10.10.x.x` RFC 1918 地址、4 个采集节点、17 服务节点 / 19 链路、Keep-Alive 多请求、MySQL 事务、Redis 流水线、Kafka RecordBatch v2、双端时钟偏移及 `sw8` / W3C 分布式 Trace）。
+
+---
+
 ## [v0.1.11] - 2026-12-29
 
 ### Features / 新增功能
