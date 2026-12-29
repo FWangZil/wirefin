@@ -13,6 +13,7 @@ mod i18n;
 mod layout_tree;
 mod settings;
 mod sm2_decrypt;
+mod ssh_vault;
 mod sslkeylog;
 mod stats;
 mod tcp_trend;

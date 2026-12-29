@@ -13,7 +13,7 @@ use wirefin_core::CoreError;
 
 use crate::remote::{
     RemoteCaptureConfig, RemoteExecTransport, RemotePrivilegeMode, SshRuntimeAuth, SshTargetConfig,
-    posix_shell_quote, validate_remote_iface,
+    posix_shell_quote, validate_and_parse_remote_ifaces,
 };
 
 /// Prefix emitted on remote `stderr` for live TLS keylog lines.
@@ -670,9 +670,15 @@ pub fn build_remote_ebpf_capture_command(
     engine_bin: &str,
     temp_cleanup_path: Option<&str>,
 ) -> Result<String, CoreError> {
-    let iface = validate_remote_iface(&config.iface)?;
+    let ifaces = validate_and_parse_remote_ifaces(&config.iface)?;
+    // `tcpdump` accepts only a single `-i`; `dumpcap` accepts repeated `-i` flags.
+    let tcpdump_iface_flag = format!("-i {}", posix_shell_quote(&ifaces[0]));
+    let dumpcap_iface_flags = ifaces
+        .iter()
+        .map(|iface| format!("-i {}", posix_shell_quote(iface)))
+        .collect::<Vec<_>>()
+        .join(" ");
     let target_proc = validate_target_proc(&config.ebpf_tls.target_proc)?;
-    let quoted_iface = posix_shell_quote(iface);
     let quoted_bpf = posix_shell_quote(config.bpf_filter.trim());
     let quoted_engine_bin = posix_shell_quote(engine_bin);
     let snaplen = config.snaplen.max(64);
@@ -681,6 +687,7 @@ pub fn build_remote_ebpf_capture_command(
         .max_packets
         .map(|n| format!(" -c {n}"))
         .unwrap_or_default();
+    let ssh_port = config.target.port.unwrap_or(22);
 
     let privilege_snippet = if has_sudo_password {
         // Read password ONCE from stdin, prime sudo timestamp, then clear WF_PW immediately.
@@ -699,7 +706,7 @@ else WF_SUDO=\"\"; fi"
     let filter_snippet = if config.exclude_ssh_session {
         format!(
             "WF_USER_BPF={quoted_bpf}; \
-WF_EXCL=\"\"; \
+WF_EXCL=\"not (tcp and port {ssh_port})\"; \
 if [ -n \"$SSH_CONNECTION\" ]; then \
 set -- $SSH_CONNECTION; \
 if [ \"$#\" -ge 4 ]; then \
@@ -787,20 +794,21 @@ if [ -z \"$WF_BIN\" ] && [ -x /usr/sbin/tcpdump ]; then WF_BIN=/usr/sbin/tcpdump
 if [ -z \"$WF_BIN\" ] && [ -x /sbin/tcpdump ]; then WF_BIN=/sbin/tcpdump; fi; \
 if [ -z \"$WF_BIN\" ]; then WF_BIN=$(command -v dumpcap 2>/dev/null || true); WF_TOOL=dumpcap; fi; \
 if [ -z \"$WF_BIN\" ]; then echo 'wirefin: neither tcpdump nor dumpcap found on remote host' >&2; exit 127; fi; \
+WF_NICE=\"\"; if command -v nice >/dev/null 2>&1; then WF_NICE=\"nice -n 10\"; fi; \
 {privilege_snippet}; \
 {filter_snippet}; \
 {ebpf_launch}; \
 if [ \"$WF_TOOL\" = \"tcpdump\" ]; then \
 if [ -n \"$WF_BPF\" ]; then \
-$WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} -i {quoted_iface} \"$WF_BPF\"; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} {tcpdump_iface_flag} \"$WF_BPF\"; \
 else \
-$WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} -i {quoted_iface}; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} {tcpdump_iface_flag}; \
 fi; \
 else \
 if [ -n \"$WF_BPF\" ]; then \
-$WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} -i {quoted_iface} -f \"$WF_BPF\"; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} {dumpcap_iface_flags} -f \"$WF_BPF\"; \
 else \
-$WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} -i {quoted_iface}; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} {dumpcap_iface_flags}; \
 fi; \
 fi; \
 WF_RC=$?; WF_CLEANUP; exit $WF_RC"
@@ -1005,6 +1013,8 @@ mod tests {
         assert!(cmd.contains("--format wirefin --stack auto --timeout 120 --comm 'nginx'"));
         assert!(cmd.contains("WF_EBPF_STATUS:started:wirefin-ebpf-shm"));
         assert!(cmd.contains("WF_TMP_BIN='/dev/shm/.wirefin-ebpf-test'"));
+        assert!(cmd.contains("nice -n 10"));
+        assert!(cmd.contains("not (tcp and port 22)"));
         assert!(!cmd.contains("exec $WF_SUDO"));
 
         cfg.ebpf_tls.stack = EbpfTlsStack::GoTls;

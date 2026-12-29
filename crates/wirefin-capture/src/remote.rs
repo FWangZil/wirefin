@@ -329,6 +329,97 @@ pub fn validate_remote_iface(iface: &str) -> Result<&str, CoreError> {
     Ok(iface)
 }
 
+/// Parses a comma-separated remote interface list, trims whitespace, deduplicates preserving order,
+/// and validates each entry with [`validate_remote_iface`].
+///
+/// - Returns `vec!["any"]` when empty (or when no valid interface names remain).
+/// - When `"any"` is listed alongside specific interfaces, keeps only the specific interfaces.
+pub fn parse_remote_iface_list(raw: &str) -> Vec<String> {
+    let mut specifics = Vec::new();
+    let mut saw_any = false;
+
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || validate_remote_iface(trimmed).is_err() {
+            continue;
+        }
+        if trimmed == "any" {
+            saw_any = true;
+            continue;
+        }
+        if !specifics
+            .iter()
+            .any(|existing: &String| existing == trimmed)
+        {
+            specifics.push(trimmed.to_string());
+        }
+    }
+
+    if !specifics.is_empty() {
+        specifics
+    } else if saw_any {
+        vec!["any".to_string()]
+    } else {
+        vec!["any".to_string()]
+    }
+}
+
+/// Strictly parses and validates a comma-separated remote interface list for shell command generation.
+pub(crate) fn validate_and_parse_remote_ifaces(raw: &str) -> Result<Vec<String>, CoreError> {
+    if raw.trim().is_empty() {
+        return Err(CoreError::Capture(
+            "invalid remote interface name length: ''".to_string(),
+        ));
+    }
+
+    let mut specifics = Vec::new();
+    let mut saw_any = false;
+
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid = validate_remote_iface(trimmed)?;
+        if valid == "any" {
+            saw_any = true;
+            continue;
+        }
+        if !specifics.iter().any(|existing: &String| existing == valid) {
+            specifics.push(valid.to_string());
+        }
+    }
+
+    if !specifics.is_empty() {
+        Ok(specifics)
+    } else if saw_any {
+        Ok(vec!["any".to_string()])
+    } else {
+        Err(CoreError::Capture(
+            "invalid remote interface name length: ''".to_string(),
+        ))
+    }
+}
+
+/// Filters out benign informational `tcpdump` / `dumpcap` stderr summary lines so only
+/// actionable error diagnostics remain when classifying an unexpected mid-capture EOF.
+pub(crate) fn filter_benign_capture_stderr(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !(lower.contains("listening on")
+                || lower.contains("packets captured")
+                || lower.contains("packets received by filter")
+                || lower.contains("packets dropped by kernel")
+                || lower.starts_with("capturing on "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Builds the fast, read-only POSIX `sh` probe script executed over `ssh -T`.
 pub fn build_remote_probe_command() -> String {
     [
@@ -688,14 +779,22 @@ pub fn build_remote_capture_command(
     config: &RemoteCaptureConfig,
     has_sudo_password: bool,
 ) -> Result<String, CoreError> {
-    let iface = validate_remote_iface(&config.iface)?;
-    let quoted_iface = posix_shell_quote(iface);
+    let ifaces = validate_and_parse_remote_ifaces(&config.iface)?;
+    // `tcpdump` accepts only a single `-i`; multi-interface workers are spawned at the desktop layer.
+    let tcpdump_iface_flag = format!("-i {}", posix_shell_quote(&ifaces[0]));
+    // `dumpcap` natively supports multiple `-i` flags.
+    let dumpcap_iface_flags = ifaces
+        .iter()
+        .map(|iface| format!("-i {}", posix_shell_quote(iface)))
+        .collect::<Vec<_>>()
+        .join(" ");
     let quoted_bpf = posix_shell_quote(config.bpf_filter.trim());
     let snaplen = config.snaplen.max(64);
     let count_flag = config
         .max_packets
         .map(|n| format!(" -c {n}"))
         .unwrap_or_default();
+    let ssh_port = config.target.port.unwrap_or(22);
 
     let privilege_snippet = match config.privilege_mode {
         RemotePrivilegeMode::Direct => "WF_SUDO=\"\"".to_string(),
@@ -725,7 +824,7 @@ else WF_SUDO=\"\"; fi",
     let filter_snippet = if config.exclude_ssh_session {
         format!(
             "WF_USER_BPF={quoted_bpf}; \
-WF_EXCL=\"\"; \
+WF_EXCL=\"not (tcp and port {ssh_port})\"; \
 if [ -n \"$SSH_CONNECTION\" ]; then \
 set -- $SSH_CONNECTION; \
 if [ \"$#\" -ge 4 ]; then \
@@ -751,19 +850,20 @@ if [ -z \"$WF_BIN\" ] && [ -x /usr/sbin/tcpdump ]; then WF_BIN=/usr/sbin/tcpdump
 if [ -z \"$WF_BIN\" ] && [ -x /sbin/tcpdump ]; then WF_BIN=/sbin/tcpdump; fi; \
 if [ -z \"$WF_BIN\" ]; then WF_BIN=$(command -v dumpcap 2>/dev/null || true); WF_TOOL=dumpcap; fi; \
 if [ -z \"$WF_BIN\" ]; then echo 'wirefin: neither tcpdump nor dumpcap found on remote host' >&2; exit 127; fi; \
+WF_NICE=\"\"; if command -v nice >/dev/null 2>&1; then WF_NICE=\"nice -n 10\"; fi; \
 {privilege_snippet}; \
 {filter_snippet}; \
 if [ \"$WF_TOOL\" = \"tcpdump\" ]; then \
 if [ -n \"$WF_BPF\" ]; then \
-exec $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} -i {quoted_iface} \"$WF_BPF\"; \
+exec $WF_NICE $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} {tcpdump_iface_flag} \"$WF_BPF\"; \
 else \
-exec $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} -i {quoted_iface}; \
+exec $WF_NICE $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} {tcpdump_iface_flag}; \
 fi; \
 else \
 if [ -n \"$WF_BPF\" ]; then \
-exec $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} -i {quoted_iface} -f \"$WF_BPF\"; \
+exec $WF_NICE $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} {dumpcap_iface_flags} -f \"$WF_BPF\"; \
 else \
-exec $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} -i {quoted_iface}; \
+exec $WF_NICE $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} {dumpcap_iface_flags}; \
 fi; \
 fi"
     );
@@ -1094,10 +1194,11 @@ impl PacketSource for RemotePacketSource {
                             if stop_flag.load(Ordering::SeqCst) {
                                 break;
                             }
-                            let stderr_msg = read_stderr_settled(&stderr_tail, count == 0);
-                            if !stderr_msg.is_empty() && count == 0 {
+                            let stderr_msg = read_stderr_settled(&stderr_tail, true);
+                            let meaningful_err = filter_benign_capture_stderr(&stderr_msg);
+                            if !meaningful_err.is_empty() {
                                 if let Ok(mut s) = shared_status.lock() {
-                                    *s = CaptureStatus::Error(stderr_msg);
+                                    *s = CaptureStatus::Error(meaningful_err);
                                 }
                             } else if !pcap.has_header() {
                                 if let Ok(mut s) = shared_status.lock() {
@@ -1308,11 +1409,110 @@ mod tests {
         let cmd = build_remote_capture_command(&cfg, true).unwrap();
         assert!(cmd.contains("sudo -S -p ''"));
         assert!(cmd.contains("SSH_CONNECTION"));
+        assert!(cmd.contains("not (tcp and port 22)"));
+        assert!(cmd.contains("nice -n 10"));
         assert!(cmd.contains("-s 1024"));
         assert!(cmd.contains("-c 100"));
         assert!(cmd.contains("-i 'eth0'"));
         assert!(cmd.contains("'tcp port 443 and host '\\''example'\\'''"));
-        assert!(cmd.contains("exec $WF_SUDO"));
+        assert!(cmd.contains("exec $WF_NICE $WF_SUDO"));
+    }
+
+    #[test]
+    fn parse_remote_iface_list_trims_deduplicates_and_handles_any() {
+        assert_eq!(parse_remote_iface_list(""), vec!["any"]);
+        assert_eq!(parse_remote_iface_list(" ,  , "), vec!["any"]);
+        assert_eq!(parse_remote_iface_list("any"), vec!["any"]);
+        assert_eq!(parse_remote_iface_list("any, any"), vec!["any"]);
+        assert_eq!(
+            parse_remote_iface_list("eth0, lo, eth0, br-123"),
+            vec!["eth0", "lo", "br-123"]
+        );
+        assert_eq!(parse_remote_iface_list("any, eth0, lo"), vec!["eth0", "lo"]);
+        assert_eq!(
+            parse_remote_iface_list("eth0, bad;iface, lo"),
+            vec!["eth0", "lo"]
+        );
+    }
+
+    #[test]
+    fn build_remote_capture_command_handles_multi_iface_and_custom_ssh_port() {
+        let cfg = RemoteCaptureConfig {
+            target: SshTargetConfig::parse_target_spec("ops@10.0.0.5:2222"),
+            iface: "eth0, lo, br-1".into(),
+            exclude_ssh_session: true,
+            ..RemoteCaptureConfig::default()
+        };
+        let cmd = build_remote_capture_command(&cfg, false).unwrap();
+        assert!(cmd.contains("not (tcp and port 2222)"));
+        assert!(cmd.contains("-i 'eth0' -i 'lo' -i 'br-1'"));
+        assert!(cmd.contains("-i 'eth0' \"$WF_BPF\""));
+    }
+
+    #[test]
+    fn remote_packet_source_reports_mid_capture_disconnect_error() {
+        let transport = Arc::new(MockRemoteTransport {
+            stdout: sample_classic_pcap(),
+            stderr: "tcpdump: listening on eth0\n2 packets captured\nclient_loop: send disconnect: Broken pipe\n"
+                .to_string(),
+        });
+        let cfg = RemoteCaptureConfig {
+            target: SshTargetConfig::parse_target_spec("root@192.0.2.1"),
+            iface: "eth0".into(),
+            ..RemoteCaptureConfig::default()
+        };
+        let mut src = RemotePacketSource::new(transport, cfg, SshRuntimeAuth::default());
+        src.start().unwrap();
+
+        let mut received = Vec::new();
+        let mut err_msg = None;
+        for _ in 0..50 {
+            received.extend(src.poll_batch(16));
+            if let CaptureStatus::Error(msg) = src.status() {
+                err_msg = Some(msg.clone());
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(received.len(), 2);
+        let msg = err_msg.expect("expected mid-capture disconnect error");
+        assert!(msg.contains("Broken pipe"));
+        assert!(!msg.contains("packets captured"));
+        src.stop();
+    }
+
+    #[test]
+    fn remote_packet_source_treats_benign_summary_stderr_as_stopped() {
+        let transport = Arc::new(MockRemoteTransport {
+            stdout: sample_classic_pcap(),
+            stderr: "tcpdump: listening on eth0\n2 packets captured\n2 packets received by filter\n0 packets dropped by kernel\n"
+                .to_string(),
+        });
+        let cfg = RemoteCaptureConfig {
+            target: SshTargetConfig::parse_target_spec("root@192.0.2.1"),
+            iface: "eth0".into(),
+            ..RemoteCaptureConfig::default()
+        };
+        let mut src = RemotePacketSource::new(transport, cfg, SshRuntimeAuth::default());
+        src.start().unwrap();
+
+        let mut received = Vec::new();
+        let mut stopped = false;
+        for _ in 0..50 {
+            received.extend(src.poll_batch(16));
+            if matches!(src.status(), CaptureStatus::Stopped) {
+                stopped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(received.len(), 2);
+        assert!(
+            stopped,
+            "expected benign summary EOF to report Stopped, got {:?}",
+            src.status()
+        );
+        src.stop();
     }
 
     #[test]

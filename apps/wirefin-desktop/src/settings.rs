@@ -84,7 +84,7 @@ fn default_ebpf_timeout_secs() -> u32 {
     300
 }
 
-/// Saved remote SSH capture host profile (strictly metadata only; passwords are NEVER saved).
+/// Saved remote SSH capture host profile (host metadata in settings.json; passwords encrypted in ssh_vault.enc).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedSshHost {
     pub label: String,
@@ -144,7 +144,7 @@ pub struct AppSettings {
     /// Recent committed display filter expressions (MRU, up to 8 entries).
     #[serde(default)]
     pub filter_history: Vec<String>,
-    /// Saved remote SSH capture targets (host/user/key metadata only, zero passwords).
+    /// Saved remote SSH capture targets (host metadata; credentials stored separately in AES-256-GCM ssh_vault.enc).
     #[serde(default)]
     pub saved_ssh_hosts: Vec<SavedSshHost>,
     /// Whether validated PII masking (ID card / mobile phone / bank card) is enabled when redaction is active.

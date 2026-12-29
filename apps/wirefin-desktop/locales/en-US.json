@@ -509,5 +509,17 @@
   "capture.quick_single_tip": "Capture this interface only",
   "capture.local_ready": "Local capture permission ready",
   "capture.footer.none_selected": "No channels checked — will start current editor",
-  "capture.btn.start_multi": "Start Multi-Channel ({n})"
+  "capture.btn.start_multi": "Start Multi-Channel ({n})",
+  "filter.reset": "Reset",
+  "nodes.popover.reconnect": "Reconnect",
+  "ssh.btn.save_only": "Save Only",
+  "ssh.btn.verify_save": "Verify & Save",
+  "ssh.btn.verifying": "Verifying…",
+  "ssh.dup_badge": "DUP",
+  "ssh.dup_warning": "Duplicate host of '{host}' (same user, host, and port). Remove or edit before saving.",
+  "topo.btn.expand_folded": "Expand {n} more nodes",
+  "topo.drawer.error_reasons": "Root Causes",
+  "topo.drawer.expand_more": "Expand More Nodes",
+  "topo.drawer.folded_badge": "Other Nodes ({n})",
+  "topo.drawer.folded_members": "Folded Members"
 }

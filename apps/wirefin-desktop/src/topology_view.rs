@@ -1,23 +1,25 @@
 //! Interactive Service & Node Call Topology Modal (`⌘⇧N` / `Ctrl+Shift+N`).
 //!
-//! Renders a dual-layer vector + native UI call graph:
-//! - Bottom layer: GPUI `canvas` + `PathBuilder` cubic Bézier directed edges & arrowheads
-//! - Top layer: crisp GPUI `div` node cards, multi-node `Hybrid` group containers,
-//!   edge midpoint metric pills, 1-hop neighborhood highlight, node dragging, pan/zoom,
-//!   and a collapsible right-hand detail drawer with 1-click Filter / Trace / AI actions.
+//! Renders an architectural dual-layer vector + native UI call graph:
+//! - Bottom layer: GPUI `canvas` + `PathBuilder` orthogonal rounded-corner channel wires & arrowheads
+//! - Top layer: minimalist GPUI `div` node cards with left health status bar, clean multi-node
+//!   `Hybrid` host containers, direct wire hit-testing, 1-hop neighborhood highlight, node dragging,
+//!   pan/zoom, 8-direction modal resizing, and a collapsible detail drawer surfacing concrete error
+//!   root causes and folded node members.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, ScrollEvent, SharedString, Window, canvas, div, point, px,
+    PathBuilder, ScrollEvent, SharedString, Window, canvas, deferred, div, point, px,
 };
 use wirefin_analyzer::{
-    TopologyEdge, TopologyGranularity, TopologyGraph, TopologyNode, TopologyNodeKind,
-    TopologyOptions, build_service_topology,
+    TopologyAnomalyItem, TopologyEdge, TopologyGranularity, TopologyGraph, TopologyNode,
+    TopologyNodeKind, TopologyOptions, build_service_topology, compute_orthogonal_routes,
 };
 use wirefin_core::Severity;
 
@@ -34,12 +36,18 @@ use crate::ui_kit::modal::{
 };
 use crate::ui_tokens::{UiPalette, node_badge_colors, node_color_index, tokens, ui_palette};
 
-const TOPO_NODE_W: f32 = 216.0;
-const TOPO_NODE_H: f32 = 68.0;
+const TOPO_NODE_W: f32 = 200.0;
+const TOPO_NODE_H: f32 = 58.0;
 const TOPO_MODAL_MIN_W: f32 = 760.0;
 const TOPO_MODAL_MIN_H: f32 = 500.0;
+const TOPO_TOP_SAFE_INSET: f32 = if cfg!(target_os = "macos") {
+    40.0
+} else {
+    16.0
+};
 const ZOOM_MIN: f32 = 0.30;
 const ZOOM_MAX: f32 = 1.85;
+const COLLAPSED_ID: &str = "__collapsed__";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TopoResizeEdge {
@@ -87,6 +95,7 @@ struct TopologyCacheKey {
     scope: TopologyScope,
     only_anomalies: bool,
     include_dns: bool,
+    max_nodes: usize,
     trace_id: Option<String>,
     filter_sig: String,
 }
@@ -97,6 +106,7 @@ pub(crate) struct TopologyViewState {
     pub scope: TopologyScope,
     pub only_anomalies: bool,
     pub include_dns: bool,
+    pub max_nodes: usize,
     pub zoom: f32,
     pub pan_x: f32,
     pub pan_y: f32,
@@ -112,6 +122,8 @@ pub(crate) struct TopologyViewState {
     pub node_offsets: HashMap<String, (f32, f32)>,
     pub dragging_node: Option<(String, f32, f32, f32, f32)>,
     pub panning: Option<(f32, f32, f32, f32)>,
+    /// Live screen origin of `topo-canvas-viewport`, updated each paint for exact wire hit-testing.
+    pub canvas_origin: Arc<Mutex<(f32, f32)>>,
     cached: Option<(TopologyCacheKey, TopologyGraph)>,
 }
 
@@ -123,6 +135,7 @@ impl Default for TopologyViewState {
             scope: TopologyScope::All,
             only_anomalies: false,
             include_dns: false,
+            max_nodes: 24,
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -138,6 +151,7 @@ impl Default for TopologyViewState {
             node_offsets: HashMap::new(),
             dragging_node: None,
             panning: None,
+            canvas_origin: Arc::new(Mutex::new((0.0, 0.0))),
             cached: None,
         }
     }
@@ -160,7 +174,7 @@ impl TopologyViewState {
 
     pub fn effective_modal_size(&self, win_w: f32, win_h: f32) -> (f32, f32) {
         let max_w = (win_w - 32.0).max(TOPO_MODAL_MIN_W);
-        let max_h = (win_h - 32.0).max(TOPO_MODAL_MIN_H);
+        let max_h = (win_h - TOPO_TOP_SAFE_INSET - 16.0).max(TOPO_MODAL_MIN_H);
         if self.maximized {
             (max_w, max_h)
         } else {
@@ -171,8 +185,8 @@ impl TopologyViewState {
         }
     }
 
-    /// Computes an automatic zoom & pan so the entire graph (or its top-left entry
-    /// region when very large) sits cleanly inside the current topology canvas viewport.
+    /// Computes automatic zoom & pan so the graph (including orthogonal bypass buses)
+    /// fits cleanly inside the live topology canvas viewport.
     pub fn fit_viewport(&mut self, graph: &TopologyGraph, win_w: f32, win_h: f32) {
         self.needs_fit = false;
         self.node_offsets.clear();
@@ -200,12 +214,20 @@ impl TopologyViewState {
             max_x = max_x.max(grp.x + grp.width);
             max_y = max_y.max(grp.y + grp.height);
         }
+        for e in &graph.edges {
+            for &(rx, ry) in &e.route_points {
+                min_x = min_x.min(rx);
+                min_y = min_y.min(ry);
+                max_x = max_x.max(rx);
+                max_y = max_y.max(ry);
+            }
+        }
         let content_w = (max_x - min_x).max(TOPO_NODE_W);
         let content_h = (max_y - min_y).max(TOPO_NODE_H);
 
         let (card_w, card_h) = self.effective_modal_size(win_w, win_h);
         let drawer_w = if self.selected_node.is_some() || self.selected_edge.is_some() {
-            308.0
+            320.0
         } else {
             0.0
         };
@@ -214,22 +236,22 @@ impl TopologyViewState {
             (card_h - f32::from(tokens::MODAL_HEADER_H) - f32::from(tokens::MODAL_FOOTER_H) - 2.0)
                 .max(300.0);
 
-        let fit_z = ((vp_w - 48.0) / content_w)
-            .min((vp_h - 56.0) / content_h)
-            .clamp(0.48, 1.0);
+        let fit_z = ((vp_w - 56.0) / content_w)
+            .min((vp_h - 60.0) / content_h)
+            .clamp(0.45, 1.0);
         self.zoom = fit_z;
 
         let scaled_w = content_w * fit_z;
         let scaled_h = content_h * fit_z;
-        self.pan_x = if scaled_w <= vp_w - 24.0 {
+        self.pan_x = if scaled_w <= vp_w - 32.0 {
             (vp_w - scaled_w) * 0.5 - min_x * fit_z
         } else {
-            24.0 - min_x * fit_z
+            28.0 - min_x * fit_z
         };
-        self.pan_y = if scaled_h <= vp_h - 32.0 {
+        self.pan_y = if scaled_h <= vp_h - 36.0 {
             (vp_h - scaled_h) * 0.5 - min_y * fit_z
         } else {
-            30.0 - min_y * fit_z
+            32.0 - min_y * fit_z
         };
     }
 
@@ -239,11 +261,8 @@ impl TopologyViewState {
 }
 
 #[derive(Clone)]
-struct PaintedEdge {
-    p0: (f32, f32),
-    c1: (f32, f32),
-    c2: (f32, f32),
-    p3: (f32, f32),
+struct PaintedOrthogonalEdge {
+    points: Vec<(f32, f32)>,
     color: Hsla,
     width: f32,
 }
@@ -276,6 +295,18 @@ fn node_kind_accent(kind: TopologyNodeKind, pal: UiPalette) -> (Hsla, Hsla, Hsla
     }
 }
 
+fn node_health_bar_color(node: &TopologyNode, pal: UiPalette) -> Hsla {
+    if node.severity == Severity::Error || node.error_count > 0 {
+        pal.red
+    } else if node.severity == Severity::Warn || node.warn_count > 0 {
+        pal.amber
+    } else if node.inbound_requests + node.outbound_requests == 0 {
+        pal.border_strong
+    } else {
+        pal.green
+    }
+}
+
 fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPalette) -> Hsla {
     match mode {
         TopologyMetricMode::Health => {
@@ -291,8 +322,10 @@ fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPal
                 || edge.p95_ms.is_some_and(|p| p >= 100.0)
             {
                 pal.amber
+            } else if edge.request_count == 0 {
+                pal.border_strong
             } else {
-                pal.green
+                pal.green.opacity(0.72)
             }
         }
         TopologyMetricMode::Latency => {
@@ -302,7 +335,7 @@ fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPal
             } else if p95 >= 100.0 {
                 pal.amber
             } else {
-                pal.blue
+                pal.blue.opacity(0.78)
             }
         }
         TopologyMetricMode::Traffic => {
@@ -311,95 +344,78 @@ fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPal
             } else if edge.total_bytes >= 64_000 || edge.request_count >= 10 {
                 pal.primary
             } else {
-                pal.blue
+                pal.green.opacity(0.68)
             }
         }
     }
 }
 
-fn compute_edge_bezier(
-    src_pos: (f32, f32),
-    dst_pos: (f32, f32),
-    bidirectional: bool,
-    zoom: f32,
-) -> ((f32, f32), (f32, f32), (f32, f32), (f32, f32), (f32, f32)) {
-    let w = TOPO_NODE_W * zoom;
-    let h = TOPO_NODE_H * zoom;
-    let src_cx = src_pos.0 + w * 0.5;
-    let dst_cx = dst_pos.0 + w * 0.5;
-
-    // Self-loop edge
-    if (src_pos.0 - dst_pos.0).abs() < 1.0 && (src_pos.1 - dst_pos.1).abs() < 1.0 {
-        let p0 = (src_pos.0 + w * 0.72, src_pos.1);
-        let p3 = (src_pos.0 + w * 0.28, src_pos.1);
-        let lift = 52.0 * zoom;
-        let c1 = (p0.0 + 18.0 * zoom, p0.1 - lift);
-        let c2 = (p3.0 - 18.0 * zoom, p3.1 - lift);
-        let mid = eval_cubic_bezier(p0, c1, c2, p3, 0.5);
-        return (p0, c1, c2, p3, mid);
-    }
-
-    let bidir_shift = if bidirectional { 14.0 * zoom } else { 0.0 };
-
-    if dst_cx >= src_cx + w * 0.35 {
-        // Standard left-to-right forward edge
-        let p0 = (src_pos.0 + w, src_pos.1 + h * 0.5 - bidir_shift * 0.5);
-        let p3 = (dst_pos.0, dst_pos.1 + h * 0.5 - bidir_shift * 0.5);
-        let dx = ((p3.0 - p0.0).abs() * 0.46).max(36.0 * zoom);
-        let c1 = (p0.0 + dx, p0.1 - bidir_shift);
-        let c2 = (p3.0 - dx, p3.1 - bidir_shift);
-        let mid = eval_cubic_bezier(p0, c1, c2, p3, 0.5);
-        (p0, c1, c2, p3, mid)
-    } else if src_cx >= dst_cx + w * 0.35 {
-        // Right-to-left back-edge (curve underneath or offset nicely)
-        let p0 = (src_pos.0, src_pos.1 + h * 0.5 + bidir_shift * 0.5);
-        let p3 = (dst_pos.0 + w, dst_pos.1 + h * 0.5 + bidir_shift * 0.5);
-        let dx = ((p0.0 - p3.0).abs() * 0.46).max(36.0 * zoom);
-        let arch = if bidirectional {
-            24.0 * zoom
+fn localized_node_label(node: &TopologyNode, is_zh: bool) -> String {
+    if node.id == COLLAPSED_ID {
+        let count = node
+            .collapsed_member_count
+            .max(node.collapsed_members.len());
+        if is_zh {
+            format!("其余低频节点 ({count})")
         } else {
-            34.0 * zoom
-        };
-        let c1 = (p0.0 - dx, p0.1 + arch);
-        let c2 = (p3.0 + dx, p3.1 + arch);
-        let mid = eval_cubic_bezier(p0, c1, c2, p3, 0.5);
-        (p0, c1, c2, p3, mid)
+            format!("Other Nodes ({count})")
+        }
     } else {
-        // Same-column vertical edge
-        let going_down = dst_pos.1 >= src_pos.1;
-        let side_x = if going_down { src_pos.0 + w } else { src_pos.0 };
-        let bow = if going_down {
-            48.0 * zoom
-        } else {
-            -48.0 * zoom
-        };
-        let p0 = (side_x, src_pos.1 + h * 0.5);
-        let p3 = (
-            if going_down { dst_pos.0 + w } else { dst_pos.0 },
-            dst_pos.1 + h * 0.5,
-        );
-        let c1 = (p0.0 + bow, p0.1);
-        let c2 = (p3.0 + bow, p3.1);
-        let mid = eval_cubic_bezier(p0, c1, c2, p3, 0.5);
-        (p0, c1, c2, p3, mid)
+        node.label.clone()
     }
 }
 
-fn eval_cubic_bezier(
-    p0: (f32, f32),
-    c1: (f32, f32),
-    c2: (f32, f32),
-    p3: (f32, f32),
-    t: f32,
-) -> (f32, f32) {
-    let u = 1.0 - t;
-    let tt = t * t;
-    let uu = u * u;
-    let uuu = uu * u;
-    let ttt = tt * t;
-    let x = uuu * p0.0 + 3.0 * uu * t * c1.0 + 3.0 * u * tt * c2.0 + ttt * p3.0;
-    let y = uuu * p0.1 + 3.0 * uu * t * c1.1 + 3.0 * u * tt * c2.1 + ttt * p3.1;
-    (x, y)
+fn localized_node_subtitle(node: &TopologyNode, is_zh: bool) -> String {
+    if node.id == COLLAPSED_ID {
+        let count = node
+            .collapsed_member_count
+            .max(node.collapsed_members.len());
+        if is_zh {
+            format!("已折叠 {count} 个低流量节点")
+        } else {
+            format!("{count} low-traffic nodes folded")
+        }
+    } else if let Some(proto) = node.protocols.first() {
+        match node.kind {
+            TopologyNodeKind::Database => proto.clone(),
+            TopologyNodeKind::Cache => proto.clone(),
+            TopologyNodeKind::Queue => proto.clone(),
+            TopologyNodeKind::Gateway => {
+                if is_zh {
+                    format!("{proto} · 网关")
+                } else {
+                    format!("{proto} · Gateway")
+                }
+            }
+            TopologyNodeKind::Client => {
+                if is_zh {
+                    format!("{proto} · 调用方")
+                } else {
+                    format!("{proto} · Client")
+                }
+            }
+            _ => {
+                if is_zh {
+                    format!("{proto} · 通用服务")
+                } else {
+                    format!("{proto} · Service")
+                }
+            }
+        }
+    } else if is_zh {
+        match node.kind {
+            TopologyNodeKind::Database => "数据库".to_string(),
+            TopologyNodeKind::Cache => "缓存".to_string(),
+            TopologyNodeKind::Queue => "消息队列".to_string(),
+            TopologyNodeKind::Gateway => "网关".to_string(),
+            TopologyNodeKind::Client => "调用方".to_string(),
+            TopologyNodeKind::Dns => "DNS".to_string(),
+            TopologyNodeKind::External => "外部服务".to_string(),
+            _ => "通用服务".to_string(),
+        }
+    } else {
+        node.kind.as_str().to_string()
+    }
 }
 
 fn short_proto_label(proto: &str) -> &str {
@@ -439,7 +455,12 @@ fn edge_pill_summary(edge: &TopologyEdge, mode: TopologyMetricMode, compact: boo
     match mode {
         TopologyMetricMode::Health => {
             if edge.error_count > 0 {
-                format!("{proto} · {req_txt} · {:.0}% err", edge.error_rate_pct)
+                if let Some(first) = edge.error_reasons.first() {
+                    let short_reason: String = first.reason.chars().take(18).collect();
+                    format!("{proto} · {short_reason}")
+                } else {
+                    format!("{proto} · {} err", edge.error_count)
+                }
             } else if let Some(p95) = edge.p95_ms {
                 format!("{proto} · {req_txt} · {:.0}ms", p95)
             } else {
@@ -465,7 +486,7 @@ fn edge_pill_summary(edge: &TopologyEdge, mode: TopologyMetricMode, compact: boo
     }
 }
 
-fn edge_tooltip_text(edge: &TopologyEdge) -> String {
+fn edge_tooltip_text(edge: &TopologyEdge, is_zh: bool) -> String {
     let mut lines = vec![
         format!("{} → {}", edge.source, edge.target),
         format!(
@@ -483,6 +504,17 @@ fn edge_tooltip_text(edge: &TopologyEdge) -> String {
             edge.error_rate_pct
         ),
     ];
+    if !edge.error_reasons.is_empty() {
+        let hdr = if is_zh {
+            "异常原因:"
+        } else {
+            "Error reasons:"
+        };
+        lines.push(hdr.to_string());
+        for item in edge.error_reasons.iter().take(3) {
+            lines.push(format!("  • {} (×{})", item.reason, item.count));
+        }
+    }
     if edge.tcp_retransmissions > 0 || edge.tcp_resets > 0 {
         lines.push(format!(
             "TCP: {} retrans · {} RST",
@@ -495,13 +527,14 @@ fn edge_tooltip_text(edge: &TopologyEdge) -> String {
     lines.join("\n")
 }
 
-fn node_tooltip_text(node: &TopologyNode) -> String {
-    let mut lines = vec![format!("{} ({})", node.label, node.kind.as_str())];
-    if !node.subtitle.is_empty() && node.subtitle != node.label {
-        lines.push(node.subtitle.clone());
-    }
-    if !node.protocols.is_empty() {
-        lines.push(format!("Protocols: {}", node.protocols.join(", ")));
+fn node_tooltip_text(node: &TopologyNode, is_zh: bool) -> String {
+    let mut lines = vec![format!(
+        "{} ({})",
+        localized_node_label(node, is_zh),
+        localized_node_subtitle(node, is_zh)
+    )];
+    if !node.ips.is_empty() && !node.label.contains(&node.ips[0]) {
+        lines.push(format!("IP: {}", node.ips.join(", ")));
     }
     lines.push(format!(
         "In: {} req · Out: {} req · {}",
@@ -509,36 +542,93 @@ fn node_tooltip_text(node: &TopologyNode) -> String {
         node.outbound_requests,
         format_bytes(node.total_bytes)
     ));
-    if node.error_count > 0 {
-        lines.push(format!("Errors: {}", node.error_count));
+    if !node.error_reasons.is_empty() {
+        let hdr = if is_zh { "异常原因:" } else { "Errors:" };
+        lines.push(hdr.to_string());
+        for item in node.error_reasons.iter().take(3) {
+            lines.push(format!("  • {} (×{})", item.reason, item.count));
+        }
     }
     if let Some(ref cn) = node.capture_node {
-        lines.push(format!("Node: {cn}"));
+        lines.push(format!("Host: {cn}"));
     }
     lines.join("\n")
+}
+
+fn format_ms_opt(ms: Option<f64>) -> String {
+    match ms {
+        Some(v) if v >= 1000.0 => format!("{:.2}s", v / 1000.0),
+        Some(v) => format!("{v:.1}ms"),
+        None => "—".to_string(),
+    }
 }
 
 fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), margin: f32) -> bool {
     a.0 < b.2 + margin && a.2 + margin > b.0 && a.1 < b.3 + margin && a.3 + margin > b.1
 }
 
-/// Finds a collision-free `(left, top)` screen coordinate for an edge pill along its
-/// cubic Bézier curve, avoiding all node cards, group headers, and already-placed pills.
-fn find_collision_free_pill_pos(
-    p0: (f32, f32),
-    c1: (f32, f32),
-    c2: (f32, f32),
-    p3: (f32, f32),
+/// Evaluates a point at normalized arc-length `frac ∈ [0, 1]` along an orthogonal polyline.
+fn sample_polyline_at(pts: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> {
+    if pts.len() < 2 {
+        return pts.first().copied();
+    }
+    let total: f32 = pts
+        .windows(2)
+        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
+        .sum();
+    if total < 0.001 {
+        return Some(pts[0]);
+    }
+    let target = total * frac.clamp(0.0, 1.0);
+    let mut acc = 0.0_f32;
+    for w in pts.windows(2) {
+        let seg = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        if acc + seg >= target && seg > 0.001 {
+            let t = (target - acc) / seg;
+            return Some((
+                w[0].0 + (w[1].0 - w[0].0) * t,
+                w[0].1 + (w[1].1 - w[0].1) * t,
+            ));
+        }
+        acc += seg;
+    }
+    pts.last().copied()
+}
+
+/// Shortest Euclidean distance from point `(px, py)` to line segment `(a, b)`.
+fn point_to_segment_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq < 0.0001 {
+        return ((px - a.0).powi(2) + (py - a.1).powi(2)).sqrt();
+    }
+    let t = (((px - a.0) * dx + (py - a.1) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.0 + t * dx;
+    let proj_y = a.1 + t * dy;
+    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+fn point_to_polyline_dist(px: f32, py: f32, pts: &[(f32, f32)]) -> f32 {
+    pts.windows(2)
+        .map(|w| point_to_segment_dist(px, py, w[0], w[1]))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Finds a collision-free `(left, top)` for a focused edge metric pill along its polyline.
+fn find_pill_pos_on_polyline(
+    pts: &[(f32, f32)],
     pill_w: f32,
     pill_h: f32,
     occupied: &[(f32, f32, f32, f32)],
 ) -> Option<(f32, f32)> {
-    const T_CANDIDATES: &[f32] = &[0.50, 0.36, 0.64, 0.28, 0.72, 0.43, 0.57, 0.22, 0.78];
-    const DY_CANDIDATES: &[f32] = &[0.0, -14.0, 14.0];
-
-    for &dy in DY_CANDIDATES {
-        for &t in T_CANDIDATES {
-            let (cx, cy) = eval_cubic_bezier(p0, c1, c2, p3, t);
+    const FRACS: &[f32] = &[0.50, 0.35, 0.65, 0.24, 0.76, 0.42, 0.58];
+    const DYS: &[f32] = &[0.0, -14.0, 14.0];
+    for &dy in DYS {
+        for &f in FRACS {
+            let Some((cx, cy)) = sample_polyline_at(pts, f) else {
+                continue;
+            };
             let left = cx - pill_w * 0.5;
             let top = cy + dy - pill_h * 0.5;
             let rect = (left, top, left + pill_w, top + pill_h);
@@ -550,11 +640,151 @@ fn find_collision_free_pill_pos(
     None
 }
 
-fn format_ms_opt(ms: Option<f64>) -> String {
-    match ms {
-        Some(v) if v >= 1000.0 => format!("{:.2}s", v / 1000.0),
-        Some(v) => format!("{v:.1}ms"),
-        None => "—".to_string(),
+/// Computes live screen-space orthogonal routes for every edge, dynamically re-routing
+/// cleanly whenever the user has dragged any node out of its default layout position.
+fn resolve_screen_routes(
+    graph: &TopologyGraph,
+    node_offsets: &HashMap<String, (f32, f32)>,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) -> HashMap<String, Vec<(f32, f32)>> {
+    let mut out = HashMap::with_capacity(graph.edges.len());
+    if node_offsets.is_empty() {
+        for e in &graph.edges {
+            let pts: Vec<(f32, f32)> = e
+                .route_points
+                .iter()
+                .map(|&(x, y)| (x * zoom + pan_x, y * zoom + pan_y))
+                .collect();
+            out.insert(e.id.clone(), pts);
+        }
+        return out;
+    }
+
+    let mut shifted_nodes = graph.nodes.clone();
+    for n in &mut shifted_nodes {
+        if let Some(&(dx, dy)) = node_offsets.get(&n.id) {
+            n.x += dx;
+            n.y += dy;
+        }
+    }
+    let mut shifted_edges = graph.edges.clone();
+    let _ = compute_orthogonal_routes(&shifted_nodes, &mut shifted_edges, TOPO_NODE_W, TOPO_NODE_H);
+    for e in shifted_edges {
+        let pts: Vec<(f32, f32)> = e
+            .route_points
+            .into_iter()
+            .map(|(x, y)| (x * zoom + pan_x, y * zoom + pan_y))
+            .collect();
+        out.insert(e.id, pts);
+    }
+    out
+}
+
+/// Paints an orthogonal polyline with smooth circular-arc rounded 90-degree corners (`r`)
+/// and a crisp directional arrowhead at the destination endpoint.
+fn paint_orthogonal_wire(
+    window: &mut Window,
+    ox: f32,
+    oy: f32,
+    pts: &[(f32, f32)],
+    color: Hsla,
+    width: f32,
+    corner_radius: f32,
+    arrow_len: f32,
+    arrow_half_w: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    const K: f32 = 0.552_284_8;
+    let mut pb = PathBuilder::stroke(px(width));
+    pb.move_to(point(px(ox + pts[0].0), px(oy + pts[0].1)));
+
+    for i in 1..(pts.len() - 1) {
+        let prev = pts[i - 1];
+        let curr = pts[i];
+        let next = pts[i + 1];
+        let in_dx = curr.0 - prev.0;
+        let in_dy = curr.1 - prev.1;
+        let out_dx = next.0 - curr.0;
+        let out_dy = next.1 - curr.1;
+        let len1 = (in_dx * in_dx + in_dy * in_dy).sqrt();
+        let len2 = (out_dx * out_dx + out_dy * out_dy).sqrt();
+        if len1 < 0.5 || len2 < 0.5 {
+            pb.line_to(point(px(ox + curr.0), px(oy + curr.1)));
+            continue;
+        }
+        let r = corner_radius.min(len1 * 0.45).min(len2 * 0.45);
+        let u1x = in_dx / len1;
+        let u1y = in_dy / len1;
+        let u2x = out_dx / len2;
+        let u2y = out_dy / len2;
+        let enter = (curr.0 - u1x * r, curr.1 - u1y * r);
+        let leave = (curr.0 + u2x * r, curr.1 + u2y * r);
+        let c1 = (
+            enter.0 + (curr.0 - enter.0) * K,
+            enter.1 + (curr.1 - enter.1) * K,
+        );
+        let c2 = (
+            leave.0 + (curr.0 - leave.0) * K,
+            leave.1 + (curr.1 - leave.1) * K,
+        );
+        pb.line_to(point(px(ox + enter.0), px(oy + enter.1)));
+        pb.cubic_bezier_to(
+            point(px(ox + leave.0), px(oy + leave.1)),
+            point(px(ox + c1.0), px(oy + c1.1)),
+            point(px(ox + c2.0), px(oy + c2.1)),
+        );
+    }
+
+    let last = pts[pts.len() - 1];
+    let prev = pts[pts.len() - 2];
+    let tx = last.0 - prev.0;
+    let ty = last.1 - prev.1;
+    let tlen = (tx * tx + ty * ty).sqrt();
+
+    // Stop the stroke slightly before the arrowhead tip so stroke caps don't poke past the point.
+    if tlen > arrow_len * 0.6 {
+        let ux = tx / tlen;
+        let uy = ty / tlen;
+        let stem_end = (
+            last.0 - ux * (arrow_len * 0.65),
+            last.1 - uy * (arrow_len * 0.65),
+        );
+        pb.line_to(point(px(ox + stem_end.0), px(oy + stem_end.1)));
+    } else {
+        pb.line_to(point(px(ox + last.0), px(oy + last.1)));
+    }
+
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+
+    if tlen > 0.001 {
+        let ux = tx / tlen;
+        let uy = ty / tlen;
+        let px_perp = -uy;
+        let py_perp = ux;
+        let tip = (ox + last.0, oy + last.1);
+        let base = (tip.0 - ux * arrow_len, tip.1 - uy * arrow_len);
+        let left = (
+            base.0 + px_perp * arrow_half_w,
+            base.1 + py_perp * arrow_half_w,
+        );
+        let right = (
+            base.0 - px_perp * arrow_half_w,
+            base.1 - py_perp * arrow_half_w,
+        );
+        let mut ab = PathBuilder::fill();
+        ab.move_to(point(px(tip.0), px(tip.1)));
+        ab.line_to(point(px(left.0), px(left.1)));
+        ab.line_to(point(px(right.0), px(right.1)));
+        ab.line_to(point(px(tip.0), px(tip.1)));
+        if let Ok(arrow) = ab.build() {
+            window.paint_path(arrow, color);
+        }
     }
 }
 
@@ -622,6 +852,7 @@ impl WirefinApp {
             scope,
             only_anomalies: self.topology_state.only_anomalies,
             include_dns: self.topology_state.include_dns,
+            max_nodes: self.topology_state.max_nodes,
             trace_id: trace_id.clone(),
             filter_sig,
         };
@@ -656,7 +887,7 @@ impl WirefinApp {
             include_dns_and_control: self.topology_state.include_dns,
             only_anomalies: self.topology_state.only_anomalies,
             trace_id,
-            max_nodes: 24,
+            max_nodes: self.topology_state.max_nodes,
             node_clock_offsets: (!offsets.is_empty()).then_some(offsets),
         };
         let graph = build_service_topology(&input_flows, &extra_txs, &opts);
@@ -664,6 +895,33 @@ impl WirefinApp {
             self.topology_state.fit_viewport(&graph, win_w, win_h);
         }
         self.topology_state.cached = Some((key, graph));
+    }
+
+    fn hit_test_topology_edge(&self, mx: f32, my: f32) -> Option<String> {
+        let graph = self.topology_state.graph()?;
+        let (ox, oy) = self
+            .topology_state
+            .canvas_origin
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((0.0, 0.0));
+        let lx = mx - ox;
+        let ly = my - oy;
+        let routes = resolve_screen_routes(
+            graph,
+            &self.topology_state.node_offsets,
+            self.topology_state.zoom,
+            self.topology_state.pan_x,
+            self.topology_state.pan_y,
+        );
+        let mut best: Option<(String, f32)> = None;
+        for (eid, pts) in routes {
+            let d = point_to_polyline_dist(lx, ly, &pts);
+            if d <= 7.5 && best.as_ref().is_none_or(|(_, bd)| d < *bd) {
+                best = Some((eid, d));
+            }
+        }
+        best.map(|(eid, _)| eid)
     }
 
     fn apply_topology_filter_expr(
@@ -718,14 +976,27 @@ impl WirefinApp {
         if let Some(&fid) = edge.flow_ids.first() {
             self.select_flow(fid, cx);
         }
+        let err_detail = if edge.error_reasons.is_empty() {
+            String::new()
+        } else {
+            let joined = edge
+                .error_reasons
+                .iter()
+                .take(3)
+                .map(|r| format!("{} (×{})", r.reason, r.count))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("，主要报错：{joined}")
+        };
         let prompt = format!(
-            "请分析服务调用拓扑中的链路 `{}` → `{}`（协议 {}，共 {} 次请求 / {} 条流，错误率 {:.1}%，P95 {}，TCP 重传 {}，RST {}），定位性能瓶颈或异常根因并给出优化建议。",
+            "请分析服务调用拓扑中的链路 `{}` → `{}`（协议 {}，共 {} 次请求 / {} 条流，错误率 {:.1}%{}，P95 {}，TCP 重传 {}，RST {}），定位性能瓶颈或异常根因并给出优化建议。",
             edge.source,
             edge.target,
             edge.primary_protocol,
             edge.request_count,
             edge.flow_count,
             edge.error_rate_pct,
+            err_detail,
             format_ms_opt(edge.p95_ms),
             edge.tcp_retransmissions,
             edge.tcp_resets,
@@ -771,6 +1042,7 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
+        let is_zh = self.lang() == crate::i18n::UiLang::ZhCn;
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width);
         let win_h = f32::from(vp.height);
@@ -826,31 +1098,14 @@ impl WirefinApp {
             }
         }
 
-        // Precompute transformed node positions `(x, y)` in viewport coordinates.
+        // Precompute transformed node positions and orthogonal polylines.
         let card_w = TOPO_NODE_W * zoom;
         let card_h = TOPO_NODE_H * zoom;
         let mut node_screen_pos: HashMap<String, (f32, f32)> = HashMap::new();
-        let mut painted_edges: Vec<PaintedEdge> = Vec::new();
-        struct EdgeCurveCandidate<'a> {
-            edge: &'a TopologyEdge,
-            p0: (f32, f32),
-            c1: (f32, f32),
-            c2: (f32, f32),
-            p3: (f32, f32),
-            mid: (f32, f32),
-            base_col: Hsla,
-            is_lit: bool,
-        }
-        let mut edge_candidates: Vec<EdgeCurveCandidate<'_>> = Vec::new();
+        let mut painted_edges: Vec<PaintedOrthogonalEdge> = Vec::new();
+        let mut focused_edge_pills: Vec<(&TopologyEdge, Vec<(f32, f32)>, Hsla)> = Vec::new();
 
         if let Some(g) = graph {
-            let max_bytes = g
-                .edges
-                .iter()
-                .map(|e| e.total_bytes)
-                .max()
-                .unwrap_or(1)
-                .max(1) as f32;
             for node in &g.nodes {
                 let (dx, dy) = self
                     .topology_state
@@ -862,52 +1117,52 @@ impl WirefinApp {
                 let sy = (node.y + dy) * zoom + pan_y;
                 node_screen_pos.insert(node.id.clone(), (sx, sy));
             }
+            let screen_routes =
+                resolve_screen_routes(g, &self.topology_state.node_offsets, zoom, pan_x, pan_y);
+
+            // Paint dimmed background edges first, then bright focused/error edges on top!
+            let mut fg_edges: Vec<PaintedOrthogonalEdge> = Vec::new();
             for edge in &g.edges {
-                let (Some(&sp), Some(&dp)) = (
-                    node_screen_pos.get(&edge.source),
-                    node_screen_pos.get(&edge.target),
-                ) else {
+                let Some(pts) = screen_routes.get(&edge.id) else {
                     continue;
                 };
-                let (p0, c1, c2, p3, mid) = compute_edge_bezier(sp, dp, edge.bidirectional, zoom);
+                if pts.len() < 2 {
+                    continue;
+                }
                 let is_lit = !has_focus || active_edges.contains(&edge.id);
                 let base_col = edge_color_for_mode(edge, metric_mode, pal);
+                let is_err = edge.severity == Severity::Error || edge.error_count > 0;
                 let draw_col = if is_lit {
                     base_col
                 } else {
-                    base_col.opacity(0.18)
+                    base_col.opacity(0.14)
                 };
-                let weight_ratio =
-                    ((edge.total_bytes as f32).ln_1p() / max_bytes.ln_1p()).clamp(0.0, 1.0);
-                let base_w = 1.6 + weight_ratio * 2.6;
+                let base_w = if is_err { 1.8 } else { 1.5 };
                 let draw_w = if is_lit && has_focus {
-                    (base_w + 1.0) * zoom.clamp(0.7, 1.3)
+                    (base_w + 0.8) * zoom.clamp(0.75, 1.25)
                 } else {
-                    base_w * zoom.clamp(0.7, 1.3)
+                    base_w * zoom.clamp(0.75, 1.25)
                 };
-                painted_edges.push(PaintedEdge {
-                    p0,
-                    c1,
-                    c2,
-                    p3,
+                let item = PaintedOrthogonalEdge {
+                    points: pts.clone(),
                     color: draw_col,
                     width: draw_w,
-                });
-                edge_candidates.push(EdgeCurveCandidate {
-                    edge,
-                    p0,
-                    c1,
-                    c2,
-                    p3,
-                    mid,
-                    base_col,
-                    is_lit,
-                });
+                };
+                if is_lit && (has_focus || is_err) {
+                    fg_edges.push(item);
+                } else {
+                    painted_edges.push(item);
+                }
+                if has_focus && is_lit {
+                    focused_edge_pills.push((edge, pts.clone(), base_col));
+                }
             }
+            painted_edges.extend(fg_edges);
         }
 
         let painted_edges_for_canvas = painted_edges;
         let zoom_for_canvas = zoom;
+        let origin_ref = Arc::clone(&self.topology_state.canvas_origin);
 
         // Build canvas viewport (`.h_full()` is required inside `h_flex()` because all
         // graph layers are `.absolute()` and contribute zero intrinsic height).
@@ -919,19 +1174,24 @@ impl WirefinApp {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(pal.workspace)
+            .bg(pal.surface)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
+                    let mx = f32::from(ev.position.x);
+                    let my = f32::from(ev.position.y);
+                    // Direct click on any orthogonal wire selects that edge cleanly.
+                    if let Some(hit_eid) = this.hit_test_topology_edge(mx, my) {
+                        this.topology_state.selected_node = None;
+                        this.topology_state.selected_edge = Some(hit_eid);
+                        cx.notify();
+                        return;
+                    }
                     this.topology_state.selected_node = None;
                     this.topology_state.selected_edge = None;
-                    this.topology_state.panning = Some((
-                        f32::from(ev.position.x),
-                        f32::from(ev.position.y),
-                        this.topology_state.pan_x,
-                        this.topology_state.pan_y,
-                    ));
+                    this.topology_state.panning =
+                        Some((mx, my, this.topology_state.pan_x, this.topology_state.pan_y));
                     cx.notify();
                 }),
             )
@@ -939,31 +1199,40 @@ impl WirefinApp {
                 if this.topology_state.resizing_modal.is_some() {
                     return;
                 }
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    if this.topology_state.dragging_node.is_some()
-                        || this.topology_state.panning.is_some()
+                let mx = f32::from(ev.position.x);
+                let my = f32::from(ev.position.y);
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if let Some((ref nid, sx, sy, odx, ody)) =
+                        this.topology_state.dragging_node.clone()
                     {
-                        this.topology_state.dragging_node = None;
-                        this.topology_state.panning = None;
+                        let z = this.topology_state.zoom.max(0.2);
+                        let nx = odx + (mx - sx) / z;
+                        let ny = ody + (my - sy) / z;
+                        this.topology_state
+                            .node_offsets
+                            .insert(nid.clone(), (nx, ny));
+                        cx.notify();
+                    } else if let Some((sx, sy, opx, opy)) = this.topology_state.panning {
+                        this.topology_state.pan_x = opx + (mx - sx);
+                        this.topology_state.pan_y = opy + (my - sy);
                         cx.notify();
                     }
                     return;
                 }
-                let mx = f32::from(ev.position.x);
-                let my = f32::from(ev.position.y);
-                if let Some((ref nid, sx, sy, odx, ody)) = this.topology_state.dragging_node.clone()
+                if this.topology_state.dragging_node.is_some()
+                    || this.topology_state.panning.is_some()
                 {
-                    let z = this.topology_state.zoom.max(0.2);
-                    let nx = odx + (mx - sx) / z;
-                    let ny = ody + (my - sy) / z;
-                    this.topology_state
-                        .node_offsets
-                        .insert(nid.clone(), (nx, ny));
+                    this.topology_state.dragging_node = None;
+                    this.topology_state.panning = None;
                     cx.notify();
-                } else if let Some((sx, sy, opx, opy)) = this.topology_state.panning {
-                    this.topology_state.pan_x = opx + (mx - sx);
-                    this.topology_state.pan_y = opy + (my - sy);
-                    cx.notify();
+                }
+                // Direct hover hit-testing against orthogonal wires when pointer isn't over a node.
+                if this.topology_state.hovered_node.is_none() {
+                    let hit = this.hit_test_topology_edge(mx, my);
+                    if hit != this.topology_state.hovered_edge {
+                        this.topology_state.hovered_edge = hit;
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
@@ -992,131 +1261,146 @@ impl WirefinApp {
                 cx.notify();
             }));
 
-        // Track occupied screen-space rectangles (all node cards + group headers + placed
-        // edge pills) so edge pills NEVER collide with each other or cover cards/headers.
+        // Track occupied rects so focused 1-hop edge pills never overlap nodes or headers.
         let mut occupied_rects: Vec<(f32, f32, f32, f32)> = Vec::new();
         for &(sx, sy) in node_screen_pos.values() {
             occupied_rects.push((sx - 4.0, sy - 4.0, sx + card_w + 4.0, sy + card_h + 4.0));
         }
 
-        // 1. Multi-node Hybrid group containers behind edges & cards.
-        // Computed directly in screen space from member nodes' live coordinates so the
-        // 26px header bar NEVER collides with node cards at any zoom level and stretches
-        // live when dragging nodes.
-        if let Some(g) = graph {
-            let grp_pad_x = (14.0 * zoom).clamp(10.0, 20.0);
-            let grp_pad_b = (12.0 * zoom).clamp(8.0, 18.0);
-            let grp_hdr_h = 26.0_f32;
-            for (gi, grp) in g.groups.iter().enumerate() {
-                let mut g_min_x = f32::INFINITY;
-                let mut g_min_y = f32::INFINITY;
-                let mut g_max_x = f32::NEG_INFINITY;
-                let mut g_max_y = f32::NEG_INFINITY;
-                for nid in &grp.node_ids {
-                    if let Some(&(sx, sy)) = node_screen_pos.get(nid) {
-                        g_min_x = g_min_x.min(sx);
-                        g_min_y = g_min_y.min(sy);
-                        g_max_x = g_max_x.max(sx + card_w);
-                        g_max_y = g_max_y.max(sy + card_h);
+        // 1. Clean subtle container frames:
+        //    - In Hybrid multi-node mode: one clean frame per capture host (computed in screen space)
+        //    - In Service / Host mode: one subtle architectural outer frame enclosing the system
+        if let Some(g) = graph
+            && !g.nodes.is_empty()
+        {
+            if !g.groups.is_empty() {
+                let grp_pad_x = (16.0 * zoom).clamp(12.0, 22.0);
+                let grp_pad_b = (14.0 * zoom).clamp(10.0, 20.0);
+                let grp_hdr_h = 26.0_f32;
+                for (gi, grp) in g.groups.iter().enumerate() {
+                    let mut g_min_x = f32::INFINITY;
+                    let mut g_min_y = f32::INFINITY;
+                    let mut g_max_x = f32::NEG_INFINITY;
+                    let mut g_max_y = f32::NEG_INFINITY;
+                    for nid in &grp.node_ids {
+                        if let Some(&(sx, sy)) = node_screen_pos.get(nid) {
+                            g_min_x = g_min_x.min(sx);
+                            g_min_y = g_min_y.min(sy);
+                            g_max_x = g_max_x.max(sx + card_w);
+                            g_max_y = g_max_y.max(sy + card_h);
+                        }
+                    }
+                    if !g_min_x.is_finite() {
+                        continue;
+                    }
+                    let (nfg, _, nbd) =
+                        node_badge_colors(node_color_index(&grp.capture_node), dark);
+                    let gx = g_min_x - grp_pad_x;
+                    let gy = g_min_y - grp_hdr_h;
+                    let gw = (g_max_x - g_min_x) + grp_pad_x * 2.0;
+                    let gh = (g_max_y - g_min_y) + grp_hdr_h + grp_pad_b;
+                    occupied_rects.push((gx, gy, gx + gw.min(220.0), gy + 22.0));
+
+                    canvas_layer = canvas_layer.child(
+                        div()
+                            .id(("topo-group", gi))
+                            .absolute()
+                            .left(px(gx))
+                            .top(px(gy))
+                            .w(px(gw))
+                            .h(px(gh))
+                            .overflow_hidden()
+                            .rounded(tokens::RADIUS_LG)
+                            .border_1()
+                            .border_color(nbd.opacity(0.65))
+                            .bg(pal.workspace.opacity(0.45))
+                            .px(tokens::SPACE_2)
+                            .pt(tokens::SPACE_1)
+                            .child(
+                                h_flex()
+                                    .h(px(18.))
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(status_dot(nfg))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(nfg)
+                                            .child(SharedString::from(grp.capture_node.clone())),
+                                    ),
+                            ),
+                    );
+                }
+            } else {
+                // Single subtle system frame enclosing all nodes & bypass buses
+                let mut f_min_x = f32::INFINITY;
+                let mut f_min_y = f32::INFINITY;
+                let mut f_max_x = f32::NEG_INFINITY;
+                let mut f_max_y = f32::NEG_INFINITY;
+                for &(sx, sy) in node_screen_pos.values() {
+                    f_min_x = f_min_x.min(sx);
+                    f_min_y = f_min_y.min(sy);
+                    f_max_x = f_max_x.max(sx + card_w);
+                    f_max_y = f_max_y.max(sy + card_h);
+                }
+                for e in &painted_edges_for_canvas {
+                    for &(rx, ry) in &e.points {
+                        f_min_x = f_min_x.min(rx);
+                        f_min_y = f_min_y.min(ry);
+                        f_max_x = f_max_x.max(rx);
+                        f_max_y = f_max_y.max(ry);
                     }
                 }
-                if !g_min_x.is_finite() {
-                    continue;
+                if f_min_x.is_finite() {
+                    let pad = (18.0 * zoom).clamp(12.0, 24.0);
+                    canvas_layer = canvas_layer.child(
+                        div()
+                            .id("topo-system-frame")
+                            .absolute()
+                            .left(px(f_min_x - pad))
+                            .top(px(f_min_y - pad))
+                            .w(px((f_max_x - f_min_x) + pad * 2.0))
+                            .h(px((f_max_y - f_min_y) + pad * 2.0))
+                            .rounded(tokens::RADIUS_LG)
+                            .border_1()
+                            .border_color(pal.border.opacity(0.75))
+                            .bg(pal.workspace.opacity(0.28)),
+                    );
                 }
-                let (nfg, nbg, nbd) = node_badge_colors(node_color_index(&grp.capture_node), dark);
-                let gx = g_min_x - grp_pad_x;
-                let gy = g_min_y - grp_hdr_h;
-                let gw = (g_max_x - g_min_x) + grp_pad_x * 2.0;
-                let gh = (g_max_y - g_min_y) + grp_hdr_h + grp_pad_b;
-                occupied_rects.push((gx, gy, gx + gw.min(220.0), gy + 22.0));
-
-                canvas_layer = canvas_layer.child(
-                    div()
-                        .id(("topo-group", gi))
-                        .absolute()
-                        .left(px(gx))
-                        .top(px(gy))
-                        .w(px(gw))
-                        .h(px(gh))
-                        .overflow_hidden()
-                        .rounded(tokens::RADIUS_LG)
-                        .border_1()
-                        .border_color(nbd)
-                        .bg(nbg.opacity(0.42))
-                        .px(tokens::SPACE_2)
-                        .pt(tokens::SPACE_1)
-                        .child(
-                            h_flex()
-                                .h(px(18.))
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .min_w_0()
-                                .child(status_dot(nfg))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_MICRO)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(nfg)
-                                        .child(SharedString::from(grp.capture_node.clone())),
-                                ),
-                        ),
-                );
             }
         }
 
-        // 2. Vector Bezier directed edge painter (`gpui::canvas`)
+        // 2. Orthogonal rounded-corner wire painter (`gpui::canvas`)
         canvas_layer = canvas_layer.child(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
                     let ox = f32::from(bounds.origin.x);
                     let oy = f32::from(bounds.origin.y);
-                    let arrow_len = 9.0 * zoom_for_canvas.clamp(0.7, 1.25);
-                    let arrow_half_w = 4.2 * zoom_for_canvas.clamp(0.7, 1.25);
+                    if let Ok(mut guard) = origin_ref.lock() {
+                        *guard = (ox, oy);
+                    }
+                    let corner_r = (6.0 * zoom_for_canvas).clamp(3.0, 8.0);
+                    let arrow_len = (7.5 * zoom_for_canvas).clamp(5.0, 9.0);
+                    let arrow_half_w = (3.4 * zoom_for_canvas).clamp(2.4, 4.2);
 
                     for edge in &painted_edges_for_canvas {
-                        let mut pb = PathBuilder::stroke(px(edge.width));
-                        pb.move_to(point(px(ox + edge.p0.0), px(oy + edge.p0.1)));
-                        pb.cubic_bezier_to(
-                            point(px(ox + edge.p3.0), px(oy + edge.p3.1)),
-                            point(px(ox + edge.c1.0), px(oy + edge.c1.1)),
-                            point(px(ox + edge.c2.0), px(oy + edge.c2.1)),
+                        paint_orthogonal_wire(
+                            window,
+                            ox,
+                            oy,
+                            &edge.points,
+                            edge.color,
+                            edge.width,
+                            corner_r,
+                            arrow_len,
+                            arrow_half_w,
                         );
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, edge.color);
-                        }
-
-                        // Tangent direction at endpoint `t = 1` is `p3 - c2`
-                        let tx = edge.p3.0 - edge.c2.0;
-                        let ty = edge.p3.1 - edge.c2.1;
-                        let len = (tx * tx + ty * ty).sqrt();
-                        if len > 0.001 {
-                            let ux = tx / len;
-                            let uy = ty / len;
-                            let px_perp = -uy;
-                            let py_perp = ux;
-                            let tip = (ox + edge.p3.0, oy + edge.p3.1);
-                            let base = (tip.0 - ux * arrow_len, tip.1 - uy * arrow_len);
-                            let left = (
-                                base.0 + px_perp * arrow_half_w,
-                                base.1 + py_perp * arrow_half_w,
-                            );
-                            let right = (
-                                base.0 - px_perp * arrow_half_w,
-                                base.1 - py_perp * arrow_half_w,
-                            );
-                            let mut ab = PathBuilder::fill();
-                            ab.move_to(point(px(tip.0), px(tip.1)));
-                            ab.line_to(point(px(left.0), px(left.1)));
-                            ab.line_to(point(px(right.0), px(right.1)));
-                            ab.line_to(point(px(tip.0), px(tip.1)));
-                            if let Ok(arrow) = ab.build() {
-                                window.paint_path(arrow, edge.color);
-                            }
-                        }
                     }
                 },
             )
@@ -1124,147 +1408,94 @@ impl WirefinApp {
             .inset_0(),
         );
 
-        // 3. Collision-free edge metric pills (prioritized: active/selected > error > traffic).
-        // Each pill probes multiple positions along its own Bézier curve and is suppressed in
-        // dense idle views when no non-overlapping slot exists; hovering/selecting any node
-        // immediately isolates its 1-hop neighborhood so all connected pills fit cleanly.
-        let compact_pills = zoom < 0.75;
-        let max_idle_pills = if zoom < 0.45 {
-            8usize
-        } else if zoom < 0.65 {
-            12usize
-        } else {
-            18usize
-        };
-        let mut pill_order: Vec<usize> = (0..edge_candidates.len()).collect();
-        pill_order.sort_by(|&a, &b| {
-            let ea = edge_candidates[a].edge;
-            let eb = edge_candidates[b].edge;
-            let a_pinned = self.topology_state.selected_edge.as_deref() == Some(ea.id.as_str())
-                || self.topology_state.hovered_edge.as_deref() == Some(ea.id.as_str());
-            let b_pinned = self.topology_state.selected_edge.as_deref() == Some(eb.id.as_str())
-                || self.topology_state.hovered_edge.as_deref() == Some(eb.id.as_str());
-            let a_err = ea.severity == Severity::Error || ea.error_count > 0;
-            let b_err = eb.severity == Severity::Error || eb.error_count > 0;
-            let a_score = ea
-                .total_bytes
-                .saturating_add((ea.request_count as u64) * 2048);
-            let b_score = eb
-                .total_bytes
-                .saturating_add((eb.request_count as u64) * 2048);
-            b_pinned
-                .cmp(&a_pinned)
-                .then_with(|| b_err.cmp(&a_err))
-                .then_with(|| b_score.cmp(&a_score))
-        });
+        // 3. Focused 1-hop edge pills ONLY when hovering/selecting a node or wire
+        //    (keeps the default canvas 100% clean & clutter-free like the reference diagram!).
+        if has_focus {
+            let compact_pills = zoom < 0.78;
+            for (ei, (edge, pts, base_col)) in focused_edge_pills.iter().enumerate() {
+                let eid = edge.id.clone();
+                let is_sel = self.topology_state.selected_edge.as_deref() == Some(eid.as_str());
+                let is_hov = self.topology_state.hovered_edge.as_deref() == Some(eid.as_str());
+                let is_pinned = is_sel || is_hov;
+                let pill_txt = edge_pill_summary(edge, metric_mode, compact_pills && !is_pinned);
+                let pill_w = ((pill_txt.chars().count() as f32) * 6.5 + 16.0).clamp(52.0, 184.0);
+                let pill_h = 20.0_f32;
+                let pos =
+                    find_pill_pos_on_polyline(pts, pill_w, pill_h, &occupied_rects).or_else(|| {
+                        is_pinned.then(|| {
+                            let (cx, cy) = sample_polyline_at(pts, 0.5).unwrap_or((0.0, 0.0));
+                            (cx - pill_w * 0.5, cy - pill_h * 0.5)
+                        })
+                    });
+                let Some((left_x, top_y)) = pos else {
+                    continue;
+                };
+                occupied_rects.push((left_x, top_y, left_x + pill_w, top_y + pill_h));
 
-        let mut placed_pills = 0usize;
-        for ei in pill_order {
-            let cand = &edge_candidates[ei];
-            if has_focus && !cand.is_lit {
-                continue;
-            }
-            let edge = cand.edge;
-            let eid = edge.id.clone();
-            let is_sel = self.topology_state.selected_edge.as_deref() == Some(eid.as_str());
-            let is_hov = self.topology_state.hovered_edge.as_deref() == Some(eid.as_str());
-            let is_pinned = is_sel || is_hov;
-            if !has_focus && placed_pills >= max_idle_pills && !is_pinned {
-                continue;
-            }
-
-            let pill_txt = edge_pill_summary(edge, metric_mode, compact_pills && !is_pinned);
-            let pill_w = ((pill_txt.chars().count() as f32) * 6.6 + 16.0).clamp(54.0, 176.0);
-            let pill_h = 20.0_f32;
-            let pos = find_collision_free_pill_pos(
-                cand.p0,
-                cand.c1,
-                cand.c2,
-                cand.p3,
-                pill_w,
-                pill_h,
-                &occupied_rects,
-            )
-            .or_else(|| {
-                // Always display the actively hovered/selected edge pill even in tight spots.
-                is_pinned.then_some((cand.mid.0 - pill_w * 0.5, cand.mid.1 - pill_h * 0.5))
-            });
-            let Some((left_x, top_y)) = pos else {
-                continue;
-            };
-            occupied_rects.push((left_x, top_y, left_x + pill_w, top_y + pill_h));
-            placed_pills += 1;
-
-            let eid_hover = eid.clone();
-            let base_col = cand.base_col;
-            let is_lit = cand.is_lit;
-            let tip_txt = edge_tooltip_text(edge);
-            canvas_layer = canvas_layer.child(
-                h_flex()
-                    .id(("topo-edge-pill", ei))
-                    .absolute()
-                    .left(px(left_x))
-                    .top(px(top_y))
-                    .h(px(pill_h))
-                    .px(tokens::SPACE_1_5)
-                    .items_center()
-                    .justify_center()
-                    .rounded(tokens::RADIUS_SM)
-                    .border_1()
-                    .border_color(if is_sel {
-                        pal.primary
-                    } else if is_lit {
-                        base_col.opacity(0.6)
-                    } else {
-                        pal.border
-                    })
-                    .bg(if is_sel { pal.primary_bg } else { pal.surface })
-                    .opacity(if is_lit { 1.0 } else { 0.25 })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(pal.surface_hover))
-                    .tooltip(move |window, cx| wf_help_tooltip(tip_txt.clone(), pal, window, cx))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                        if *hovered {
-                            this.topology_state.hovered_edge = Some(eid_hover.clone());
-                        } else if this.topology_state.hovered_edge.as_deref()
-                            == Some(eid_hover.as_str())
-                        {
-                            this.topology_state.hovered_edge = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _window, cx| {
-                            cx.stop_propagation();
-                            this.topology_state.selected_node = None;
-                            this.topology_state.selected_edge = Some(eid.clone());
+                let eid_hover = eid.clone();
+                let tip_txt = edge_tooltip_text(edge, is_zh);
+                let pill_fg = if is_sel { pal.primary } else { *base_col };
+                canvas_layer = canvas_layer.child(
+                    h_flex()
+                        .id(("topo-edge-pill", ei))
+                        .absolute()
+                        .left(px(left_x))
+                        .top(px(top_y))
+                        .h(px(pill_h))
+                        .px(tokens::SPACE_1_5)
+                        .items_center()
+                        .justify_center()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(if is_sel {
+                            pal.primary
+                        } else {
+                            base_col.opacity(0.65)
+                        })
+                        .bg(if is_sel { pal.primary_bg } else { pal.surface })
+                        .shadow_sm()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .tooltip(move |window, cx| {
+                            wf_help_tooltip(tip_txt.clone(), pal, window, cx)
+                        })
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            if *hovered {
+                                this.topology_state.hovered_edge = Some(eid_hover.clone());
+                            } else if this.topology_state.hovered_edge.as_deref()
+                                == Some(eid_hover.as_str())
+                            {
+                                this.topology_state.hovered_edge = None;
+                            }
                             cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_MICRO)
-                            .font_weight(if is_sel {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if is_sel { pal.primary } else { base_col })
-                            .truncate()
-                            .child(SharedString::from(pill_txt)),
-                    ),
-            );
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.topology_state.selected_node = None;
+                                this.topology_state.selected_edge = Some(eid.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pill_fg)
+                                .truncate()
+                                .child(SharedString::from(pill_txt)),
+                        ),
+                );
+            }
         }
 
-        // 4. Crisp native GPUI node cards (3 zoom tiers so labels stay legible at every zoom)
+        // 4. Minimalist architectural node cards (white surface + 3px left status accent bar +
+        //    clean icon + 2-line name/type, with prominent top-right error chip when error_count > 0)
         if let Some(g) = graph {
-            // In Hybrid mode each capture_node already renders its own labeled swimlane box.
-            let show_node_tags =
-                g.distinct_capture_nodes.len() >= 2 && gran != TopologyGranularity::Hybrid;
             let micro_card = zoom < 0.46;
-            let compact_card = zoom < 0.72;
+            let compact_card = zoom < 0.68;
             for (ni, node) in g.nodes.iter().enumerate() {
                 let Some(&(sx, sy)) = node_screen_pos.get(&node.id) else {
                     continue;
@@ -1273,295 +1504,172 @@ impl WirefinApp {
                 let nid_hover = nid.clone();
                 let is_sel = self.topology_state.selected_node.as_deref() == Some(nid.as_str());
                 let is_lit = !has_focus || active_nodes.contains(&nid);
-                let (k_fg, k_bg, k_bd) = node_kind_accent(node.kind, pal);
-                let sev_col = match node.severity {
-                    Severity::Error => pal.red,
-                    Severity::Warn => pal.amber,
-                    Severity::Ok => pal.green,
-                };
+                let (k_fg, _, _) = node_kind_accent(node.kind, pal);
+                let bar_col = node_health_bar_color(node, pal);
                 let border_col = if is_sel {
                     pal.primary
-                } else if node.severity == Severity::Error {
+                } else if node.error_count > 0 || node.severity == Severity::Error {
                     pal.red_bd
-                } else if node.severity == Severity::Warn {
-                    pal.amber_bd
                 } else {
-                    pal.border_strong
+                    pal.border
                 };
-                let total_reqs = node.inbound_requests + node.outbound_requests;
-                let cap_tag = (show_node_tags && !compact_card)
-                    .then(|| node.capture_node.clone())
-                    .flatten();
-                let primary_proto = node.protocols.first().cloned().unwrap_or_default();
-                let node_tip = node_tooltip_text(node);
+                let disp_label = localized_node_label(node, is_zh);
+                let disp_sub = localized_node_subtitle(node, is_zh);
+                let node_tip = node_tooltip_text(node, is_zh);
 
-                let card_base = v_flex()
-                    .id(("topo-node", ni))
-                    .absolute()
-                    .left(px(sx))
-                    .top(px(sy))
-                    .w(px(card_w))
-                    .h(px(card_h))
-                    .px(if micro_card {
-                        tokens::SPACE_1
-                    } else if compact_card {
-                        tokens::SPACE_1_5
-                    } else {
-                        tokens::SPACE_2
-                    })
-                    .py(if micro_card {
-                        tokens::SPACE_0_5
-                    } else if compact_card {
-                        tokens::SPACE_1
-                    } else {
-                        tokens::SPACE_1_5
-                    })
-                    .overflow_hidden()
-                    .justify_center()
-                    .when(!micro_card, |el| el.justify_between())
-                    .rounded(if micro_card {
-                        tokens::RADIUS_MD
-                    } else {
-                        tokens::RADIUS_LG
-                    })
-                    .border_1()
-                    .border_color(border_col)
-                    .bg(if is_sel {
-                        pal.surface_selected
-                    } else {
-                        pal.surface
-                    })
-                    .shadow_sm()
-                    .opacity(if is_lit { 1.0 } else { 0.28 })
-                    .cursor_grab()
-                    .hover(|s| s.border_color(pal.primary))
-                    .tooltip(move |window, cx| wf_help_tooltip(node_tip.clone(), pal, window, cx))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                        if *hovered {
-                            this.topology_state.hovered_node = Some(nid_hover.clone());
-                        } else if this.topology_state.hovered_node.as_deref()
-                            == Some(nid_hover.as_str())
-                        {
-                            this.topology_state.hovered_node = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.topology_state.selected_edge = None;
-                            this.topology_state.selected_node = Some(nid.clone());
-                            let (odx, ody) = this
-                                .topology_state
-                                .node_offsets
-                                .get(&nid)
-                                .copied()
-                                .unwrap_or((0.0, 0.0));
-                            this.topology_state.dragging_node = Some((
-                                nid.clone(),
-                                f32::from(ev.position.x),
-                                f32::from(ev.position.y),
-                                odx,
-                                ody,
-                            ));
-                            cx.notify();
-                        }),
-                    );
-
-                let card = if micro_card {
-                    // Ultra-compact overview card: zero box chrome so the service/IP label stays readable.
-                    card_base.child(
-                        h_flex()
-                            .gap(tokens::SPACE_1)
-                            .items_center()
-                            .min_w_0()
-                            .child(status_dot(sev_col))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_MICRO)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.fg)
-                                    .child(SharedString::from(node.label.clone())),
-                            ),
-                    )
-                } else if compact_card {
-                    // Mid-zoom card: inline colored icon (no 22x22 box) + readable mono label + optional meta line.
-                    card_base
-                        .child(
-                            h_flex()
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .min_w_0()
-                                .child(wf_icon_colored(
-                                    node_kind_icon(node.kind),
-                                    tokens::ICON_XS,
-                                    k_fg,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(tokens::FONT_MICRO)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.fg)
-                                        .child(SharedString::from(node.label.clone())),
-                                )
-                                .child(status_dot(sev_col)),
-                        )
-                        .when(card_h >= 38.0, |el| {
-                            let proto_short = short_proto_label(&primary_proto);
-                            let meta_txt = if !proto_short.is_empty() {
-                                format!("{proto_short} · {}", format_compact_count(total_reqs))
-                            } else {
-                                format!("{} req", format_compact_count(total_reqs))
-                            };
-                            el.child(
-                                h_flex()
-                                    .gap(tokens::SPACE_1)
-                                    .items_center()
-                                    .justify_between()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_MICRO)
-                                            .text_color(pal.muted)
-                                            .child(SharedString::from(meta_txt)),
-                                    )
-                                    .when(node.error_count > 0, |row| {
-                                        row.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .font_family(mono.clone())
-                                                .text_size(tokens::FONT_MICRO)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(pal.red)
-                                                .child(SharedString::from(format!(
-                                                    "{}!",
-                                                    node.error_count
-                                                ))),
-                                        )
-                                    }),
-                            )
+                canvas_layer = canvas_layer.child(
+                    h_flex()
+                        .id(("topo-node", ni))
+                        .absolute()
+                        .left(px(sx))
+                        .top(px(sy))
+                        .w(px(card_w))
+                        .h(px(card_h))
+                        .overflow_hidden()
+                        .items_stretch()
+                        .rounded(tokens::RADIUS_MD)
+                        .border_1()
+                        .border_color(border_col)
+                        .bg(if is_sel {
+                            pal.surface_selected
+                        } else {
+                            pal.surface
                         })
-                } else {
-                    // Full-detail card (`zoom >= 0.72`)
-                    card_base
+                        .shadow_sm()
+                        .opacity(if is_lit { 1.0 } else { 0.25 })
+                        .cursor_grab()
+                        .hover(|s| s.border_color(pal.primary))
+                        .tooltip(move |window, cx| {
+                            wf_help_tooltip(node_tip.clone(), pal, window, cx)
+                        })
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            if *hovered {
+                                this.topology_state.hovered_edge = None;
+                                this.topology_state.hovered_node = Some(nid_hover.clone());
+                            } else if this.topology_state.hovered_node.as_deref()
+                                == Some(nid_hover.as_str())
+                            {
+                                this.topology_state.hovered_node = None;
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.topology_state.selected_edge = None;
+                                this.topology_state.selected_node = Some(nid.clone());
+                                let (odx, ody) = this
+                                    .topology_state
+                                    .node_offsets
+                                    .get(&nid)
+                                    .copied()
+                                    .unwrap_or((0.0, 0.0));
+                                this.topology_state.dragging_node = Some((
+                                    nid.clone(),
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    odx,
+                                    ody,
+                                ));
+                                cx.notify();
+                            }),
+                        )
+                        // Left 3px health status bar (green / gray / amber / red)
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .rounded_l(tokens::RADIUS_SM)
+                                .bg(bar_col),
+                        )
+                        // Card body
                         .child(
                             h_flex()
-                                .gap(tokens::SPACE_1_5)
-                                .items_center()
+                                .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .w(px(22.))
-                                        .h(px(22.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(tokens::RADIUS_SM)
-                                        .border_1()
-                                        .border_color(k_bd)
-                                        .bg(k_bg)
-                                        .child(wf_icon_colored(
-                                            node_kind_icon(node.kind),
-                                            tokens::ICON_XS,
-                                            k_fg,
-                                        )),
-                                )
+                                .h_full()
+                                .px(if micro_card {
+                                    tokens::SPACE_1
+                                } else {
+                                    tokens::SPACE_2
+                                })
+                                .gap(if micro_card {
+                                    tokens::SPACE_1
+                                } else {
+                                    tokens::SPACE_2
+                                })
+                                .items_center()
+                                .when(!micro_card, |row| {
+                                    row.child(div().flex_shrink_0().child(wf_icon_colored(
+                                        node_kind_icon(node.kind),
+                                        if compact_card {
+                                            tokens::ICON_XS
+                                        } else {
+                                            tokens::ICON_SM
+                                        },
+                                        if node.error_count > 0 { pal.red } else { k_fg },
+                                    )))
+                                })
                                 .child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
+                                        .gap(tokens::SPACE_0_5)
                                         .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(pal.fg)
-                                                .child(SharedString::from(node.label.clone())),
+                                            h_flex()
+                                                .gap(tokens::SPACE_1)
+                                                .items_center()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(if compact_card {
+                                                            tokens::FONT_MICRO
+                                                        } else {
+                                                            tokens::FONT_COMPACT
+                                                        })
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.fg)
+                                                        .child(SharedString::from(disp_label)),
+                                                )
+                                                .when(node.error_count > 0 && !micro_card, |row| {
+                                                    let err_lbl = if is_zh {
+                                                        format!("{} 错", node.error_count)
+                                                    } else {
+                                                        format!("{} err", node.error_count)
+                                                    };
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(tokens::SPACE_1)
+                                                            .rounded(tokens::RADIUS_XS)
+                                                            .bg(pal.red_bg)
+                                                            .border_1()
+                                                            .border_color(pal.red_bd)
+                                                            .font_family(mono.clone())
+                                                            .text_size(tokens::FONT_MICRO)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.red)
+                                                            .child(SharedString::from(err_lbl)),
+                                                    )
+                                                }),
                                         )
-                                        .when(!node.subtitle.is_empty(), |col| {
+                                        .when(!compact_card && !disp_sub.is_empty(), |col| {
                                             col.child(
                                                 div()
                                                     .truncate()
-                                                    .font_family(mono.clone())
                                                     .text_size(tokens::FONT_MICRO)
                                                     .text_color(pal.muted)
-                                                    .child(SharedString::from(
-                                                        node.subtitle.clone(),
-                                                    )),
+                                                    .child(SharedString::from(disp_sub)),
                                             )
                                         }),
-                                )
-                                .child(status_dot(sev_col)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .justify_between()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap(tokens::SPACE_1)
-                                        .items_center()
-                                        .min_w_0()
-                                        .when(!primary_proto.is_empty(), |row| {
-                                            row.child(pill_badge(
-                                                primary_proto,
-                                                pal.muted,
-                                                pal.shell,
-                                                pal.border,
-                                            ))
-                                        })
-                                        .when_some(cap_tag, |row, tag| {
-                                            let (nfg, nbg, nbd) =
-                                                node_badge_colors(node_color_index(&tag), dark);
-                                            row.child(pill_badge(tag, nfg, nbg, nbd))
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .gap(tokens::SPACE_1)
-                                        .items_center()
-                                        .when(node.error_count > 0, |row| {
-                                            row.child(
-                                                div()
-                                                    .font_family(mono.clone())
-                                                    .text_size(tokens::FONT_MICRO)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.red)
-                                                    .child(SharedString::from(format!(
-                                                        "{} err",
-                                                        node.error_count
-                                                    ))),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .font_family(mono.clone())
-                                                .text_size(tokens::FONT_MICRO)
-                                                .text_color(pal.muted)
-                                                .child(SharedString::from(format!(
-                                                    "{total_reqs} req"
-                                                ))),
-                                        ),
                                 ),
-                        )
-                };
-
-                canvas_layer = canvas_layer.child(card);
+                        ),
+                );
             }
         }
 
@@ -1609,37 +1717,25 @@ impl WirefinApp {
         let detail_drawer: Option<gpui_kit::Div> = if let Some(edge) = selected_edge {
             Some(self.render_topology_edge_drawer(edge, pal, mono.clone(), dark, cx))
         } else if let Some(node) = selected_node {
-            Some(self.render_topology_node_drawer(node, graph, pal, mono.clone(), dark, cx))
+            Some(self.render_topology_node_drawer(node, graph, pal, mono.clone(), dark, is_zh, cx))
         } else {
             None
         };
 
-        let footer_summary = if let Some(g) = graph {
-            let mut txt = format!(
-                "{} {} · {} {} · {} flows",
-                g.nodes.len(),
-                self.t("topo.unit.nodes"),
-                g.edges.len(),
-                self.t("topo.unit.edges"),
-                g.total_flows_considered
-            );
-            if g.filtered_noise_flows > 0 {
-                txt.push_str(&format!(
-                    " · -{} {}",
-                    g.filtered_noise_flows,
-                    self.t("topo.unit.noise_hidden")
-                ));
-            }
-            if g.collapsed_node_count > 0 {
-                txt.push_str(&format!(
-                    " · +{} {}",
-                    g.collapsed_node_count,
-                    self.t("topo.unit.collapsed")
-                ));
-            }
-            txt
+        // Clean minimal footer summary: `{n} 节点 · {m} 链路` (no noisy internal debug strings)
+        let (footer_summary, collapsed_count) = if let Some(g) = graph {
+            (
+                format!(
+                    "{} {} · {} {}",
+                    g.nodes.len(),
+                    self.t("topo.unit.nodes"),
+                    g.edges.len(),
+                    self.t("topo.unit.edges"),
+                ),
+                g.collapsed_node_count,
+            )
         } else {
-            self.t("topo.empty.title").to_string()
+            (self.t("topo.empty.title").to_string(), 0)
         };
 
         let mermaid_text = graph.map(|g| g.to_mermaid()).unwrap_or_default();
@@ -1652,58 +1748,15 @@ impl WirefinApp {
         };
 
         let mut overlay = modal_overlay("topology-modal-backdrop", dark)
-            .p(tokens::SPACE_4)
+            .pt(px(TOPO_TOP_SAFE_INSET))
+            .pb(tokens::SPACE_4)
+            .px(tokens::SPACE_4)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
                     cx.stop_propagation();
                     if this.topology_state.resizing_modal.is_none() {
                         this.topology_open = false;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                let Some(drag) = this.topology_state.resizing_modal else {
-                    return;
-                };
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    this.topology_state.resizing_modal = None;
-                    cx.notify();
-                    return;
-                }
-                let vp = window.viewport_size();
-                let max_w = (f32::from(vp.width) - 32.0).max(TOPO_MODAL_MIN_W);
-                let max_h = (f32::from(vp.height) - 32.0).max(TOPO_MODAL_MIN_H);
-                let dx = f32::from(ev.position.x) - drag.start_mx;
-                let dy = f32::from(ev.position.y) - drag.start_my;
-                // Because the modal card is flex-centered, 2x delta tracks the dragged edge 1:1.
-                let new_w = match drag.edge {
-                    TopoResizeEdge::E | TopoResizeEdge::Se | TopoResizeEdge::Ne => {
-                        (drag.start_w + dx * 2.0).clamp(TOPO_MODAL_MIN_W, max_w)
-                    }
-                    TopoResizeEdge::W | TopoResizeEdge::Sw | TopoResizeEdge::Nw => {
-                        (drag.start_w - dx * 2.0).clamp(TOPO_MODAL_MIN_W, max_w)
-                    }
-                    TopoResizeEdge::N | TopoResizeEdge::S => drag.start_w,
-                };
-                let new_h = match drag.edge {
-                    TopoResizeEdge::S | TopoResizeEdge::Se | TopoResizeEdge::Sw => {
-                        (drag.start_h + dy * 2.0).clamp(TOPO_MODAL_MIN_H, max_h)
-                    }
-                    TopoResizeEdge::N | TopoResizeEdge::Ne | TopoResizeEdge::Nw => {
-                        (drag.start_h - dy * 2.0).clamp(TOPO_MODAL_MIN_H, max_h)
-                    }
-                    TopoResizeEdge::E | TopoResizeEdge::W => drag.start_h,
-                };
-                this.topology_state.modal_w = new_w;
-                this.topology_state.modal_h = new_h;
-                cx.notify();
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _window, cx| {
-                    if this.topology_state.resizing_modal.take().is_some() {
                         cx.notify();
                     }
                 }),
@@ -1967,12 +2020,51 @@ impl WirefinApp {
             .child(
                 modal_footer_bar(pal)
                     .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_CAPTION)
-                            .text_color(pal.muted)
-                            .truncate()
-                            .child(SharedString::from(footer_summary)),
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(SharedString::from(footer_summary)),
+                            )
+                            .when(collapsed_count > 0, |row| {
+                                let expand_lbl = self
+                                    .t("topo.btn.expand_folded")
+                                    .replace("{n}", &collapsed_count.to_string());
+                                row.child(
+                                    h_flex()
+                                        .id("topo-expand-folded")
+                                        .h(px(22.))
+                                        .px(tokens::SPACE_2)
+                                        .items_center()
+                                        .rounded(tokens::RADIUS_SM)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .bg(pal.surface)
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.primary)
+                                        .hover(|s| {
+                                            s.bg(pal.primary_bg).border_color(pal.primary_bd)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.topology_state.max_nodes =
+                                                if this.topology_state.max_nodes < 48 {
+                                                    48
+                                                } else {
+                                                    200
+                                                };
+                                            this.topology_state.reset_viewport();
+                                            cx.notify();
+                                        }))
+                                        .child(SharedString::from(expand_lbl)),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -2067,6 +2159,7 @@ impl WirefinApp {
                                         )
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
+                                                this.topology_state.max_nodes = 24;
                                                 this.topology_state.reset_viewport();
                                                 cx.notify();
                                             }),
@@ -2094,7 +2187,7 @@ impl WirefinApp {
                             ),
                     ),
             )
-            // Edge & corner resize handles (8 directions)
+            // 8-direction resize handles
             .child(
                 div()
                     .id("topo-resize-e")
@@ -2234,18 +2327,171 @@ impl WirefinApp {
 
         overlay = overlay.child(card);
 
+        // Deferred occluding resize drag shield on top of `modal_card` so `modal_card.occlude()`
+        // NEVER swallows mouse-move events while dragging any edge or corner.
         if let Some(drag) = active_resize {
-            let shield = div().id("topo-resize-shield").absolute().inset_0();
+            let shield = div()
+                .id("topo-resize-shield")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                    let Some(active) = this.topology_state.resizing_modal else {
+                        return;
+                    };
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.topology_state.resizing_modal = None;
+                        cx.notify();
+                        return;
+                    }
+                    let vp = window.viewport_size();
+                    let max_w = (f32::from(vp.width) - 32.0).max(TOPO_MODAL_MIN_W);
+                    let max_h =
+                        (f32::from(vp.height) - TOPO_TOP_SAFE_INSET - 16.0).max(TOPO_MODAL_MIN_H);
+                    let dx = f32::from(ev.position.x) - active.start_mx;
+                    let dy = f32::from(ev.position.y) - active.start_my;
+                    // Modal card is centered inside the overlay, so 2x delta keeps the dragged edge under cursor.
+                    let new_w = match active.edge {
+                        TopoResizeEdge::E | TopoResizeEdge::Se | TopoResizeEdge::Ne => {
+                            (active.start_w + dx * 2.0).clamp(TOPO_MODAL_MIN_W, max_w)
+                        }
+                        TopoResizeEdge::W | TopoResizeEdge::Sw | TopoResizeEdge::Nw => {
+                            (active.start_w - dx * 2.0).clamp(TOPO_MODAL_MIN_W, max_w)
+                        }
+                        TopoResizeEdge::N | TopoResizeEdge::S => active.start_w,
+                    };
+                    let new_h = match active.edge {
+                        TopoResizeEdge::S | TopoResizeEdge::Se | TopoResizeEdge::Sw => {
+                            (active.start_h + dy * 2.0).clamp(TOPO_MODAL_MIN_H, max_h)
+                        }
+                        TopoResizeEdge::N | TopoResizeEdge::Ne | TopoResizeEdge::Nw => {
+                            (active.start_h - dy * 2.0).clamp(TOPO_MODAL_MIN_H, max_h)
+                        }
+                        TopoResizeEdge::E | TopoResizeEdge::W => active.start_h,
+                    };
+                    this.topology_state.modal_w = new_w;
+                    this.topology_state.modal_h = new_h;
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        if this.topology_state.resizing_modal.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                );
             let shield = match drag.edge {
                 TopoResizeEdge::E | TopoResizeEdge::W => shield.cursor_ew_resize(),
                 TopoResizeEdge::N | TopoResizeEdge::S => shield.cursor_ns_resize(),
                 TopoResizeEdge::Se | TopoResizeEdge::Nw => shield.cursor_nwse_resize(),
                 TopoResizeEdge::Ne | TopoResizeEdge::Sw => shield.cursor_nesw_resize(),
             };
-            overlay = overlay.child(shield);
+            overlay = overlay.child(deferred(shield).with_priority(60));
         }
 
         overlay
+    }
+
+    fn render_anomaly_reasons_card(
+        &self,
+        reasons: &[TopologyAnomalyItem],
+        pal: UiPalette,
+        mono: SharedString,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let has_err = reasons.iter().any(|r| r.severity == Severity::Error);
+        let (bd, bg, hdr_fg) = if has_err {
+            (pal.red_bd, pal.red_bg, pal.red)
+        } else {
+            (pal.amber_bd, pal.amber_bg, pal.amber)
+        };
+        let mut card = v_flex()
+            .p(tokens::SPACE_2)
+            .gap(tokens::SPACE_1_5)
+            .rounded(tokens::RADIUS_MD)
+            .border_1()
+            .border_color(bd)
+            .bg(bg)
+            .child(
+                h_flex()
+                    .gap(tokens::SPACE_1_5)
+                    .items_center()
+                    .child(wf_icon_colored(
+                        IconName::TriangleAlert,
+                        tokens::ICON_XS,
+                        hdr_fg,
+                    ))
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hdr_fg)
+                            .child(self.t("topo.drawer.error_reasons")),
+                    ),
+            );
+
+        for (ri, item) in reasons.iter().take(6).enumerate() {
+            let col = if item.severity == Severity::Error {
+                pal.red
+            } else {
+                pal.amber
+            };
+            let sample_fid = item.sample_flow_id;
+            card = card.child(
+                h_flex()
+                    .id(("topo-err-reason", ri))
+                    .w_full()
+                    .px(tokens::SPACE_1_5)
+                    .py(tokens::SPACE_1)
+                    .gap(tokens::SPACE_1_5)
+                    .items_center()
+                    .justify_between()
+                    .rounded(tokens::RADIUS_SM)
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .when(sample_fid.is_some(), |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.border_color(col))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some(fid) = sample_fid {
+                                    this.topology_open = false;
+                                    this.select_flow(fid, cx);
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .child(status_dot(col))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(tokens::FONT_MICRO)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(item.reason.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(col)
+                            .child(SharedString::from(format!("×{}", item.count))),
+                    ),
+            );
+        }
+        card
     }
 
     fn render_topology_edge_drawer(
@@ -2334,62 +2580,72 @@ impl WirefinApp {
                                 pill_badge(n.clone(), nfg, nbg, nbd)
                             })),
                     ),
-            )
-            .child(
-                v_flex()
-                    .gap(tokens::SPACE_1_5)
-                    .child(
-                        h_flex()
-                            .gap(tokens::SPACE_1_5)
-                            .child(kpi_box(
-                                self.t("topo.drawer.requests"),
-                                format!("{} req / {} flows", edge.request_count, edge.flow_count),
-                                pal.fg,
-                            ))
-                            .child(kpi_box(
-                                self.t("topo.drawer.latency"),
-                                format!(
-                                    "P50 {} · P95 {}",
-                                    format_ms_opt(edge.p50_ms),
-                                    format_ms_opt(edge.p95_ms)
-                                ),
-                                if edge.p95_ms.is_some_and(|p| p >= 500.0) {
-                                    pal.red
-                                } else if edge.p95_ms.is_some_and(|p| p >= 100.0) {
-                                    pal.amber
-                                } else {
-                                    pal.fg
-                                },
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(tokens::SPACE_1_5)
-                            .child(kpi_box(
-                                self.t("topo.drawer.traffic"),
-                                format!(
-                                    "{} · {} pkts",
-                                    format_bytes(edge.total_bytes),
-                                    edge.packet_count
-                                ),
-                                pal.fg,
-                            ))
-                            .child(kpi_box(
-                                self.t("topo.drawer.net_diag"),
-                                format!(
-                                    "{} retrans · {} RST",
-                                    edge.tcp_retransmissions, edge.tcp_resets
-                                ),
-                                if edge.tcp_resets > 0 {
-                                    pal.red
-                                } else if edge.tcp_retransmissions > 0 {
-                                    pal.amber
-                                } else {
-                                    pal.green
-                                },
-                            )),
-                    ),
             );
+
+        if !edge.error_reasons.is_empty() {
+            drawer_body = drawer_body.child(self.render_anomaly_reasons_card(
+                &edge.error_reasons,
+                pal,
+                mono.clone(),
+                cx,
+            ));
+        }
+
+        drawer_body = drawer_body.child(
+            v_flex()
+                .gap(tokens::SPACE_1_5)
+                .child(
+                    h_flex()
+                        .gap(tokens::SPACE_1_5)
+                        .child(kpi_box(
+                            self.t("topo.drawer.requests"),
+                            format!("{} req / {} flows", edge.request_count, edge.flow_count),
+                            pal.fg,
+                        ))
+                        .child(kpi_box(
+                            self.t("topo.drawer.latency"),
+                            format!(
+                                "P50 {} · P95 {}",
+                                format_ms_opt(edge.p50_ms),
+                                format_ms_opt(edge.p95_ms)
+                            ),
+                            if edge.p95_ms.is_some_and(|p| p >= 500.0) {
+                                pal.red
+                            } else if edge.p95_ms.is_some_and(|p| p >= 100.0) {
+                                pal.amber
+                            } else {
+                                pal.fg
+                            },
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap(tokens::SPACE_1_5)
+                        .child(kpi_box(
+                            self.t("topo.drawer.traffic"),
+                            format!(
+                                "{} · {} pkts",
+                                format_bytes(edge.total_bytes),
+                                edge.packet_count
+                            ),
+                            pal.fg,
+                        ))
+                        .child(kpi_box(
+                            self.t("topo.drawer.net_diag"),
+                            format!(
+                                "{} retrans · {} RST",
+                                edge.tcp_retransmissions, edge.tcp_resets
+                            ),
+                            if edge.tcp_resets > 0 {
+                                pal.red
+                            } else if edge.tcp_retransmissions > 0 {
+                                pal.amber
+                            } else {
+                                pal.green
+                            },
+                        )),
+                ),
+        );
 
         if edge.net_transit_ms.is_some()
             || edge.packet_drop_suspected
@@ -2515,7 +2771,6 @@ impl WirefinApp {
             );
         }
 
-        // Actions
         drawer_body = drawer_body.child(
             v_flex()
                 .gap(tokens::SPACE_1_5)
@@ -2565,7 +2820,7 @@ impl WirefinApp {
         );
 
         v_flex()
-            .w(px(308.))
+            .w(px(320.))
             .h_full()
             .flex_shrink_0()
             .border_l_1()
@@ -2599,6 +2854,7 @@ impl WirefinApp {
             .child(drawer_body)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_topology_node_drawer(
         &self,
         node: &TopologyNode,
@@ -2606,10 +2862,14 @@ impl WirefinApp {
         pal: UiPalette,
         mono: SharedString,
         dark: bool,
+        is_zh: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let node_for_filter = node.clone();
+        let is_collapsed = node.id == COLLAPSED_ID;
         let (k_fg, k_bg, k_bd) = node_kind_accent(node.kind, pal);
+        let disp_label = localized_node_label(node, is_zh);
+        let disp_sub = localized_node_subtitle(node, is_zh);
 
         let connected_edges: Vec<&TopologyEdge> = graph
             .map(|g| {
@@ -2634,7 +2894,16 @@ impl WirefinApp {
                         h_flex()
                             .gap(tokens::SPACE_1_5)
                             .items_center()
-                            .child(pill_badge(node.kind.as_str(), k_fg, k_bg, k_bd))
+                            .child(pill_badge(
+                                if is_collapsed {
+                                    self.t("topo.drawer.folded_badge").to_string()
+                                } else {
+                                    node.kind.as_str().to_string()
+                                },
+                                k_fg,
+                                k_bg,
+                                k_bd,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -2643,16 +2912,16 @@ impl WirefinApp {
                                     .text_size(tokens::FONT_BODY)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
-                                    .child(SharedString::from(node.label.clone())),
+                                    .child(SharedString::from(disp_label)),
                             ),
                     )
-                    .when(!node.subtitle.is_empty(), |col| {
+                    .when(!disp_sub.is_empty(), |col| {
                         col.child(
                             div()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_MICRO)
                                 .text_color(pal.muted)
-                                .child(SharedString::from(node.subtitle.clone())),
+                                .child(SharedString::from(disp_sub)),
                         )
                     })
                     .when(!node.observed_on_nodes.is_empty(), |col| {
@@ -2663,60 +2932,148 @@ impl WirefinApp {
                             }),
                         ))
                     }),
-            )
-            .child(
-                h_flex()
+            );
+
+        if !node.error_reasons.is_empty() {
+            drawer_body = drawer_body.child(self.render_anomaly_reasons_card(
+                &node.error_reasons,
+                pal,
+                mono.clone(),
+                cx,
+            ));
+        }
+
+        drawer_body = drawer_body.child(
+            h_flex()
+                .gap(tokens::SPACE_1_5)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .p(tokens::SPACE_2)
+                        .rounded(tokens::RADIUS_MD)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.muted)
+                                .child(self.t("topo.drawer.in_out")),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_COMPACT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format!(
+                                    "{} in / {} out",
+                                    node.inbound_requests, node.outbound_requests
+                                ))),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .p(tokens::SPACE_2)
+                        .rounded(tokens::RADIUS_MD)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.muted)
+                                .child(self.t("topo.drawer.traffic")),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_COMPACT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format_bytes(node.total_bytes))),
+                        ),
+                ),
+        );
+
+        // If this is the folded node, show the actual folded member nodes + 1-click expand!
+        if is_collapsed && !node.collapsed_members.is_empty() {
+            let mut mlist = v_flex().gap(tokens::SPACE_1);
+            for (mi, member) in node.collapsed_members.iter().take(24).enumerate() {
+                let mlabel = member.label.clone();
+                mlist = mlist.child(
+                    h_flex()
+                        .id(("topo-folded-member", mi))
+                        .px(tokens::SPACE_2)
+                        .py(tokens::SPACE_1)
+                        .gap(tokens::SPACE_1_5)
+                        .items_center()
+                        .justify_between()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(mlabel)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(if member.error_count > 0 {
+                                    pal.red
+                                } else {
+                                    pal.muted
+                                })
+                                .child(SharedString::from(format!(
+                                    "{} · {}",
+                                    member.requests,
+                                    format_bytes(member.total_bytes)
+                                ))),
+                        ),
+                );
+            }
+            drawer_body = drawer_body.child(
+                v_flex()
                     .gap(tokens::SPACE_1_5)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .p(tokens::SPACE_2)
-                            .rounded(tokens::RADIUS_MD)
-                            .border_1()
-                            .border_color(pal.border)
-                            .bg(pal.surface)
-                            .child(
-                                div()
-                                    .text_size(tokens::FONT_MICRO)
-                                    .text_color(pal.muted)
-                                    .child(self.t("topo.drawer.in_out")),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.fg)
-                                    .child(SharedString::from(format!(
-                                        "{} in / {} out",
-                                        node.inbound_requests, node.outbound_requests
-                                    ))),
-                            ),
+                        div()
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(self.t("topo.drawer.folded_members")),
                     )
+                    .child(mlist)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .p(tokens::SPACE_2)
-                            .rounded(tokens::RADIUS_MD)
-                            .border_1()
-                            .border_color(pal.border)
-                            .bg(pal.surface)
-                            .child(
-                                div()
-                                    .text_size(tokens::FONT_MICRO)
-                                    .text_color(pal.muted)
-                                    .child(self.t("topo.drawer.traffic")),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.fg)
-                                    .child(SharedString::from(format_bytes(node.total_bytes))),
-                            ),
+                        action_btn_primary(
+                            "topo-drawer-expand-folded",
+                            self.t("topo.drawer.expand_more"),
+                            false,
+                            pal,
+                        )
+                        .w_full()
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.topology_state.max_nodes = if this.topology_state.max_nodes < 48 {
+                                48
+                            } else {
+                                200
+                            };
+                            this.topology_state.selected_node = None;
+                            this.topology_state.reset_viewport();
+                            cx.notify();
+                        })),
                     ),
             );
+        }
 
         if !connected_edges.is_empty() {
             let mut list = v_flex().gap(tokens::SPACE_1);
@@ -2738,7 +3095,11 @@ impl WirefinApp {
                         .justify_between()
                         .rounded(tokens::RADIUS_SM)
                         .border_1()
-                        .border_color(pal.border)
+                        .border_color(if edge.error_count > 0 {
+                            pal.red_bd
+                        } else {
+                            pal.border
+                        })
                         .bg(pal.surface)
                         .cursor_pointer()
                         .hover(|s| s.bg(pal.surface_hover))
@@ -2789,22 +3150,24 @@ impl WirefinApp {
             );
         }
 
-        drawer_body = drawer_body.child(
-            action_btn_primary(
-                "topo-node-filter-btn",
-                self.t("topo.drawer.filter_node"),
-                false,
-                pal,
-            )
-            .w_full()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                let expr = this.build_node_filter_expr(&node_for_filter);
-                this.apply_topology_filter_expr(expr, window, cx);
-            })),
-        );
+        if !is_collapsed {
+            drawer_body = drawer_body.child(
+                action_btn_primary(
+                    "topo-node-filter-btn",
+                    self.t("topo.drawer.filter_node"),
+                    false,
+                    pal,
+                )
+                .w_full()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let expr = this.build_node_filter_expr(&node_for_filter);
+                    this.apply_topology_filter_expr(expr, window, cx);
+                })),
+            );
+        }
 
         v_flex()
-            .w(px(308.))
+            .w(px(320.))
             .h_full()
             .flex_shrink_0()
             .border_l_1()

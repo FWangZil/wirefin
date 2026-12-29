@@ -594,5 +594,6 @@
   "属于集合": "in set",
   "按采集节点名过滤": "Filter by capture node name",
   "远程主机": "Remote host",
-  "需要 BPF/Npcap 权限才能启用本地通道": "BPF/Npcap permission is required to enable the local channel"
+  "需要 BPF/Npcap 权限才能启用本地通道": "BPF/Npcap permission is required to enable the local channel",
+  "未找到对应的远程主机配置": "Matching remote host profile not found"
 }

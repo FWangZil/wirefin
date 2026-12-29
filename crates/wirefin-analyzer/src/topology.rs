@@ -12,14 +12,14 @@ use wirefin_protocol::{
     extract_otlp_service_names, is_otlp_export_target, reassemble_flow_streams,
 };
 
-const NODE_W: f32 = 216.0;
-const NODE_H: f32 = 68.0;
-const COL_GAP: f32 = 180.0;
+const NODE_W: f32 = 200.0;
+const NODE_H: f32 = 58.0;
+const COL_GAP: f32 = 156.0;
 const ROW_GAP: f32 = 34.0;
 const PAD_X: f32 = 64.0;
-const PAD_Y: f32 = 56.0;
+const PAD_Y: f32 = 76.0;
 const GROUP_PAD: f32 = 24.0;
-const GROUP_HEADER_H: f32 = 42.0;
+const GROUP_HEADER_H: f32 = 40.0;
 
 const COLLAPSED_NODE_ID: &str = "__collapsed__";
 
@@ -105,6 +105,26 @@ impl Default for TopologyOptions {
     }
 }
 
+/// Structured anomaly or error reason aggregated on a node or edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyAnomalyItem {
+    pub reason: String,
+    pub count: usize,
+    pub severity: Severity,
+    pub sample_flow_id: Option<FlowId>,
+}
+
+/// Summary of a member node folded into the `__collapsed__` anti-hairball group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollapsedMemberBrief {
+    pub id: String,
+    pub label: String,
+    pub kind: TopologyNodeKind,
+    pub requests: usize,
+    pub total_bytes: u64,
+    pub error_count: usize,
+}
+
 /// A single node (service, host, infra dependency, or collapsed group) in [`TopologyGraph`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopologyNode {
@@ -125,7 +145,9 @@ pub struct TopologyNode {
     pub warn_count: usize,
     pub severity: Severity,
     pub p95_ms: Option<f64>,
+    pub error_reasons: Vec<TopologyAnomalyItem>,
     pub collapsed_member_count: usize,
+    pub collapsed_members: Vec<CollapsedMemberBrief>,
     pub layer: usize,
     pub order_in_layer: usize,
     pub x: f32,
@@ -172,8 +194,10 @@ pub struct TopologyEdge {
     pub net_transit_ms: Option<f64>,
     pub packet_drop_suspected: bool,
     pub severity: Severity,
+    pub error_reasons: Vec<TopologyAnomalyItem>,
     pub top_endpoints: Vec<TopologyEndpointStat>,
     pub bidirectional: bool,
+    pub route_points: Vec<(f32, f32)>,
 }
 
 /// Bounding box grouping member nodes by `capture_node` in [`TopologyGranularity::Hybrid`] mode.
@@ -494,6 +518,7 @@ pub fn build_service_topology(
         error_count: usize,
         warn_count: usize,
         latencies_ms: Vec<f64>,
+        error_reasons: HashMap<(String, Severity), (usize, Option<FlowId>)>,
         collapsed_member_count: usize,
     }
 
@@ -524,6 +549,7 @@ pub fn build_service_topology(
         trace_ids: BTreeSet<String>,
         observed_on_nodes: BTreeSet<String>,
         endpoints: HashMap<(String, String, String), EndpointAcc>,
+        error_reasons: HashMap<(String, Severity), (usize, Option<FlowId>)>,
     }
 
     let mut nodes_map: BTreeMap<String, NodeAcc> = BTreeMap::new();
@@ -559,8 +585,17 @@ pub fn build_service_topology(
 
         // Avoid degenerate self-loops unless both sides are identical in host mode.
         let proto_label = flow.app_proto.label().to_string();
-        let (pkt_count, byte_count, retrans, resets, tls_ms, first_ts_raw, syn_only, has_reply) =
-            scan_flow_metrics(flow);
+        let FlowMetrics {
+            pkt_count,
+            byte_count,
+            retrans,
+            resets,
+            tls_ms,
+            first_ts_raw,
+            syn_only,
+            has_reply,
+            has_tls_alert,
+        } = scan_flow_metrics(flow);
 
         let first_ts_cal = calibrate_ts(
             flow.capture_node.as_deref(),
@@ -596,6 +631,8 @@ pub fn build_service_topology(
             .entry((src_id.clone(), dst_id.clone()))
             .or_default();
 
+        let mut flow_anomalies: Vec<(String, Severity)> = Vec::new();
+
         if !flow_txs.is_empty() {
             for tx in flow_txs {
                 req_count += 1;
@@ -610,6 +647,26 @@ pub fn build_service_topology(
                     flow_errs += 1;
                 } else if is_warn {
                     flow_warns += 1;
+                }
+                if tx.severity != TxSeverity::Ok {
+                    let sev = if is_err {
+                        Severity::Error
+                    } else {
+                        Severity::Warn
+                    };
+                    let status = tx.status_text.trim();
+                    let detail = tx
+                        .error_detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let raw_reason = match (status.is_empty(), detail) {
+                        (false, Some(d)) => format!("{tx_proto} {status}: {d}"),
+                        (false, None) => format!("{tx_proto} {status}"),
+                        (true, Some(d)) => format!("{tx_proto}: {d}"),
+                        (true, None) => format!("{tx_proto} ERR"),
+                    };
+                    flow_anomalies.push((truncate_chars(&raw_reason, 72), sev));
                 }
                 let dur_ms = tx
                     .duration_ns
@@ -661,6 +718,48 @@ pub fn build_service_topology(
             } else if flow.severity == Severity::Warn {
                 flow_warns += 1;
             }
+        }
+
+        // Flow-level transport / TLS / latency diagnostics.
+        if let Some(flag) = flow.flag_text.as_deref().map(str::trim)
+            && !flag.is_empty()
+        {
+            let sev = if flow.severity == Severity::Ok {
+                Severity::Warn
+            } else {
+                flow.severity
+            };
+            flow_anomalies.push((truncate_chars(flag, 72), sev));
+        }
+        if syn_only && !has_reply {
+            flow_anomalies.push(("TCP SYN 无响应 / 连接超时".to_string(), Severity::Error));
+        }
+        if resets > 0 {
+            flow_anomalies.push(("TCP RST 连接重置 / 被拒绝".to_string(), Severity::Error));
+        }
+        if has_tls_alert {
+            flow_anomalies.push(("TLS 握手失败 / 告警".to_string(), Severity::Error));
+        }
+        if retrans > 0 {
+            flow_anomalies.push(("TCP 重传".to_string(), Severity::Warn));
+        }
+        let flow_dur_ms = flow.duration_ms();
+        if flow_dur_ms >= 500.0 && flow.severity == Severity::Error {
+            flow_anomalies.push(("响应高延迟 (≥500ms)".to_string(), Severity::Error));
+        }
+        if flow.severity == Severity::Error
+            && !flow_anomalies.iter().any(|(_, s)| *s == Severity::Error)
+        {
+            flow_anomalies.push(("会话异常".to_string(), Severity::Error));
+        }
+        for (reason, sev) in &flow_anomalies {
+            record_anomaly(
+                &mut edge_entry.error_reasons,
+                reason.clone(),
+                *sev,
+                Some(flow.id),
+                1,
+            );
         }
 
         edge_entry.flow_ids.insert(flow.id);
@@ -716,6 +815,9 @@ pub fn build_service_topology(
             dnode.error_count += flow_errs;
             dnode.warn_count += flow_warns;
             dnode.latencies_ms.extend(flow_latencies);
+            for (reason, sev) in flow_anomalies {
+                record_anomaly(&mut dnode.error_reasons, reason, sev, Some(flow.id), 1);
+            }
             if let Some(kh) = dst_kind_hint {
                 // Strong infra hints overwrite weaker hints.
                 if matches!(
@@ -874,8 +976,10 @@ pub fn build_service_topology(
             net_transit_ms,
             packet_drop_suspected,
             severity,
+            error_reasons: finalize_anomalies(acc.error_reasons),
             top_endpoints,
             bidirectional,
+            route_points: Vec::new(),
         });
     }
 
@@ -969,7 +1073,9 @@ pub fn build_service_topology(
                 warn_count: acc.warn_count,
                 severity,
                 p95_ms,
+                error_reasons: finalize_anomalies(acc.error_reasons),
                 collapsed_member_count: acc.collapsed_member_count,
+                collapsed_members: Vec::new(),
                 layer: 0,
                 order_in_layer: 0,
                 x: 0.0,
@@ -1018,7 +1124,32 @@ pub fn build_service_topology(
                 .collect();
             nodes.retain(|n| keep_ids.contains(&n.id));
 
-            let mut collapsed_node = TopologyNode {
+            let mut collapsed_reasons: Vec<TopologyAnomalyItem> = Vec::new();
+            for n in &folded_nodes {
+                if !n.error_reasons.is_empty() {
+                    merge_anomaly_vecs(&mut collapsed_reasons, n.error_reasons.clone());
+                }
+            }
+            let mut collapsed_members: Vec<CollapsedMemberBrief> = folded_nodes
+                .iter()
+                .map(|n| CollapsedMemberBrief {
+                    id: n.id.clone(),
+                    label: n.label.clone(),
+                    kind: n.kind,
+                    requests: n.inbound_requests + n.outbound_requests,
+                    total_bytes: n.total_bytes,
+                    error_count: n.error_count,
+                })
+                .collect();
+            collapsed_members.sort_by(|a, b| {
+                b.error_count
+                    .cmp(&a.error_count)
+                    .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            collapsed_members.truncate(60);
+
+            let collapsed_node = TopologyNode {
                 id: COLLAPSED_NODE_ID.to_string(),
                 label: format!("Other Nodes ({collapsed_node_count})"),
                 subtitle: format!("{collapsed_node_count} folded"),
@@ -1055,15 +1186,14 @@ pub fn build_service_topology(
                     .fold(None, |acc: Option<f64>, v| {
                         Some(acc.map_or(v, |a| a.max(v)))
                     }),
+                error_reasons: collapsed_reasons,
                 collapsed_member_count: collapsed_node_count,
+                collapsed_members,
                 layer: 0,
                 order_in_layer: 0,
                 x: 0.0,
                 y: 0.0,
             };
-            if folded_nodes.len() == 1 {
-                collapsed_node.label = format!("Other Nodes (1)");
-            }
             nodes.push(collapsed_node);
 
             // Re-route & merge edges pointing to/from folded nodes.
@@ -1110,11 +1240,35 @@ pub fn build_service_topology(
     );
 
     // Build Hybrid capture-node group boxes.
-    let groups = if use_hybrid_swimlanes {
+    let mut groups = if use_hybrid_swimlanes {
         build_group_boxes(&nodes, &distinct_capture_nodes)
     } else {
         Vec::new()
     };
+
+    // Compute clean orthogonal Manhattan channel routing coordinates for all edges.
+    let (min_x, min_y, max_x, max_y) =
+        compute_orthogonal_routes(&nodes, &mut edges, NODE_W, NODE_H);
+    let shift_x = if min_x < 24.0 { 24.0 - min_x } else { 0.0 };
+    let shift_y = if min_y < 24.0 { 24.0 - min_y } else { 0.0 };
+    if shift_x > 0.0 || shift_y > 0.0 {
+        for n in &mut nodes {
+            n.x += shift_x;
+            n.y += shift_y;
+        }
+        for g in &mut groups {
+            g.x += shift_x;
+            g.y += shift_y;
+        }
+        for e in &mut edges {
+            for pt in &mut e.route_points {
+                pt.0 += shift_x;
+                pt.1 += shift_y;
+            }
+        }
+    }
+    let canvas_width = canvas_width.max(max_x + shift_x + PAD_X);
+    let canvas_height = canvas_height.max(max_y + shift_y + PAD_Y);
 
     TopologyGraph {
         granularity: options.granularity,
@@ -1180,6 +1334,356 @@ fn merge_edge_into(dst: &mut TopologyEdge, src: TopologyEdge) {
     let mut obs: BTreeSet<String> = dst.observed_on_nodes.iter().cloned().collect();
     obs.extend(src.observed_on_nodes);
     dst.observed_on_nodes = obs.into_iter().collect();
+
+    if !src.error_reasons.is_empty() {
+        merge_anomaly_vecs(&mut dst.error_reasons, src.error_reasons);
+    }
+}
+
+fn record_anomaly(
+    map: &mut HashMap<(String, Severity), (usize, Option<FlowId>)>,
+    reason: String,
+    severity: Severity,
+    sample_flow_id: Option<FlowId>,
+    count: usize,
+) {
+    let entry = map.entry((reason, severity)).or_insert((0, sample_flow_id));
+    entry.0 += count;
+    if entry.1.is_none() {
+        entry.1 = sample_flow_id;
+    }
+}
+
+fn finalize_anomalies(
+    map: HashMap<(String, Severity), (usize, Option<FlowId>)>,
+) -> Vec<TopologyAnomalyItem> {
+    let mut items: Vec<TopologyAnomalyItem> = map
+        .into_iter()
+        .map(
+            |((reason, severity), (count, sample_flow_id))| TopologyAnomalyItem {
+                reason,
+                count,
+                severity,
+                sample_flow_id,
+            },
+        )
+        .collect();
+    items.sort_by(|a, b| {
+        severity_rank(b.severity)
+            .cmp(&severity_rank(a.severity))
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    items.truncate(6);
+    items
+}
+
+fn merge_anomaly_vecs(dst: &mut Vec<TopologyAnomalyItem>, src: Vec<TopologyAnomalyItem>) {
+    let mut map: HashMap<(String, Severity), (usize, Option<FlowId>)> = HashMap::new();
+    for item in dst.drain(..) {
+        record_anomaly(
+            &mut map,
+            item.reason,
+            item.severity,
+            item.sample_flow_id,
+            item.count,
+        );
+    }
+    for item in src {
+        record_anomaly(
+            &mut map,
+            item.reason,
+            item.severity,
+            item.sample_flow_id,
+            item.count,
+        );
+    }
+    *dst = finalize_anomalies(map);
+}
+
+/// Computes deterministic orthogonal Manhattan channel routing coordinates for every edge.
+///
+/// Returns `(min_x, min_y, max_x, max_y)` spanning all nodes and routed bypass bus lanes.
+pub fn compute_orthogonal_routes(
+    nodes: &[TopologyNode],
+    edges: &mut [TopologyEdge],
+    node_w: f32,
+    node_h: f32,
+) -> (f32, f32, f32, f32) {
+    if nodes.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    let node_by_id: HashMap<&str, &TopologyNode> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    let min_node_x = nodes.iter().map(|n| n.x).fold(f32::INFINITY, f32::min);
+    let min_node_y = nodes.iter().map(|n| n.y).fold(f32::INFINITY, f32::min);
+    let max_node_x = nodes
+        .iter()
+        .map(|n| n.x + node_w)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_node_y = nodes
+        .iter()
+        .map(|n| n.y + node_h)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mid_node_y = (min_node_y + max_node_y) * 0.5;
+
+    if edges.is_empty() {
+        return (min_node_x, min_node_y, max_node_x, max_node_y);
+    }
+
+    let port_pad = (node_h * 0.5).min(10.0);
+    let assign_ports = |node_y: f32, count: usize, rank: usize| -> f32 {
+        if count <= 1 {
+            return node_y + node_h * 0.5;
+        }
+        let span = (node_h - port_pad * 2.0).max(0.0);
+        let step = span / ((count - 1) as f32);
+        node_y + port_pad + step * (rank as f32)
+    };
+
+    // 1. Distributed port anchors (right edge for outgoing, left edge for incoming).
+    let mut out_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut in_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, e) in edges.iter_mut().enumerate() {
+        if node_by_id.contains_key(e.source.as_str()) && node_by_id.contains_key(e.target.as_str())
+        {
+            out_groups.entry(e.source.clone()).or_default().push(idx);
+            in_groups.entry(e.target.clone()).or_default().push(idx);
+        } else {
+            e.route_points.clear();
+        }
+    }
+
+    let mut out_ports: Vec<(f32, f32)> = vec![(0.0, 0.0); edges.len()];
+    let mut in_ports: Vec<(f32, f32)> = vec![(0.0, 0.0); edges.len()];
+
+    for (src_id, group) in &mut out_groups {
+        let src = node_by_id[src_id.as_str()];
+        group.sort_by(|&a, &b| {
+            let da = node_by_id[edges[a].target.as_str()];
+            let db = node_by_id[edges[b].target.as_str()];
+            let ca = da.y + node_h * 0.5;
+            let cb = db.y + node_h * 0.5;
+            ca.partial_cmp(&cb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| da.x.partial_cmp(&db.x).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| edges[a].id.cmp(&edges[b].id))
+        });
+        let count = group.len();
+        for (rank, &eidx) in group.iter().enumerate() {
+            out_ports[eidx] = (src.x + node_w, assign_ports(src.y, count, rank));
+        }
+    }
+
+    for (dst_id, group) in &mut in_groups {
+        let dst = node_by_id[dst_id.as_str()];
+        group.sort_by(|&a, &b| {
+            let sa = node_by_id[edges[a].source.as_str()];
+            let sb = node_by_id[edges[b].source.as_str()];
+            let ca = sa.y + node_h * 0.5;
+            let cb = sb.y + node_h * 0.5;
+            ca.partial_cmp(&cb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| sa.x.partial_cmp(&sb.x).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| edges[a].id.cmp(&edges[b].id))
+        });
+        let count = group.len();
+        for (rank, &eidx) in group.iter().enumerate() {
+            in_ports[eidx] = (dst.x, assign_ports(dst.y, count, rank));
+        }
+    }
+
+    // 2. Partition edges into routing classes.
+    let mut adj_gaps: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut top_bus_edges: Vec<usize> = Vec::new();
+    let mut bot_bus_edges: Vec<usize> = Vec::new();
+    let mut self_loops: Vec<usize> = Vec::new();
+
+    for (idx, e) in edges.iter().enumerate() {
+        let (Some(&src), Some(&dst)) = (
+            node_by_id.get(e.source.as_str()),
+            node_by_id.get(e.target.as_str()),
+        ) else {
+            continue;
+        };
+        if src.id == dst.id {
+            self_loops.push(idx);
+        } else if dst.layer == src.layer + 1 && dst.x > src.x + node_w {
+            adj_gaps.entry(src.layer).or_default().push(idx);
+        } else {
+            let avg_cy = (src.y + dst.y) * 0.5 + node_h * 0.5;
+            if avg_cy <= mid_node_y {
+                top_bus_edges.push(idx);
+            } else {
+                bot_bus_edges.push(idx);
+            }
+        }
+    }
+
+    // Case 1: Adjacent forward edges with dedicated vertical gap tracks.
+    for group in adj_gaps.values_mut() {
+        group.sort_by(|&a, &b| {
+            out_ports[a]
+                .1
+                .partial_cmp(&out_ports[b].1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    in_ports[a]
+                        .1
+                        .partial_cmp(&in_ports[b].1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| edges[a].id.cmp(&edges[b].id))
+        });
+        let count = group.len();
+        for (rank, &eidx) in group.iter().enumerate() {
+            let (x_out, y_out) = out_ports[eidx];
+            let (x_in, y_in) = in_ports[eidx];
+            if (y_out - y_in).abs() < 2.0 {
+                edges[eidx].route_points = simplify_orthogonal(vec![(x_out, y_out), (x_in, y_in)]);
+            } else {
+                let gap = (x_in - x_out).max(0.0);
+                let track_step = ((gap - 36.0) / ((count + 1) as f32)).clamp(6.0, 14.0);
+                let total_span = ((count.saturating_sub(1)) as f32) * track_step;
+                let gap_mid = (x_out + x_in) * 0.5;
+                let raw_track = gap_mid - total_span * 0.5 + (rank as f32) * track_step;
+                let min_track = x_out + 18.0_f32.min(gap * 0.25);
+                let max_track = x_in - 18.0_f32.min(gap * 0.25);
+                let x_track = if min_track <= max_track {
+                    raw_track.clamp(min_track, max_track)
+                } else {
+                    gap_mid
+                };
+                edges[eidx].route_points = simplify_orthogonal(vec![
+                    (x_out, y_out),
+                    (x_track, y_out),
+                    (x_track, y_in),
+                    (x_in, y_in),
+                ]);
+            }
+        }
+    }
+
+    // Track per-column exit/entry stub offsets so bypass vertical lines stay separated.
+    let mut col_exit_counts: HashMap<usize, usize> = HashMap::new();
+    let mut col_entry_counts: HashMap<usize, usize> = HashMap::new();
+    let mut route_bus_group = |group: &mut [usize], is_top: bool, edges: &mut [TopologyEdge]| {
+        group.sort_by(|&a, &b| {
+            let sa = node_by_id[edges[a].source.as_str()];
+            let sb = node_by_id[edges[b].source.as_str()];
+            let da = node_by_id[edges[a].target.as_str()];
+            let db = node_by_id[edges[b].target.as_str()];
+            sa.layer
+                .cmp(&sb.layer)
+                .then_with(|| da.layer.cmp(&db.layer))
+                .then_with(|| edges[a].id.cmp(&edges[b].id))
+        });
+        for (lane, &eidx) in group.iter().enumerate() {
+            let src = node_by_id[edges[eidx].source.as_str()];
+            let dst = node_by_id[edges[eidx].target.as_str()];
+            let (x_out, y_out) = out_ports[eidx];
+            let (x_in, y_in) = in_ports[eidx];
+            let exit_rank = {
+                let c = col_exit_counts.entry(src.layer).or_insert(0);
+                let r = *c;
+                *c += 1;
+                r
+            };
+            let entry_rank = {
+                let c = col_entry_counts.entry(dst.layer).or_insert(0);
+                let r = *c;
+                *c += 1;
+                r
+            };
+            let x_exit = x_out + 18.0 + (exit_rank as f32) * 8.0;
+            let x_entry = x_in - 18.0 - (entry_rank as f32) * 8.0;
+            let y_bus = if is_top {
+                min_node_y - 24.0 - (lane as f32) * 10.0
+            } else {
+                max_node_y + 24.0 + (lane as f32) * 10.0
+            };
+            edges[eidx].route_points = simplify_orthogonal(vec![
+                (x_out, y_out),
+                (x_exit, y_out),
+                (x_exit, y_bus),
+                (x_entry, y_bus),
+                (x_entry, y_in),
+                (x_in, y_in),
+            ]);
+        }
+    };
+
+    // Cases 2 & 3: Multi-column bypass, same-column vertical, and back-edges.
+    route_bus_group(&mut top_bus_edges, true, edges);
+    route_bus_group(&mut bot_bus_edges, false, edges);
+
+    // Self-loops: neat 6-point orthogonal top loop around the node card.
+    self_loops.sort_by(|&a, &b| edges[a].id.cmp(&edges[b].id));
+    for (lane, &eidx) in self_loops.iter().enumerate() {
+        let src = node_by_id[edges[eidx].source.as_str()];
+        let (x_out, y_out) = out_ports[eidx];
+        let (x_in, y_in) = in_ports[eidx];
+        let stub = 20.0 + (lane as f32) * 8.0;
+        let y_top = src.y - 18.0 - (lane as f32) * 10.0;
+        edges[eidx].route_points = simplify_orthogonal(vec![
+            (x_out, y_out),
+            (x_out + stub, y_out),
+            (x_out + stub, y_top),
+            (x_in - stub, y_top),
+            (x_in - stub, y_in),
+            (x_in, y_in),
+        ]);
+    }
+
+    // 3. Compute overall bounds including all routed points.
+    let mut min_x = min_node_x;
+    let mut min_y = min_node_y;
+    let mut max_x = max_node_x;
+    let mut max_y = max_node_y;
+    for e in edges.iter() {
+        for &(px, py) in &e.route_points {
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+fn simplify_orthogonal(points: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    const EPS: f32 = 0.01;
+    let mut dedup: Vec<(f32, f32)> = Vec::with_capacity(points.len());
+    for pt in points {
+        if let Some(last) = dedup.last()
+            && (last.0 - pt.0).abs() <= EPS
+            && (last.1 - pt.1).abs() <= EPS
+        {
+            continue;
+        }
+        dedup.push(pt);
+    }
+    if dedup.len() <= 2 {
+        return dedup;
+    }
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(dedup.len());
+    for pt in dedup {
+        while out.len() >= 2 {
+            let a = out[out.len() - 2];
+            let b = out[out.len() - 1];
+            let same_x = (a.0 - b.0).abs() <= EPS && (b.0 - pt.0).abs() <= EPS;
+            let same_y = (a.1 - b.1).abs() <= EPS && (b.1 - pt.1).abs() <= EPS;
+            if same_x || same_y {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+        out.push(pt);
+    }
+    out
 }
 
 fn assign_layered_layout(
@@ -1575,7 +2079,19 @@ fn resolve_txs_for_flow(
     dissect_protocol_streams(&streams.outbound, &streams.inbound, scheme, hint_h2).transactions
 }
 
-fn scan_flow_metrics(flow: &FlowChain) -> (usize, u64, u32, u32, Option<f64>, u64, bool, bool) {
+struct FlowMetrics {
+    pkt_count: usize,
+    byte_count: u64,
+    retrans: u32,
+    resets: u32,
+    tls_ms: Option<f64>,
+    first_ts_raw: u64,
+    syn_only: bool,
+    has_reply: bool,
+    has_tls_alert: bool,
+}
+
+fn scan_flow_metrics(flow: &FlowChain) -> FlowMetrics {
     let mut pkt_count = 0usize;
     let mut byte_count = 0u64;
     let mut retrans = 0u32;
@@ -1585,6 +2101,7 @@ fn scan_flow_metrics(flow: &FlowChain) -> (usize, u64, u32, u32, Option<f64>, u6
     let mut saw_ts = false;
     let mut saw_syn = false;
     let mut saw_inbound = false;
+    let mut has_tls_alert = false;
 
     for stage in &flow.stages {
         if matches!(stage.kind, StageKind::TlsHandshake) {
@@ -1620,18 +2137,22 @@ fn scan_flow_metrics(flow: &FlowChain) -> (usize, u64, u32, u32, Option<f64>, u6
             if pkt.summary.contains("RST") {
                 resets += 1;
             }
+            if pkt.summary.contains("Alert") || pkt.summary.contains("Fatal") {
+                has_tls_alert = true;
+            }
         }
     }
-    (
+    FlowMetrics {
         pkt_count,
         byte_count,
         retrans,
         resets,
         tls_ms,
-        first_ts,
-        saw_syn,
-        saw_inbound,
-    )
+        first_ts_raw: first_ts,
+        syn_only: saw_syn,
+        has_reply: saw_inbound,
+        has_tls_alert,
+    }
 }
 
 fn calibrate_ts(
@@ -2811,5 +3332,354 @@ mod tests {
             a.y + a.height <= b.y || b.y + b.height <= a.y,
             "expected disjoint Hybrid group boxes, got a={a:?}, b={b:?}"
         );
+    }
+
+    #[test]
+    fn error_reasons_capture_syn_timeout_rst_and_http_500() {
+        use wirefin_protocol::ProtocolKind;
+
+        // 1. TCP SYN without reply (no inbound packet).
+        let mut f_syn = make_flow(
+            1,
+            [10, 0, 0, 1],
+            51001,
+            [10, 0, 0, 2],
+            8080,
+            AppProto::Tcp,
+            "timeout-svc",
+            1_000_000,
+            2_000_000,
+            Severity::Error,
+            None,
+        );
+        f_syn.stages[0].packets.truncate(1); // keep only outbound [SYN]
+
+        // 2. TCP RST.
+        let f_rst = make_flow(
+            2,
+            [10, 0, 0, 1],
+            51002,
+            [10, 0, 0, 3],
+            9090,
+            AppProto::Tcp,
+            "rst-svc",
+            3_000_000,
+            5_000_000,
+            Severity::Error,
+            None,
+        );
+
+        // 3. HTTP 500 with error_detail.
+        let mut f_http = make_flow(
+            3,
+            [10, 0, 0, 1],
+            51003,
+            [10, 0, 0, 4],
+            80,
+            AppProto::Http1,
+            "err-api",
+            5_000_000,
+            10_000_000,
+            Severity::Error,
+            None,
+        );
+        f_http.stages[0].packets[1].summary = "HTTP/1.1 500".to_string();
+        let tx_500 = ProtocolTransaction {
+            kind: ProtocolKind::Http1,
+            index: 0,
+            tag: "#1".to_string(),
+            operation: "GET".to_string(),
+            target: "/boom".to_string(),
+            status_text: "500".to_string(),
+            severity: TxSeverity::Error,
+            error_detail: Some("Internal Server Error".to_string()),
+            duration_ns: Some(8_000_000),
+            response_size: 21,
+            badges: Vec::new(),
+            traces: Vec::new(),
+            curl: None,
+            request: None,
+            response: None,
+        };
+        let mut extra = HashMap::new();
+        extra.insert(FlowId(3), vec![tx_500]);
+
+        let graph =
+            build_service_topology(&[f_syn, f_rst, f_http], &extra, &TopologyOptions::default());
+
+        let syn_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "timeout-svc")
+            .unwrap();
+        assert!(
+            syn_node
+                .error_reasons
+                .iter()
+                .any(|r| r.reason.contains("SYN")
+                    && r.severity == Severity::Error
+                    && r.sample_flow_id == Some(FlowId(1))),
+            "expected SYN timeout reason on node, got {:?}",
+            syn_node.error_reasons
+        );
+        let syn_edge = graph
+            .edges
+            .iter()
+            .find(|e| e.target == syn_node.id)
+            .unwrap();
+        assert!(
+            syn_edge
+                .error_reasons
+                .iter()
+                .any(|r| r.reason.contains("SYN"))
+        );
+
+        let rst_node = graph.nodes.iter().find(|n| n.label == "rst-svc").unwrap();
+        assert!(
+            rst_node
+                .error_reasons
+                .iter()
+                .any(|r| r.reason.contains("RST") && r.severity == Severity::Error),
+            "expected RST reason on node, got {:?}",
+            rst_node.error_reasons
+        );
+        let rst_edge = graph
+            .edges
+            .iter()
+            .find(|e| e.target == rst_node.id)
+            .unwrap();
+        assert!(
+            rst_edge
+                .error_reasons
+                .iter()
+                .any(|r| r.reason.contains("RST"))
+        );
+
+        let http_node = graph.nodes.iter().find(|n| n.label == "err-api").unwrap();
+        assert!(
+            http_node
+                .error_reasons
+                .iter()
+                .any(|r| r.reason.contains("HTTP/1.1 500")
+                    && r.reason.contains("Internal Server Error")),
+            "expected HTTP 500 reason on node, got {:?}",
+            http_node.error_reasons
+        );
+        let http_edge = graph
+            .edges
+            .iter()
+            .find(|e| e.target == http_node.id)
+            .unwrap();
+        assert!(
+            http_edge
+                .error_reasons
+                .iter()
+                .any(|r| r.reason.contains("HTTP/1.1 500"))
+        );
+    }
+
+    #[test]
+    fn collapsed_node_populates_sorted_collapsed_members() {
+        let mut flows = Vec::new();
+        for i in 1..=10u64 {
+            flows.push(make_flow(
+                i,
+                [10, 0, 0, i as u8],
+                50000 + i as u16,
+                [10, 0, 1, 1],
+                8080,
+                AppProto::Http1,
+                "core-api",
+                i * 1_000_000,
+                5_000_000,
+                Severity::Ok,
+                None,
+            ));
+        }
+
+        let graph = build_service_topology(
+            &flows,
+            &HashMap::new(),
+            &TopologyOptions {
+                max_nodes: 5,
+                ..Default::default()
+            },
+        );
+        let collapsed = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == COLLAPSED_NODE_ID)
+            .expect("collapsed node");
+        assert_eq!(collapsed.collapsed_member_count, graph.collapsed_node_count);
+        assert_eq!(
+            collapsed.collapsed_members.len(),
+            graph.collapsed_node_count
+        );
+        assert_eq!(
+            collapsed.label,
+            format!("Other Nodes ({})", graph.collapsed_node_count)
+        );
+        for pair in collapsed.collapsed_members.windows(2) {
+            assert!(
+                (pair[0].error_count, pair[0].total_bytes)
+                    >= (pair[1].error_count, pair[1].total_bytes)
+            );
+        }
+        // Normal nodes must have empty collapsed_members.
+        for n in graph.nodes.iter().filter(|n| n.id != COLLAPSED_NODE_ID) {
+            assert!(n.collapsed_members.is_empty());
+        }
+    }
+
+    #[test]
+    fn orthogonal_routes_are_axis_aligned_distributed_and_avoid_intermediate_cards() {
+        // Chain A (layer 0) -> B (layer 1) -> C (layer 2), plus bypass A -> C and parallel A -> D (layer 1).
+        let f_ab = make_flow(
+            1,
+            [10, 0, 0, 1],
+            50001,
+            [10, 0, 0, 2],
+            8080,
+            AppProto::Http1,
+            "svc-b",
+            0,
+            10_000_000,
+            Severity::Ok,
+            None,
+        );
+        let mut f_bc = make_flow(
+            2,
+            [10, 0, 0, 2],
+            50002,
+            [10, 0, 0, 3],
+            3306,
+            AppProto::MySql,
+            "10.0.0.3",
+            1_000_000,
+            10_000_000,
+            Severity::Ok,
+            None,
+        );
+        f_bc.process = Some(ProcessInfo {
+            pid: 2,
+            name: "svc-b".to_string(),
+            exe_path: None,
+        });
+        let f_ac = make_flow(
+            3,
+            [10, 0, 0, 1],
+            50003,
+            [10, 0, 0, 3],
+            3306,
+            AppProto::MySql,
+            "10.0.0.3",
+            2_000_000,
+            10_000_000,
+            Severity::Ok,
+            None,
+        );
+        let f_ad = make_flow(
+            4,
+            [10, 0, 0, 1],
+            50004,
+            [10, 0, 0, 4],
+            8080,
+            AppProto::Http1,
+            "svc-d",
+            3_000_000,
+            10_000_000,
+            Severity::Ok,
+            None,
+        );
+
+        let graph = build_service_topology(
+            &[f_ab, f_bc, f_ac, f_ad],
+            &HashMap::new(),
+            &TopologyOptions::default(),
+        );
+        assert!(graph.nodes.iter().all(|n| n.x >= 24.0 && n.y >= 24.0));
+
+        let node_by_id: HashMap<&str, &TopologyNode> =
+            graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        // Check every route segment is strictly horizontal or vertical and ends going right.
+        for e in &graph.edges {
+            assert!(
+                e.route_points.len() >= 2,
+                "edge {} missing route points",
+                e.id
+            );
+            for w in e.route_points.windows(2) {
+                let dx = (w[1].0 - w[0].0).abs();
+                let dy = (w[1].1 - w[0].1).abs();
+                assert!(
+                    dx < 0.05 || dy < 0.05,
+                    "edge {} has diagonal segment {:?} -> {:?}",
+                    e.id,
+                    w[0],
+                    w[1]
+                );
+            }
+            let last = e.route_points[e.route_points.len() - 1];
+            let prev = e.route_points[e.route_points.len() - 2];
+            assert!(
+                (last.1 - prev.1).abs() < 0.05 && last.0 > prev.0,
+                "edge {} should end horizontally rightward: {:?} -> {:?}",
+                e.id,
+                prev,
+                last
+            );
+            for &(px, py) in &e.route_points {
+                assert!(
+                    px >= 24.0 && py >= 24.0,
+                    "route point below min bound: ({px}, {py})"
+                );
+            }
+        }
+
+        // Distributed outgoing ports from 10.0.0.1 must have distinct Y positions.
+        let out_ys: Vec<f32> = graph
+            .edges
+            .iter()
+            .filter(|e| e.source == "10.0.0.1")
+            .map(|e| e.route_points[0].1)
+            .collect();
+        assert!(out_ys.len() >= 2);
+        for i in 0..out_ys.len() {
+            for j in (i + 1)..out_ys.len() {
+                assert!(
+                    (out_ys[i] - out_ys[j]).abs() > 1.0,
+                    "expected distributed outgoing ports, got {:?}",
+                    out_ys
+                );
+            }
+        }
+
+        // Bypass edge A -> C must never intersect intermediate card svc-b.
+        if let (Some(bypass), Some(mid)) = (
+            graph
+                .edges
+                .iter()
+                .find(|e| e.source == "10.0.0.1" && e.target.contains("10.0.0.3")),
+            node_by_id.get("svc:svc-b"),
+        ) {
+            for w in bypass.route_points.windows(2) {
+                let x0 = w[0].0.min(w[1].0);
+                let x1 = w[0].0.max(w[1].0);
+                let y0 = w[0].1.min(w[1].1);
+                let y1 = w[0].1.max(w[1].1);
+                let hits_x = x1 > mid.x + 1.0 && x0 < mid.x + NODE_W - 1.0;
+                let hits_y = y1 > mid.y + 1.0 && y0 < mid.y + NODE_H - 1.0;
+                assert!(
+                    !(hits_x && hits_y),
+                    "bypass edge {:?} cuts through svc-b ({}, {}, {}, {})",
+                    bypass.route_points,
+                    mid.x,
+                    mid.y,
+                    NODE_W,
+                    NODE_H
+                );
+            }
+        }
     }
 }

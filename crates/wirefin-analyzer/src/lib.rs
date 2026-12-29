@@ -13,8 +13,9 @@ pub use pcap::{
 };
 pub use report::{build_demo_packets, format_flow_report};
 pub use topology::{
-    TopologyEdge, TopologyEndpointStat, TopologyGranularity, TopologyGraph, TopologyGroupBox,
-    TopologyNode, TopologyNodeKind, TopologyOptions, build_service_topology,
+    CollapsedMemberBrief, TopologyAnomalyItem, TopologyEdge, TopologyEndpointStat,
+    TopologyGranularity, TopologyGraph, TopologyGroupBox, TopologyNode, TopologyNodeKind,
+    TopologyOptions, build_service_topology, compute_orthogonal_routes,
 };
 pub use trace_graph::{
     TraceSpanCorrelation, TraceSpanNode, TraceSummary, TraceWaterfall, build_trace_waterfall,

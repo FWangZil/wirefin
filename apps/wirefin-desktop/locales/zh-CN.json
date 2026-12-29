@@ -509,5 +509,17 @@
   "capture.quick_single_tip": "仅抓取此网卡",
   "capture.local_ready": "本机抓包权限已就绪",
   "capture.footer.none_selected": "未勾选通道，将默认启动当前编辑项",
-  "capture.btn.start_multi": "开始多通道抓包 ({n})"
+  "capture.btn.start_multi": "开始多通道抓包 ({n})",
+  "filter.reset": "重置筛选",
+  "nodes.popover.reconnect": "重连",
+  "ssh.btn.save_only": "仅保存",
+  "ssh.btn.verify_save": "验证并保存",
+  "ssh.btn.verifying": "验证中…",
+  "ssh.dup_badge": "重复",
+  "ssh.dup_warning": "该主机配置与「{host}」重复（相同用户、地址与端口），请勿重复添加或修改后再保存",
+  "topo.btn.expand_folded": "展开其余 {n} 节点",
+  "topo.drawer.error_reasons": "异常根因",
+  "topo.drawer.expand_more": "展开更多节点",
+  "topo.drawer.folded_badge": "其余低频节点 ({n})",
+  "topo.drawer.folded_members": "已折叠成员"
 }
