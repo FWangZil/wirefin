@@ -1,30 +1,39 @@
 //! Cross-platform packet capture abstraction, native live backends, replay source, and batch coalescing.
+//!
+//! When built with `default-features = false`, this crate compiles with `#![forbid(unsafe_code)]`,
+//! exposing only the transport-agnostic remote SSH capture engine (`RemoteExecTransport` /
+//! `RemotePacketSource`), streaming PCAP/PCAPNG reader, replay source, and batching utilities.
 
+#![cfg_attr(not(feature = "local-pcap"), forbid(unsafe_code))]
+
+#[cfg(feature = "ebpf-remote")]
 pub mod ebpf_remote;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "local-pcap", any(target_os = "macos", target_os = "linux")))]
 pub mod macos;
 pub mod pcap_stream;
 pub mod platform;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "local-pcap", target_os = "macos"))]
 pub mod proc_macos;
 pub mod remote;
 pub mod replay;
 pub mod source;
+#[cfg(feature = "ssh-cli")]
 pub mod ssh_cli;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "local-pcap", target_os = "windows"))]
 pub mod windows;
 
+#[cfg(feature = "ebpf-remote")]
 pub use ebpf_remote::{
     EbpfEngineKind, EbpfTlsStack, RemoteEbpfCapability, RemoteEbpfConfig, StderrKeylogRouter,
     default_local_ebpf_probe_hint, discover_local_ebpf_probe,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "local-pcap", any(target_os = "macos", target_os = "linux")))]
 pub use macos::{LibpcapSource, list_live_interfaces};
 pub use pcap_stream::StreamingPcapReader;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "local-pcap", target_os = "macos"))]
 pub use platform::request_bpf_permission_persistent;
 pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "local-pcap", target_os = "macos"))]
 pub use proc_macos::ProcessIndex;
 pub use remote::{
     RemoteCaptureConfig, RemoteCaptureStream, RemoteExecTransport, RemotePacketSource,
@@ -37,8 +46,9 @@ pub use source::{
     BatchAccumulator, CaptureConfig, CaptureStatus, DEFAULT_FLUSH_INTERVAL, DEFAULT_MAX_BATCH_SIZE,
     PacketSource,
 };
+#[cfg(feature = "ssh-cli")]
 pub use ssh_cli::OpenSshCliTransport;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "local-pcap", target_os = "windows"))]
 pub use windows::{LibpcapSource, is_npcap_available, list_live_interfaces};
 
 #[cfg(test)]
@@ -120,7 +130,10 @@ mod tests {
         assert!(!default_interfaces().is_empty());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(all(
+        feature = "local-pcap",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
     #[test]
     fn libpcap_lists_interfaces_or_reports_error_cleanly() {
         match list_live_interfaces() {
@@ -138,7 +151,7 @@ mod tests {
         assert_eq!(src.status(), &CaptureStatus::Idle);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "local-pcap", target_os = "macos"))]
     #[test]
     fn libproc_resolves_bound_udp_socket_to_current_pid() {
         let sock = match std::net::UdpSocket::bind("127.0.0.1:0") {

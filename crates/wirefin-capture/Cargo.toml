@@ -6,8 +6,20 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["local-pcap", "ssh-cli", "ebpf-remote"]
+# Native OS live packet capture backends (`libpcap` / Npcap `wpcap.dll` / macOS `libproc`).
+# Disable when embedding only remote SSH capture to compile with zero `unsafe` code and no OS pcap library links.
+local-pcap = []
+# Local OpenSSH CLI subprocess transport (`OpenSshCliTransport`).
+# Disable when the host supplies its own `RemoteExecTransport` implementation.
+ssh-cli = []
+# Optional remote Linux eBPF uprobe TLS key-extraction and `/dev/shm` probe injection.
+# Disable to keep remote SSH capture strictly read-only (`tcpdump` / `dumpcap` streaming only).
+ebpf-remote = []
+
 [lints.rust]
-# Only wirefin-capture talks directly to OS capture libraries (libpcap / Npcap).
+# Only the `local-pcap` feature talks directly to OS capture libraries (libpcap / Npcap / libproc).
 unsafe_code = "allow"
 
 [dependencies]

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use wirefin_core::CoreError;
 
+#[cfg(feature = "ebpf-remote")]
 use crate::ebpf_remote::StderrKeylogRouter;
 use crate::remote::{
     RemoteCaptureStream, RemoteExecTransport, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
@@ -495,32 +496,50 @@ impl RemoteExecTransport for OpenSshCliTransport {
         let stderr = child.stderr.take();
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let keylog_queue = Arc::new(Mutex::new(VecDeque::new()));
+        #[cfg(feature = "ebpf-remote")]
         let ebpf_status = Arc::new(Mutex::new(None));
 
         if let Some(mut err_pipe) = stderr {
             let tail_clone = Arc::clone(&stderr_tail);
+            #[cfg(feature = "ebpf-remote")]
             let keylog_clone = Arc::clone(&keylog_queue);
+            #[cfg(feature = "ebpf-remote")]
             let status_clone = Arc::clone(&ebpf_status);
             thread::Builder::new()
                 .name("wirefin-ssh-stderr".to_string())
                 .spawn(move || {
+                    #[cfg(feature = "ebpf-remote")]
                     let mut router = StderrKeylogRouter::new();
                     let mut buf = [0u8; 1024];
                     loop {
                         match err_pipe.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
+                                #[cfg(feature = "ebpf-remote")]
                                 router.push_chunk(
                                     &buf[..n],
                                     &tail_clone,
                                     &keylog_clone,
                                     &status_clone,
                                 );
+                                #[cfg(not(feature = "ebpf-remote"))]
+                                if let Ok(mut tail) = tail_clone.lock() {
+                                    tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+                                    if tail.len() > 8192 {
+                                        let drop_to = tail.len() - 4096;
+                                        let mut idx = drop_to;
+                                        while !tail.is_char_boundary(idx) && idx < tail.len() {
+                                            idx += 1;
+                                        }
+                                        tail.drain(..idx);
+                                    }
+                                }
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         }
                     }
+                    #[cfg(feature = "ebpf-remote")]
                     router.flush(&tail_clone, &keylog_clone, &status_clone);
                 })
                 .ok();
@@ -536,6 +555,7 @@ impl RemoteExecTransport for OpenSshCliTransport {
             reader: Box::new(stdout),
             stderr_tail,
             keylog_queue,
+            #[cfg(feature = "ebpf-remote")]
             ebpf_status,
             stop_fn,
         })

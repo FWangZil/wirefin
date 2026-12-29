@@ -314,7 +314,7 @@ pub fn check_capture_permission() -> PermissionState {
             install_hint,
         }
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "local-pcap"))]
     {
         if crate::windows::is_npcap_available() {
             PermissionState::Ready
@@ -322,6 +322,13 @@ pub fn check_capture_permission() -> PermissionState {
             PermissionState::NeedsNpcap {
                 install_hint: "未检测到 Npcap 驱动：请安装 Npcap（建议取消勾选「仅管理员」以允许普通用户实时抓包）；离线 .pcapng 分析不受影响".to_string(),
             }
+        }
+    }
+    #[cfg(all(target_os = "windows", not(feature = "local-pcap")))]
+    {
+        PermissionState::NeedsNpcap {
+            install_hint: "当前构建未启用 local-pcap 本地抓包特性（仅支持远程 SSH 抓包与离线分析）"
+                .to_string(),
         }
     }
     #[cfg(target_os = "linux")]
@@ -418,7 +425,7 @@ pub fn default_interfaces() -> Vec<InterfaceInfo> {
 
 /// Installs a lightweight `com.wirefin.ChmodBPF` LaunchDaemon (~600B) via macOS native
 /// administrator authorization so `/dev/bpf*` stays readable by `access_bpf` across reboots.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "local-pcap"))]
 pub fn request_bpf_permission_persistent() -> Result<(), String> {
     use std::process::Command;
 
@@ -479,7 +486,7 @@ pub fn request_bpf_permission_persistent() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "local-pcap"))]
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
