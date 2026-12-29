@@ -31,6 +31,11 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 <p align="center">
   <img alt="Wirefin Desktop Workbench" src="assets/screenshots/workbench-dark.jpg" width="100%">
 </p>
+<p align="center">
+  <img alt="Wirefin Multi-Node Hybrid Service Call Topology" src="assets/screenshots/topology-dark.jpg" width="100%">
+  <br>
+  <sub>Multi-node flow workbench with AI root-cause analysis &amp; hybrid service topology captured in <a href="fixtures/demo-topology.pcapng"><code>fixtures/demo-topology.pcapng</code></a></sub>
+</p>
 
 ## Key Capabilities
 
@@ -251,7 +256,7 @@ scripts/
   package-macos-app.sh  Native macOS Wirefin.app & DMG packager
   package-linux-deb.sh  Debian/Ubuntu/Kylin/UOS .deb package builder
 docs/                UI design spec & implementation plan
-fixtures/            Deterministic sample capture (demo.pcapng)
+fixtures/            Deterministic sample captures (demo.pcapng & demo-topology.pcapng)
 ```
 
 ## Documentation

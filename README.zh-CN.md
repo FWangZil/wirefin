@@ -31,6 +31,11 @@
 <p align="center">
   <img alt="Wirefin 桌面分析工作台" src="assets/screenshots/workbench-dark.jpg" width="100%">
 </p>
+<p align="center">
+  <img alt="Wirefin 多节点混合服务调用拓扑图" src="assets/screenshots/topology-dark.jpg" width="100%">
+  <br>
+  <sub>多节点会话链工作台（含 AI 根因取证）与混合模式服务调用拓扑图 — 示例抓包：<a href="fixtures/demo-topology.pcapng"><code>fixtures/demo-topology.pcapng</code></a></sub>
+</p>
 
 ## 核心能力
 
@@ -251,7 +256,7 @@ scripts/
   package-macos-app.sh  macOS 原生 Wirefin.app 与 DMG 打包脚本
   package-linux-deb.sh  Debian / Ubuntu / 麒麟 / UOS .deb 打包脚本
 docs/                UI 设计规范与实施方案
-fixtures/            内置确定性演示抓包样本（demo.pcapng）
+fixtures/            内置确定性演示抓包样本（demo.pcapng 与 demo-topology.pcapng）
 ```
 
 ## 相关文档
