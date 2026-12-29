@@ -9379,6 +9379,30 @@ impl WirefinApp {
                             )
                         },
                     )
+                    .when(!self.flows.is_empty(), |el| {
+                        el.child(
+                            toolbar_pill_btn(
+                                "tb-topology-toggle",
+                                IconName::Globe,
+                                self.t("status.topology"),
+                                self.topology_open,
+                                pal.primary,
+                                pal.primary_bg,
+                                pal.primary_bd,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| {
+                                    if this.topology_open {
+                                        this.topology_open = false;
+                                        cx.notify();
+                                    } else {
+                                        this.open_topology_modal(None, cx);
+                                    }
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         toolbar_pill_btn(
                             "ai-toggle",
@@ -30021,29 +30045,6 @@ impl WirefinApp {
                                     .text_color(if err_count > 0 { pal.red } else { muted })
                                     .child(SharedString::from(label)),
                             )
-                    })
-                    .when(!self.flows.is_empty(), |row| {
-                        row.child(div().w(px(1.)).h(px(12.)).bg(border)).child(
-                            h_flex()
-                                .id("status-topology-btn")
-                                .h(px(18.))
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .px(tokens::SPACE_1_5)
-                                .rounded(tokens::RADIUS_SM)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(pal.surface_hover))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.open_topology_modal(None, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_CAPTION)
-                                        .text_color(muted)
-                                        .child(self.t("status.topology")),
-                                ),
-                        )
                     })
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(

@@ -427,7 +427,7 @@
   "security.app.empty": "No operational logs yet (app startup and WARN/ERROR events log automatically to wirefin.log.jsonl)",
   "ai.tip.redact_off_tls": "Warning: Decrypted TLS keys are active while redaction is OFF; cloud models may receive sensitive plaintext (click to enable)",
   "menu.file.append_pcap": "Append Capture File as Node…",
-  "menu.tools.topology": "Service & Node Topology",
+  "menu.tools.topology": "Topology & Trace…",
   "flows.group.node": "By Node",
   "flows.unknown_node": "Untagged Node",
   "status.multi_node_running": "Multi-Node",

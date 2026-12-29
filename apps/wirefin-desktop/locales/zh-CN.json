@@ -427,7 +427,7 @@
   "security.app.empty": "暂无运行日志（应用启动及 WARN/ERROR 异常会自动记入 wirefin.log.jsonl）",
   "ai.tip.redact_off_tls": "警告：当前会话含 TLS 解密密钥且脱敏已关闭，发送云端模型可能外泄明文凭据（点击开启脱敏）",
   "menu.file.append_pcap": "追加合并抓包文件为新节点…",
-  "menu.tools.topology": "服务/节点调用拓扑图",
+  "menu.tools.topology": "调用拓扑与 Trace…",
   "flows.group.node": "按节点",
   "flows.unknown_node": "未标记节点",
   "status.multi_node_running": "多机采集中",
