@@ -521,5 +521,11 @@
   "topo.drawer.error_reasons": "异常根因",
   "topo.drawer.expand_more": "展开更多节点",
   "topo.drawer.folded_badge": "其余低频节点 ({n})",
-  "topo.drawer.folded_members": "已折叠成员"
+  "topo.drawer.folded_members": "已折叠成员",
+  "topo.tab.graph": "拓扑",
+  "topo.tab.trace": "Trace",
+  "topo.scope.nodes_count": "{n} 节点",
+  "topo.scope.nodes_header": "按采集节点多选",
+  "topo.scope.clear_nodes": "清空",
+  "topo.trace.view_graph": "查看此 Trace 拓扑"
 }

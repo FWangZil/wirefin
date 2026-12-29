@@ -521,5 +521,11 @@
   "topo.drawer.error_reasons": "Root Causes",
   "topo.drawer.expand_more": "Expand More Nodes",
   "topo.drawer.folded_badge": "Other Nodes ({n})",
-  "topo.drawer.folded_members": "Folded Members"
+  "topo.drawer.folded_members": "Folded Members",
+  "topo.tab.graph": "Topology",
+  "topo.tab.trace": "Trace",
+  "topo.scope.nodes_count": "{n} nodes",
+  "topo.scope.nodes_header": "Capture Nodes (Multi)",
+  "topo.scope.clear_nodes": "Clear",
+  "topo.trace.view_graph": "View Trace Topology"
 }

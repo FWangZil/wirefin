@@ -379,7 +379,12 @@ pub fn apply_wirefin_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mu
     theme.colors.input = pal.border;
     theme.colors.ring = pal.primary_bd;
     theme.colors.caret = pal.primary;
-    theme.colors.selection = pal.primary_bg;
+    // High-contrast translucent Apple blue text selection so highlights pop in dark mode.
+    theme.colors.selection = if mode.is_dark() {
+        hsla(211. / 360., 0.90, 0.56, 0.44)
+    } else {
+        hsla(211. / 360., 0.95, 0.50, 0.24)
+    };
     theme.colors.accent = pal.primary;
     theme.colors.accent_foreground = pal.primary_fg;
     theme.tokens.accent = pal.primary.into();

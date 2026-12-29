@@ -12,14 +12,14 @@ use wirefin_protocol::{
     extract_otlp_service_names, is_otlp_export_target, reassemble_flow_streams,
 };
 
-const NODE_W: f32 = 200.0;
-const NODE_H: f32 = 58.0;
-const COL_GAP: f32 = 156.0;
-const ROW_GAP: f32 = 34.0;
-const PAD_X: f32 = 64.0;
-const PAD_Y: f32 = 76.0;
-const GROUP_PAD: f32 = 24.0;
-const GROUP_HEADER_H: f32 = 40.0;
+const NODE_W: f32 = 216.0;
+const NODE_H: f32 = 44.0;
+const COL_GAP: f32 = 104.0;
+const ROW_GAP: f32 = 14.0;
+const PAD_X: f32 = 40.0;
+const PAD_Y: f32 = 44.0;
+const GROUP_PAD: f32 = 18.0;
+const GROUP_HEADER_H: f32 = 32.0;
 
 const COLLAPSED_NODE_ID: &str = "__collapsed__";
 
@@ -1597,12 +1597,12 @@ pub fn compute_orthogonal_routes(
                 *c += 1;
                 r
             };
-            let x_exit = x_out + 18.0 + (exit_rank as f32) * 8.0;
-            let x_entry = x_in - 18.0 - (entry_rank as f32) * 8.0;
+            let x_exit = x_out + 12.0 + (exit_rank as f32) * 6.0;
+            let x_entry = x_in - 12.0 - (entry_rank as f32) * 6.0;
             let y_bus = if is_top {
-                min_node_y - 24.0 - (lane as f32) * 10.0
+                min_node_y - 16.0 - (lane as f32) * 7.0
             } else {
-                max_node_y + 24.0 + (lane as f32) * 10.0
+                max_node_y + 16.0 + (lane as f32) * 7.0
             };
             edges[eidx].route_points = simplify_orthogonal(vec![
                 (x_out, y_out),
@@ -1625,8 +1625,8 @@ pub fn compute_orthogonal_routes(
         let src = node_by_id[edges[eidx].source.as_str()];
         let (x_out, y_out) = out_ports[eidx];
         let (x_in, y_in) = in_ports[eidx];
-        let stub = 20.0 + (lane as f32) * 8.0;
-        let y_top = src.y - 18.0 - (lane as f32) * 10.0;
+        let stub = 14.0 + (lane as f32) * 6.0;
+        let y_top = src.y - 14.0 - (lane as f32) * 7.0;
         edges[eidx].route_points = simplify_orthogonal(vec![
             (x_out, y_out),
             (x_out + stub, y_out),
@@ -1785,6 +1785,30 @@ fn assign_layered_layout(
         }
     } else if n > 1 && edges.iter().any(|e| e.source != e.target) {
         max_layer = 1;
+    }
+
+    // ALAP pull-right pass: slide nodes that only feed much deeper layers horizontally closer
+    // to their nearest successor, balancing tall col 0 stacks and shortening horizontal bypass wires.
+    if max_layer >= 2 {
+        for _ in 0..max_layer {
+            let mut moved = false;
+            for i in 0..n {
+                let min_succ = adj[i]
+                    .iter()
+                    .filter(|&&v| layer[v] > layer[i])
+                    .map(|&v| layer[v])
+                    .min();
+                if let Some(target_layer) = min_succ
+                    && target_layer > layer[i] + 1
+                {
+                    layer[i] = target_layer - 1;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
     }
 
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];

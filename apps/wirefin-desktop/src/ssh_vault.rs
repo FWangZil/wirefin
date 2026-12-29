@@ -283,6 +283,7 @@ fn decrypt_entry(
 }
 
 /// Loads stored SSH credentials for `label` from an explicit vault directory.
+#[cfg(test)]
 pub fn load_ssh_creds_in(dir: &Path, label: &str) -> StoredSshCreds {
     if label.trim().is_empty() {
         return StoredSshCreds::default();

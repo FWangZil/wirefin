@@ -106,7 +106,7 @@ use crate::tcp_trend::compute_tcp_trend;
 use crate::tls_decrypt::{
     TlsDecryptResult, decrypt_flow_tlcp_with_sm2_keys, decrypt_flow_tls13, format_decrypted_text,
 };
-use crate::topology_view::TopologyViewState;
+use crate::topology_view::{TopologyModalTab, TopologyViewState};
 use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot, wf_help_tooltip};
 use crate::ui_kit::button::{
     action_btn_ghost, action_btn_primary, action_btn_secondary, mac_switch, segmented_item,
@@ -1006,7 +1006,7 @@ struct ColResizeDrag {
 }
 
 #[derive(Debug, Clone)]
-struct TraceCtxMenu {
+pub(crate) struct TraceCtxMenu {
     pos: Point<Pixels>,
     trace_id: String,
     span_flow_id: Option<FlowId>,
@@ -1466,11 +1466,11 @@ pub(crate) struct WirefinApp {
     cached_deep_flow: Option<(FlowId, usize, u64, FlowDeepAnalysis)>,
     expert_info_open: bool,
     expert_info_filter: Option<ExpertSeverity>,
-    trace_waterfall_open: bool,
-    trace_waterfall_id: Option<String>,
-    trace_waterfall_show_inferred: bool,
-    trace_waterfall_calibrate_clocks: bool,
-    trace_ctx_menu: Option<TraceCtxMenu>,
+    pub(crate) trace_waterfall_open: bool,
+    pub(crate) trace_waterfall_id: Option<String>,
+    pub(crate) trace_waterfall_show_inferred: bool,
+    pub(crate) trace_waterfall_calibrate_clocks: bool,
+    pub(crate) trace_ctx_menu: Option<TraceCtxMenu>,
     cached_trace_list: Option<(u64, usize, usize, Vec<TraceSummary>)>,
     cached_trace_waterfall: Option<(
         u64,
@@ -2640,7 +2640,9 @@ impl WirefinApp {
     }
 
     fn ensure_trace_modal_cached(&mut self) {
-        if !self.trace_waterfall_open {
+        let trace_visible = self.trace_waterfall_open
+            || (self.topology_open && self.topology_state.active_tab == TopologyModalTab::Trace);
+        if !trace_visible {
             return;
         }
         let epoch = self.decrypt_cache_epoch;
@@ -4901,7 +4903,7 @@ impl WirefinApp {
         !self.flows.is_empty()
     }
 
-    fn distinct_capture_nodes(&self) -> Vec<(String, usize)> {
+    pub(crate) fn distinct_capture_nodes(&self) -> Vec<(String, usize)> {
         let mut counts: HashMap<String, usize> = HashMap::new();
         for flow in &self.flows {
             if let Some(ref node) = flow.capture_node
@@ -8707,10 +8709,15 @@ impl WirefinApp {
         } else if self.capture_nodes_popover_open {
             self.capture_nodes_popover_open = false;
             cx.notify();
+        } else if self.trace_ctx_menu.take().is_some() {
+            cx.notify();
+        } else if self.topology_state.scope_menu_open {
+            self.topology_state.scope_menu_open = false;
+            cx.notify();
         } else if self.topology_open {
             self.topology_open = false;
-            cx.notify();
-        } else if self.trace_ctx_menu.take().is_some() {
+            self.trace_ctx_menu = None;
+            self.topology_state.scope_menu_open = false;
             cx.notify();
         } else if self.open_menu.take().is_some() {
             self.flow_ctx_pos = None;
@@ -8931,8 +8938,15 @@ impl WirefinApp {
         trace_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.trace_waterfall_id = trace_id;
-        self.trace_waterfall_open = true;
+        self.trace_waterfall_id = trace_id.clone();
+        self.trace_waterfall_open = false;
+        self.trace_ctx_menu = None;
+        self.topology_state.scope_menu_open = false;
+        if let Some(tid) = trace_id {
+            self.topology_trace_id = Some(tid);
+        }
+        self.topology_state.active_tab = TopologyModalTab::Trace;
+        self.topology_open = true;
         cx.notify();
     }
 
@@ -8960,6 +8974,7 @@ impl WirefinApp {
         }
         self.trace_ctx_menu = None;
         self.trace_waterfall_open = false;
+        self.topology_open = false;
         cx.notify();
     }
 
@@ -8976,6 +8991,7 @@ impl WirefinApp {
         });
         self.trace_ctx_menu = None;
         self.trace_waterfall_open = false;
+        self.topology_open = false;
         self.reconcile_selection();
         cx.notify();
     }
@@ -12749,6 +12765,8 @@ impl WirefinApp {
                                             .h(px(22.))
                                             .px(tokens::SPACE_1_5)
                                             .gap(tokens::SPACE_1)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .items_center()
                                             .rounded(tokens::RADIUS_SM)
                                             .border_1()
@@ -26190,10 +26208,20 @@ impl WirefinApp {
             )
     }
 
-    fn render_trace_waterfall_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = cx.theme().mode.is_dark();
-        let pal = ui_palette(dark);
-        let mono = cx.theme().mono_font_family.clone();
+    pub(crate) fn render_trace_tab_parts(
+        &self,
+        pal: UiPalette,
+        mono: SharedString,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) -> (
+        Option<Div>,
+        gpui_kit::Stateful<Div>,
+        SharedString,
+        Option<(String, usize)>,
+        usize,
+        Option<SharedString>,
+    ) {
         let is_multi_node = self.is_multi_node_session();
         let active_wf = self.trace_waterfall_id.as_deref().and_then(|tid| {
             self.cached_trace_waterfall
@@ -26215,11 +26243,6 @@ impl WirefinApp {
             &[]
         };
 
-        let header_title = if active_wf.is_some() {
-            self.t("trace.title")
-        } else {
-            self.t("trace.list_title")
-        };
         let wf_header_meta: Option<SharedString> = active_wf.map(|wf| {
             let fmts: Vec<&str> = wf.formats.iter().map(|f| f.label()).collect();
             let mut extra = String::new();
@@ -26949,6 +26972,35 @@ impl WirefinApp {
             )
         };
 
+        (
+            col_header,
+            body,
+            footer_summary,
+            wf_header_controls,
+            trace_total_count,
+            wf_header_meta,
+        )
+    }
+
+    fn render_trace_waterfall_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let is_multi_node = self.is_multi_node_session();
+        let (
+            col_header,
+            body,
+            footer_summary,
+            wf_header_controls,
+            trace_total_count,
+            wf_header_meta,
+        ) = self.render_trace_tab_parts(pal, mono.clone(), dark, cx);
+        let has_active_wf = wf_header_controls.is_some();
+        let header_title = if has_active_wf {
+            self.t("trace.title")
+        } else {
+            self.t("trace.list_title")
+        };
         let back_tip = self.t("trace.back_list");
         let inferred_tip = self.t("trace.inferred_tip");
         let inferred_toggle_lbl = self.t("trace.inferred_toggle");
@@ -27029,7 +27081,7 @@ impl WirefinApp {
                                         .gap(tokens::SPACE_2)
                                         .min_w_0()
                                         .child(modal_title(header_title, pal))
-                                        .when(active_wf.is_none(), |row| {
+                                        .when(!has_active_wf, |row| {
                                             row.child(pill_badge(
                                                 trace_total_count.to_string(),
                                                 pal.muted,

@@ -103,10 +103,10 @@ pub fn modal_header_bar(pal: UiPalette) -> Div {
         .bg(pal.shell)
 }
 
-/// Standardized `16px Semibold` modal title text element.
+/// Standardized `14px Semibold` modal title text element (compact macOS sheet scale).
 pub fn modal_title(title: impl Into<SharedString>, pal: UiPalette) -> Div {
     div()
-        .text_size(tokens::FONT_TITLE)
+        .text_size(tokens::FONT_SUBHEAD)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(pal.fg)
         .truncate()
