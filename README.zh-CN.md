@@ -51,7 +51,11 @@
 - **混合多通道抓包（本机 + 多 SSH）、多网卡复选与加密凭据库**
   - **零部署多机联合会话**：通过 `820×580` 主从分栏配置窗在单次会话中联合抓取**本机 + 多台远程 Linux/Unix SSH 主机**，无需预装 Agent 或打开交互式 Shell。本机与远端均支持**多网卡复选**（`dumpcap` 原生多 `-i`，纯 `tcpdump` 自动派生同级子线程按增量汇总流量），完整复用 `~/.ssh/config`、`ssh-agent`、指定私钥与**跳板机（ProxyJump）**配置。
   - **去重校验、后台并发复测与 `AES-256-GCM` 凭据库**：按 `(user, host, port)` 实时拦截重复主机，最多保存 **32 台常用主机**；密码经 `HKDF-SHA256 + AES-256-GCM`（`0600` 权限）加密存储于本地 `ssh_vault.enc`（删除主机同步清理密文）；持久化验证状态并在打开弹窗时后台低并发静默复核（最多 3 并发、`30s` 冷却），提供一键 **「全部测试」**、**「测试并保存」** 及圆点+短词双编码状态（`待验证` / `验证中` / `已就绪` / `异常`）。
-  - **高流量防掉帧与单节点断联隔离**：抓包采用 `4096` 批量排空循环与后台线程自适应节流分析（`450ms / 1100ms / 2000ms`），杜绝大流量主线程掉帧；远端自动施加 `nice -n 10`、防回声 BPF（含 `$SSH_CONNECTION` 缺失时的 `not (tcp and port {ssh_port})` 兜底）及 `256B` / `2KB` / `64KB` 截断档位。单个节点断联绝不拖停其他节点，顶栏弹出可关闭断联提示条并支持节点弹层内一键**重连**。
+  - **高流量防掉帧、低带宽优化与单节点断联隔离**：抓包采用 `4096` 批量排空循环与后台线程自适应节流分析（`450ms / 1100ms / 2000ms`），杜绝大流量主线程掉帧；远端 SSH 自动启用传输层流压缩（`-o Compression=yes`）、`nice -n 10`、防回声 BPF（含 `$SSH_CONNECTION` 缺失时的 `not (tcp and port {ssh_port})` 兜底）、`128B` / `256B` / `2KB` / `64KB` 截断档位，以及与主工作台搜索框风格一致的聚焦式 BPF 补全浮层（本机与远程共用）。单个节点断联绝不拖停其他节点，顶栏弹出可关闭断联提示条并支持节点弹层内一键**重连**。
+- **蜂群模式（`wirefin-probe`）— 可选 KB/s 边缘拆包与探针管理（`⌘⇧P` / `Ctrl+Shift+P`）**
+  - **远端就地拆包、KB/s 级回流**：默认关闭（位于远程 SSH 抓包中的 **`蜂群模式 (Probe)`**，不安装或关闭时完全不影响常规抓包）。以当前 SSH 用户在远端 Linux 运行纯安全 Rust（`#![forbid(unsafe_code)]`）静态探针 `wirefin-probe`，就地完成 L7 / Trace / 拓扑解析并通过双工 `WFP1` SSH 通道回传 `gzip` 压缩增量事件，将多主机实时回流带宽压至 **KB/s 级**且不损失协议分析精度。
+  - **硬上限有界内存与按需拉取原始包**：自动读取 `/proc/meminfo` 适配 `自动` / `异常缓存` / `完整缓存` / `纯事件` 四档环形缓冲（硬限 `15–50 MB`、最多 `8192` 条 LRU 会话），自动设置 `oom_score_adj=+1000` 与 `nice -n 10`。选中任意会话可点击 **「拉取原始包」** 按需回传完整帧与 Hex+ASCII。
+  - **无 root 自动回退安装与统一探针管理页**：通过 **工具 → 蜂群模式管理…**（`⌘⇧P` / `Ctrl+Shift+P`）或 **设置 → 蜂群模式** 一站式查看内置 `x86_64` / `aarch64` 探针包，并对已保存 SSH 节点执行单机/批量 **检测、安装、升级、卸载**（有 root/sudo 装入 `/usr/local/bin/wirefin-probe`，普通用户自动回退至 `~/.local/bin/wirefin-probe`，未安装时亦支持 `/dev/shm` 临时注入、停抓即删）。
 - **Linux eBPF uprobe 无密钥 HTTPS 实时解密（按需开启）**
   - 在远程 SSH 抓包中提供默认关闭的 **`HTTPS 解密 (eBPF)`** 选项，动态提取 **OpenSSL `1.1.1–3.5.x` / BoringSSL**（自动探测精确小版本、按版本独立配置 BPF Map 并通过 `/proc/<pid>/root` 穿透 Docker overlayfs 容器）与 **Go TLS**（含 `x86_64` 寄存器 ABI 校准的 stripped `.gopclntab` 二进制）的 TLS 1.2/1.3 会话密钥，经同一 SSH 通道实时解密并自动送入全部 L7 协议二次拆包。
   - **纯 `/dev/shm` 快速单连接注入（约 0.5s）**：优先复用远端探针；无探针时通过单条压缩 SSH stdin 管道将全平台安装包内置的静态 `musl` CO-RE 探针（`wirefin-ebpf`，含 `x86_64` 与 `aarch64` 双架构）临时注入 `/dev/shm` 内存盘运行（零落盘），状态栏实时显示 hook 与密钥计数，停抓、断连或到达超时熔断（`2m` / `5m` / `10m`）后立即卸载并彻底删除。
@@ -111,7 +115,7 @@
   > sudo setcap cap_net_raw,cap_net_admin=eip /usr/bin/wirefin-desktop /usr/bin/wirefin
   > ```
   > *（若使用便携 `.tar.gz`，将上述路径替换为解压后的实际二进制路径即可。）*
-- **内置 Linux eBPF 探针（`wirefin-ebpf-linux-{x86_64,aarch64}`）**：macOS、Windows 与 Linux 全平台安装包均已内置双架构静态单文件 Linux eBPF 探针，供远程 SSH `/dev/shm` 临时注入开箱使用；Release 附件中也同步提供独立单文件，便于在 `/dev/shm` 禁执行的服务器上预装到 `/usr/local/bin/wirefin-ebpf`。
+- **内置 Linux 探针包（`wirefin-ebpf` 与 `wirefin-probe`，双架构 `x86_64` / `aarch64`）**：macOS、Windows 与 Linux 全平台安装包均已内置双架构静态单文件 eBPF 探针与可选蜂群探针 `wirefin-probe`，支持 `/dev/shm` 临时注入或在 **设置 → 蜂群模式** 中一键安装到服务器（有 root/sudo 装入 `/usr/local/bin`，普通用户自动回退 `~/.local/bin`）；Release 附件亦同步提供独立单文件便于离线手动部署。
 
 ### 方式二：从源码构建
 
@@ -227,7 +231,7 @@ wirefin audit [--limit 30] [--json] [--path]
 | 深度分析 | `⌘⇧N` | `Ctrl+Shift+N` | 服务/节点调用拓扑与 Trace 联合工作台 |
 | 深度分析 | `⌘⇧F` / `⌘⇧Y` | `Ctrl+Shift+F` / `Ctrl+Shift+Y` | 追踪流（Follow Stream）/ 分布式 Trace 追踪列表与瀑布 |
 | 深度分析 | `⌘⇧X` / `⌘⇧G` / `⌘⇧L` | `Ctrl+Shift+X` / `Ctrl+Shift+G` / `Ctrl+Shift+L` | 专家异常信息 / 协议与端点统计 / TCP 趋势图 |
-| 深度分析 | `⌘⇧K` / `⌘⇧M` | `Ctrl+Shift+K` / `Ctrl+Shift+M` | 导入解密密钥（TLS/TLCP）/ MCP 服务设置 |
+| 深度分析 | `⌘⇧K` / `⌘⇧M` / `⌘⇧P` | `Ctrl+Shift+K` / `Ctrl+Shift+M` / `Ctrl+Shift+P` | 导入解密密钥（TLS/TLCP）/ MCP 服务设置 / 蜂群模式管理 |
 | AI 与系统 | `⌘⇧A` / `A` | `Ctrl+Shift+A` / `A` | 显示 / 收起 AI 助手面板 |
 | AI 与系统 | `⌘⌥A` | `Ctrl+Alt+A` | 切换 AI 悬浮 / 停靠窗口 |
 | AI 与系统 | `Enter` / `⇧Enter` | `Enter` / `Shift+Enter` | AI 对话框发送消息 / 换行 |
@@ -243,7 +247,8 @@ crates/
   wirefin-core       统一领域模型、筛选与选区状态机、本地 NDJSON 审计与运行日志
   wirefin-protocol   L1–L7 零拷贝解析、TCP 重组、HPACK/HTTP2、11 大 L7 + 路由控制面、Trace 头与 TLS/TLCP 解密
   wirefin-analyzer   .pcap / .pcapng（含 DSB 密钥）读写、会话链聚合、trace_graph.rs、topology.rs 与断口诊断
-  wirefin-capture    跨平台本地抓包、零部署远端 SSH tcpdump/dumpcap 流式抓包与 /dev/shm eBPF 编排
+  wirefin-capture    跨平台本地抓包（可选特性拆分）、零部署 SSH 流式抓包、/dev/shm eBPF 与 WFP1 探针编排
+  wirefin-probe      可选纯安全 Rust 静态 Linux 边缘拆包探针（WFP1 双工 gzip 增量回流、有界环形缓冲、按需拉取原始包）
   wirefin-ebpf       自包含静态 Linux CO-RE eBPF uprobe TLS 密钥提取探针（OpenSSL 1.1.1–3.5.x / Go TLS / overlayfs）
   wirefin-ai         敏感凭据与 PII 脱敏、多轮流式 HTTP/CLI 运行器、自主工具下钻协议与持久化
   wirefin-mcp        双模式 MCP Server（stdio + 仅回环 Streamable HTTP，19 工具）与跨客户端安装器
@@ -252,6 +257,7 @@ apps/
   wirefin-cli        命令行工具（inspect / txs / search / expert / trace / topology / follow / interfaces / capture / mcp / audit）
 scripts/
   build-ebpf.sh         跨架构静态 Linux CO-RE eBPF 探针构建脚本
+  build-probe.sh        跨架构静态 Linux musl wirefin-probe 探针构建脚本
   install-mcp.sh        一键链接 wirefin CLI 并向本机 AI 客户端注册 MCP
   package-macos-app.sh  macOS 原生 Wirefin.app 与 DMG 打包脚本
   package-linux-deb.sh  Debian / Ubuntu / 麒麟 / UOS .deb 打包脚本

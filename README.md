@@ -51,7 +51,11 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 - **Mixed Multi-Channel Capture (Local + Multi-SSH), Multi-NIC & Encrypted Vault**
   - **Zero-Deployment Multi-Host Sessions**: Combine **Local + multiple remote Linux/Unix SSH hosts** in one `820×580` master-detail capture modal without installing any remote agent or opening an interactive shell. Supports **multi-interface checkboxes** on both local and remote hosts (`dumpcap` multi-`-i`, or sibling `tcpdump` threads sharing a node label with delta byte accounting), `~/.ssh/config`, `ssh-agent`, identity keys, and full **Jump Host (ProxyJump)** credentials.
   - **Dedup, Concurrent Auto Re-Probe & `AES-256-GCM` Vault**: Validates `(user, host, port)` duplicates, stores up to **32 saved hosts** with persisted `verified` state and local `ssh_vault.enc` credential encryption (`HKDF-SHA256 + AES-256-GCM`, `0600` permissions, cleaned automatically on host removal), silently re-probes saved hosts in the background on modal open (max 3 concurrent workers, `30s` cooldown), and provides one-click **Test All** and **Test & Save** actions alongside dual-encoded status dots (`Pending` / `Testing` / `Ready` / `Error`).
-  - **High-Traffic Hardening & Single-Node Fault Isolation**: `4096`-batch drain loop + off-thread adaptive `analyze_packets` throttling (`450ms / 1100ms / 2000ms`) prevent main-thread frame drops under load. Remote commands apply `nice -n 10`, anti-echo BPF exclusions (with `not (tcp and port {ssh_port})` fallback when `$SSH_CONNECTION` is absent), and `256B` / `2KB` / `64KB` snaplen presets. If one host drops, siblings keep capturing seamlessly with a dismissible disconnect banner and one-click **Reconnect**.
+  - **High-Traffic Hardening, Low-Bandwidth Tuning & Single-Node Fault Isolation**: `4096`-batch drain loop + off-thread adaptive `analyze_packets` throttling (`450ms / 1100ms / 2000ms`) prevent main-thread frame drops under load. Remote SSH streams automatically enable transport compression (`-o Compression=yes`), `nice -n 10`, anti-echo BPF exclusions (with `not (tcp and port {ssh_port})` fallback when `$SSH_CONNECTION` is absent), `128B` / `256B` / `2KB` / `64KB` snaplen presets, and a workspace-style focus-popover BPF autocomplete & template picker (shared with local capture). If one host drops, siblings keep capturing seamlessly with a dismissible disconnect banner and one-click **Reconnect**.
+- **Swarm Mode (`wirefin-probe`) — Opt-In KB/s Edge Dissection & Fleet Management (`⌘⇧P` / `Ctrl+Shift+P`)**
+  - **Edge Dissection with KB/s Bandwidth**: Disabled by default (`Swarm Mode (Probe)` inside Remote SSH Capture; normal local/SSH/eBPF capture works without it). Runs a pure-safe-Rust (`#![forbid(unsafe_code)]`) static Linux probe (`wirefin-probe`) as the current SSH user to dissect L7 / Trace / Topology right on the server and stream `gzip`-compressed flow deltas over a duplex `WFP1` SSH channel—cutting multi-host return traffic down to **KB/s** without losing analytical fidelity.
+  - **Bounded Memory & On-Demand Raw Packet Fetch**: Automatically adapts to host free RAM (`/proc/meminfo`) across `Auto` / `Anomaly` / `Full` / `Events` ring modes with hard memory caps (`15–50 MB` packet ring, `8192` LRU flows), `oom_score_adj=+1000`, and `nice -n 10`. Click **Fetch Raw** on any flow to pull its full packets & Hex+ASCII from the remote ring buffer on demand.
+  - **Rootless Install & Dedicated Fleet Manager**: Open **Tools → Swarm Mode…** (`⌘⇧P` / `Ctrl+Shift+P`, or **Settings → Swarm Mode**) to inspect bundled `x86_64` / `aarch64` probe binaries and check, install, upgrade, or uninstall `wirefin-probe` across saved SSH hosts (automatically falling back to `$HOME/.local/bin/wirefin-probe` when non-root without `sudo`, or running ephemerally in `/dev/shm` with auto-cleanup on stop).
 - **Opt-In Keyless HTTPS Decryption via Linux eBPF uprobe**
   - Disabled by default inside Remote SSH Capture (`HTTPS Decrypt (eBPF)`). Dynamically extracts TLS 1.2/1.3 session keys from **OpenSSL `1.1.1–3.5.x` / BoringSSL** (auto-detecting exact minor versions with per-version BPF config maps and Docker overlayfs `/proc/<pid>/root` penetration) and **Go TLS** (including `x86_64` ABI-accurate stripped binaries via `.gopclntab`) over the same SSH channel, feeding plaintext straight back into all L7 dissectors.
   - **Fast RAM-Only `/dev/shm` Injection (~0.5s)**: Reuses remote probes when present, or streams Wirefin's self-contained static `musl` CO-RE probe (`wirefin-ebpf`, bundled for `x86_64` and `aarch64` inside every desktop installer) over a single compressed SSH stdin pipe into `/dev/shm` RAM with zero disk writes—showing live hook/key counters in the status bar and automatically detaching and deleting on stop, disconnect, or safety timeout (`2m` / `5m` / `10m`).
@@ -111,7 +115,7 @@ Download the latest archive for your platform from **[GitHub Releases](https://g
   > sudo setcap cap_net_raw,cap_net_admin=eip /usr/bin/wirefin-desktop /usr/bin/wirefin
   > ```
   > *(Replace the paths with your extracted binary locations when using the portable `.tar.gz`.)*
-- **Bundled Linux eBPF Probes (`wirefin-ebpf-linux-{x86_64,aarch64}`)**: Every macOS, Windows, and Linux installer already bundles both static Linux eBPF probes for zero-config remote SSH `/dev/shm` injection. Standalone probe binaries are also attached to GitHub Releases if you prefer pre-installing `/usr/local/bin/wirefin-ebpf` on Linux servers where `/dev/shm` is non-executable.
+- **Bundled Linux Probes (`wirefin-ebpf` & `wirefin-probe` for `x86_64` / `aarch64`)**: Every macOS, Windows, and Linux installer already bundles both static Linux eBPF TLS probes and optional Swarm Mode (`wirefin-probe`) binaries for zero-config `/dev/shm` injection or one-click installation via **Settings → Swarm Mode** (to `/usr/local/bin` with root/sudo or `$HOME/.local/bin` as a regular user). Standalone probe binaries are also attached to GitHub Releases for manual offline deployment.
 
 ### Option 2: Build from Source
 
@@ -227,7 +231,7 @@ wirefin audit [--limit 30] [--json] [--path]
 | Deep Analysis | `⌘⇧N` | `Ctrl+Shift+N` | Unified Service/Node Call Topology & Trace Workbench |
 | Deep Analysis | `⌘⇧F` / `⌘⇧Y` | `Ctrl+Shift+F` / `Ctrl+Shift+Y` | Follow Stream / Distributed Trace List & Waterfall |
 | Deep Analysis | `⌘⇧X` / `⌘⇧G` / `⌘⇧L` | `Ctrl+Shift+X` / `Ctrl+Shift+G` / `Ctrl+Shift+L` | Expert Findings / Protocol & Endpoint Stats / TCP Trends |
-| Deep Analysis | `⌘⇧K` / `⌘⇧M` | `Ctrl+Shift+K` / `Ctrl+Shift+M` | Import Decryption Keys (TLS/TLCP) / MCP Settings |
+| Deep Analysis | `⌘⇧K` / `⌘⇧M` / `⌘⇧P` | `Ctrl+Shift+K` / `Ctrl+Shift+M` / `Ctrl+Shift+P` | Decryption Keys (TLS/TLCP) / MCP Settings / Swarm Mode Management |
 | AI & System | `⌘⇧A` / `A` | `Ctrl+Shift+A` / `A` | Show / hide AI Assistant |
 | AI & System | `⌘⌥A` | `Ctrl+Alt+A` | Toggle floating / docked AI window |
 | AI & System | `Enter` / `⇧Enter` | `Enter` / `Shift+Enter` | Send AI prompt / insert newline |
@@ -243,7 +247,8 @@ crates/
   wirefin-core       Domain models, display-filter, selection state & local NDJSON audit/app logger
   wirefin-protocol   Zero-copy L1–L7 parsers, TCP reassembly, HPACK/HTTP2, 11 L7 + routing dissectors, trace headers & TLS/TLCP crypto
   wirefin-analyzer   .pcap / .pcapng (with DSB secrets) I/O, flow-chain aggregation, trace_graph.rs, topology.rs & diagnostics
-  wirefin-capture    Cross-platform local capture, zero-deployment SSH tcpdump/dumpcap streaming & /dev/shm eBPF orchestration
+  wirefin-capture    Cross-platform local capture (feature-gated), zero-deployment SSH streaming, /dev/shm eBPF & WFP1 probe orchestration
+  wirefin-probe      Optional pure-safe-Rust static Linux edge-dissection probe (WFP1 duplex gzip deltas, bounded ring buffer, on-demand raw fetch)
   wirefin-ebpf       Self-contained static Linux CO-RE eBPF uprobe TLS key-extraction probe (OpenSSL 1.1.1–3.5.x / Go TLS / overlayfs)
   wirefin-ai         Secret & PII redaction, multi-turn streaming HTTP/CLI runners, tool-calling loop & session store
   wirefin-mcp        Dual-mode MCP Server (stdio + loopback-only Streamable HTTP, 19 tools) & client installer
@@ -252,6 +257,7 @@ apps/
   wirefin-cli        CLI binary (inspect / txs / search / expert / trace / topology / follow / interfaces / capture / mcp / audit)
 scripts/
   build-ebpf.sh         Cross-arch static Linux CO-RE eBPF probe builder
+  build-probe.sh        Cross-arch static Linux musl wirefin-probe builder
   install-mcp.sh        One-click wirefin CLI linker & multi-client MCP installer
   package-macos-app.sh  Native macOS Wirefin.app & DMG packager
   package-linux-deb.sh  Debian/Ubuntu/Kylin/UOS .deb package builder

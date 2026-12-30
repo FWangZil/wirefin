@@ -13771,7 +13771,7 @@ impl WirefinApp {
             }
         }
 
-        let manual_cmd = "install -d ~/.local/bin && curl -fSL https://github.com/wirefin-app/wirefin/releases/latest/download/wirefin-probe-linux-$(uname -m) -o ~/.local/bin/wirefin-probe && chmod 755 ~/.local/bin/wirefin-probe";
+        let manual_cmd = "install -d ~/.local/bin && curl -fSL https://github.com/yaheeai/wirefin/releases/latest/download/wirefin-probe-linux-$(uname -m) -o ~/.local/bin/wirefin-probe && chmod 755 ~/.local/bin/wirefin-probe";
 
         v_flex()
             .w_full()

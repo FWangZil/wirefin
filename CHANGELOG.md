@@ -5,6 +5,28 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.13] - 2026-12-30
+
+### Features / 新增功能
+- **蜂群模式（Swarm Mode / `wirefin-probe`）远端边缘精简回流与按需拉取原始包（Opt-In Edge Dissection Probe & On-Demand Raw Fetch）**：
+  - 新增纯安全 Rust（`#![forbid(unsafe_code)]`）静态 Linux 边缘探针 crate `wirefin-probe` 及双工 `WFP1` 控制协议：在远端服务器就地完成 L7 / Trace / 拓扑拆包并仅回传 `gzip` 压缩的会话增量事件，将高负载多机远程抓包的实时回流带宽压缩至 **KB/s 级**且不损失协议与拓扑分析精度。
+  - **严格有界内存与主机保护**：基于 `/proc/meminfo` 自动分档（`auto` / `anomaly` / `full` / `events_only`），硬上限环形原始包缓冲（`15–50 MB`）与 LRU 会话表（上限 `8192` 条），启动时写入 `oom_score_adj=+1000` 并以 `nice -n 10` 运行，绝不争抢业务服务内存。
+  - **按需拉取完整原始包与 Hex**：选中任意由探针回流的会话即可在工作台点击 **「拉取原始包」**，通过 `WFP1` 双工通道从远端环形缓冲拉取该条流的完整 PCAPNG 帧并实时水合 Hex+ASCII 与完整报文时序。
+  - **严格可选、零侵入**：默认关闭，不安装或未开启时对本地、普通 SSH 及 eBPF 抓包无任何影响；支持未预装时经 `/dev/shm` 临时注入运行（停抓自动清理）。
+- **「设置 → 蜂群模式」探针管理中心与无 root 自动回退安装（Swarm Mode Fleet Manager & Rootless Install）**：
+  - 在系统设置中新增独立的 **「蜂群模式」** 管理页，并在顶层 **工具（Tools）** 菜单栏新增 **「蜂群模式管理…」**（快捷键 `⌘⇧P` / `Ctrl+Shift+P`）直达入口；统一展示本机内置 `x86_64` / `aarch64` 探针包就绪状态及全部已保存 SSH 节点的安装状态，支持单机/批量 **检测、安装、升级、卸载** 与一键复制离线手动安装命令。
+  - **非 root 权限自动回退**：通过 SSH 安装/升级探针时，若具备 `root`/`sudo` 或 `/usr/local/bin` 写权限则通过单次 `sudo` + 同目录原子替换装入 `/usr/local/bin/wirefin-probe`；否则自动回退安装至 `$HOME/.local/bin/wirefin-probe`（卸载同步免 `sudo`），无需 root 即可长期部署。
+  - **全平台安装包内置双架构 `wirefin-probe`**：GitHub Release 工作流与 macOS / Linux `.deb` / Windows 安装包同步内置 `wirefin-probe-linux-x86_64` 与 `wirefin-probe-linux-aarch64` 静态探针（桌面更新器自动忽略独立探针资产）。
+- **SSH 实时流压缩、`128B` 纯头档位与焦点式 BPF 补全浮层（SSH Stream Compression, 128B Snaplen & Focus BPF Popover）**：
+  - 远程 SSH 抓包默认开启传输层实时流压缩（`-o Compression=yes`），并新增 `128B` 纯协议头截断档位，显著降低常规无探针远程抓包带宽。
+  - 参照主工作台显示过滤搜索框重做本机与 SSH **BPF 捕获过滤器**：移除表单标题行拥挤按钮，改为聚焦即弹的自动补全浮层（内置控制面 / 小包 / HTTP·RPC / DB·Cache / DNS / 排除 mDNS 模板与常用 BPF 语法补全，支持 `↑↓` / `Tab` / `Enter` / `Esc` 与一键清空）。
+
+### Improvements & Architecture / 体验优化与架构重构
+- **SSH 抓包弹窗瘦身**：将 `蜂群模式 (Probe)` 开关精简为单行「缓冲档位」与两行直白问号说明；主机探测条仅展示简洁绿色 `Probe` 徽章（不堆叠版本号），将全部部署运维操作收敛至「设置 → 蜂群模式」。
+- **拆分 `wirefin-capture` 可选特性**：通过 `local-pcap`、`ssh-cli`、`ebpf-remote` 特性开关解耦底层依赖，`--no-default-features` 下全模块保持 `#![forbid(unsafe_code)]`，支撑 `wirefin-probe` 轻量化无 libpcap 静态编译。
+
+---
+
 ## [v0.1.12] - 2026-12-29
 
 ### Fixes / 问题修复
