@@ -60,15 +60,18 @@ impl Arch {
 pub struct SslStructOffsets {
     pub off_version: u32,
     pub off_session: u32,
-    /// Pointer offset from `SSL*` to `SSL3_STATE*`.
-    /// When `0` (OpenSSL 3.2+ inline `s3`), `off_s3_client_random` is relative to `SSL*`.
+    /// Pointer offset from `SSL*` to `SSL3_STATE*` (OpenSSL 1.1.1 / BoringSSL).
+    /// When `0` (OpenSSL 3.0+ inline `s3`), `off_s3_client_random` is relative to `SSL*`.
     pub off_s3: u32,
     pub off_s3_client_random: u32,
     pub off_session_master_key: u32,
-    pub off_session_master_key_len: u32,
+    /// Offset of `id` inside `struct ssl_cipher_st` (`0x18` across OpenSSL 1.1.1–3.5.x).
+    pub off_cipher_id: u32,
     pub off_tls13_handshake_secret: u32,
-    pub off_tls13_client_hs_secret: u32,
-    pub off_tls13_server_hs_secret: u32,
+    /// Offset of `cipher` pointer inside `struct ssl_session_st`.
+    pub off_session_cipher: u32,
+    /// Fallback offset of `cipher_id` inside `struct ssl_session_st`.
+    pub off_session_cipher_id: u32,
     pub off_tls13_client_app_secret: u32,
     pub off_tls13_server_app_secret: u32,
     pub off_tls13_exporter_secret: u32,
@@ -86,10 +89,10 @@ impl SslStructOffsets {
             self.off_s3,
             self.off_s3_client_random,
             self.off_session_master_key,
-            self.off_session_master_key_len,
+            self.off_cipher_id,
             self.off_tls13_handshake_secret,
-            self.off_tls13_client_hs_secret,
-            self.off_tls13_server_hs_secret,
+            self.off_session_cipher,
+            self.off_session_cipher_id,
             self.off_tls13_client_app_secret,
             self.off_tls13_server_app_secret,
             self.off_tls13_exporter_secret,
@@ -125,10 +128,10 @@ impl SslStructOffsets {
                 off_s3: read_u32(3),
                 off_s3_client_random: read_u32(4),
                 off_session_master_key: read_u32(5),
-                off_session_master_key_len: read_u32(6),
+                off_cipher_id: read_u32(6),
                 off_tls13_handshake_secret: read_u32(7),
-                off_tls13_client_hs_secret: read_u32(8),
-                off_tls13_server_hs_secret: read_u32(9),
+                off_session_cipher: read_u32(8),
+                off_session_cipher_id: read_u32(9),
                 off_tls13_client_app_secret: read_u32(10),
                 off_tls13_server_app_secret: read_u32(11),
                 off_tls13_exporter_secret: read_u32(12),
@@ -138,255 +141,176 @@ impl SslStructOffsets {
     }
 }
 
-/// OpenSSL 1.1.1 (a..w) Linux offset profile.
-const OPENSSL_1_1_1_X86_64: SslStructOffsets = SslStructOffsets {
+/// Verified OpenSSL 1.1.1 (a..w) Linux 64-bit (`x86_64` & `aarch64`) offset profile.
+/// `ssl->s3` is a pointer at `0xa8`; `s3->client_random` is at `0xb8`.
+const OPENSSL_1_1_1_LP64: SslStructOffsets = SslStructOffsets {
     off_version: 0x00,
-    off_session: 0x4d0,
-    off_s3: 0x78,
-    off_s3_client_random: 0x11c,
-    off_session_master_key: 0x48,
-    off_session_master_key_len: 0x40,
-    off_tls13_handshake_secret: 0x52c,
-    off_tls13_client_hs_secret: 0x5ac,
-    off_tls13_server_hs_secret: 0x5ec,
-    off_tls13_client_app_secret: 0x62c,
-    off_tls13_server_app_secret: 0x66c,
-    off_tls13_exporter_secret: 0x6ac,
-    secret_len_hint: 32,
-};
-
-const OPENSSL_1_1_1_AARCH64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x00,
-    off_session: 0x4c0,
-    off_s3: 0x78,
-    off_s3_client_random: 0x11c,
-    off_session_master_key: 0x48,
-    off_session_master_key_len: 0x40,
-    off_tls13_handshake_secret: 0x51c,
-    off_tls13_client_hs_secret: 0x59c,
-    off_tls13_server_hs_secret: 0x5dc,
-    off_tls13_client_app_secret: 0x61c,
-    off_tls13_server_app_secret: 0x65c,
-    off_tls13_exporter_secret: 0x69c,
-    secret_len_hint: 32,
-};
-
-/// OpenSSL 3.0.x (Ubuntu 22.04 / Debian 12 / RHEL 9) profile.
-const OPENSSL_3_0_X86_64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x00,
-    off_session: 0x8e0,
-    off_s3: 0x88,
-    off_s3_client_random: 0x118,
+    off_session: 0x510,
+    off_s3: 0xa8,
+    off_s3_client_random: 0xb8,
     off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x948,
-    off_tls13_client_hs_secret: 0x9c8,
-    off_tls13_server_hs_secret: 0xa08,
-    off_tls13_client_app_secret: 0xa48,
-    off_tls13_server_app_secret: 0xa88,
-    off_tls13_exporter_secret: 0xac8,
+    off_cipher_id: 0x18,
+    off_tls13_handshake_secret: 0x17c,
+    off_session_cipher: 0x1f0,
+    off_session_cipher_id: 0x1f8,
+    off_tls13_client_app_secret: 0x33c,
+    off_tls13_server_app_secret: 0x37c,
+    off_tls13_exporter_secret: 0x3bc,
     secret_len_hint: 32,
 };
 
-const OPENSSL_3_0_AARCH64: SslStructOffsets = SslStructOffsets {
+/// Verified OpenSSL 3.0.0–3.0.11 & 3.1.x Linux 64-bit profile (inline `s3`, `off_s3 = 0`).
+/// Ubuntu 22.04 (`3.0.2`), Debian 12 (`3.0.11`), OpenSSL `3.1.x`.
+const OPENSSL_3_0_0_LP64: SslStructOffsets = SslStructOffsets {
     off_version: 0x00,
-    off_session: 0x8d0,
-    off_s3: 0x88,
-    off_s3_client_random: 0x118,
-    off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x938,
-    off_tls13_client_hs_secret: 0x9b8,
-    off_tls13_server_hs_secret: 0x9f8,
-    off_tls13_client_app_secret: 0xa38,
-    off_tls13_server_app_secret: 0xa78,
-    off_tls13_exporter_secret: 0xab8,
-    secret_len_hint: 32,
-};
-
-/// OpenSSL 3.1.x profile.
-const OPENSSL_3_1_X86_64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x00,
-    off_session: 0x900,
-    off_s3: 0x88,
-    off_s3_client_random: 0x118,
-    off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x968,
-    off_tls13_client_hs_secret: 0x9e8,
-    off_tls13_server_hs_secret: 0xa28,
-    off_tls13_client_app_secret: 0xa68,
-    off_tls13_server_app_secret: 0xaa8,
-    off_tls13_exporter_secret: 0xae8,
-    secret_len_hint: 32,
-};
-
-const OPENSSL_3_1_AARCH64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x00,
-    off_session: 0x8f0,
-    off_s3: 0x88,
-    off_s3_client_random: 0x118,
-    off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x958,
-    off_tls13_client_hs_secret: 0x9d8,
-    off_tls13_server_hs_secret: 0xa18,
-    off_tls13_client_app_secret: 0xa58,
-    off_tls13_server_app_secret: 0xa98,
-    off_tls13_exporter_secret: 0xad8,
-    secret_len_hint: 32,
-};
-
-/// OpenSSL 3.2.x (Ubuntu 24.04 / Fedora 40) `SSL_CONNECTION` with inline `s3` (`off_s3 = 0`).
-const OPENSSL_3_2_X86_64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x40,
-    off_session: 0x948,
+    off_session: 0x918,
     off_s3: 0x00,
     off_s3_client_random: 0x160,
     off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x9b8,
-    off_tls13_client_hs_secret: 0xa38,
-    off_tls13_server_hs_secret: 0xa78,
-    off_tls13_client_app_secret: 0xab8,
-    off_tls13_server_app_secret: 0xaf8,
-    off_tls13_exporter_secret: 0xb38,
+    off_cipher_id: 0x18,
+    off_tls13_handshake_secret: 0x584,
+    off_session_cipher: 0x2f8,
+    off_session_cipher_id: 0x300,
+    off_tls13_client_app_secret: 0x744,
+    off_tls13_server_app_secret: 0x784,
+    off_tls13_exporter_secret: 0x7c4,
     secret_len_hint: 32,
 };
 
-const OPENSSL_3_2_AARCH64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x40,
+/// Verified OpenSSL 3.0.12+ Linux 64-bit profile (Ubuntu 24.04 `3.0.13`, RHEL 9, Debian 12 updates).
+/// Identical to 3.0.0 except `ssl_st->session` shifted from `0x918` to `0x938`.
+const OPENSSL_3_0_12_LP64: SslStructOffsets = SslStructOffsets {
     off_session: 0x938,
+    ..OPENSSL_3_0_0_LP64
+};
+
+/// Verified OpenSSL 3.2.0–3.2.3 & 3.3.0–3.3.1 `SSL_CONNECTION` profile (inline `s3`).
+const OPENSSL_3_2_0_LP64: SslStructOffsets = SslStructOffsets {
+    off_version: 0x40,
+    off_session: 0x880,
     off_s3: 0x00,
-    off_s3_client_random: 0x160,
+    off_s3_client_random: 0x140,
     off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x9a8,
-    off_tls13_client_hs_secret: 0xa28,
-    off_tls13_server_hs_secret: 0xa68,
-    off_tls13_client_app_secret: 0xaa8,
-    off_tls13_server_app_secret: 0xae8,
-    off_tls13_exporter_secret: 0xb28,
+    off_cipher_id: 0x18,
+    off_tls13_handshake_secret: 0x53c,
+    off_session_cipher: 0x300,
+    off_session_cipher_id: 0x308,
+    off_tls13_client_app_secret: 0x6fc,
+    off_tls13_server_app_secret: 0x73c,
+    off_tls13_exporter_secret: 0x77c,
     secret_len_hint: 32,
 };
 
-/// OpenSSL 3.3.x & 3.4.x `SSL_CONNECTION` with inline `s3`.
-const OPENSSL_3_3_X86_64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x40,
-    off_session: 0x968,
+/// Verified OpenSSL 3.3.2 & 3.4.0 `SSL_CONNECTION` profile (`session->cipher` shifted to `0x2f8`).
+const OPENSSL_3_3_2_LP64: SslStructOffsets = SslStructOffsets {
+    off_session_cipher: 0x2f8,
+    off_session_cipher_id: 0x300,
+    ..OPENSSL_3_2_0_LP64
+};
+
+/// Verified OpenSSL 3.2.4+, 3.3.3+, and 3.4.1+ `SSL_CONNECTION` profile (`version` at `0x48`).
+const OPENSSL_3_2_4_LP64: SslStructOffsets = SslStructOffsets {
+    off_version: 0x48,
+    off_session: 0x888,
     off_s3: 0x00,
-    off_s3_client_random: 0x168,
+    off_s3_client_random: 0x148,
     off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x9d8,
-    off_tls13_client_hs_secret: 0xa58,
-    off_tls13_server_hs_secret: 0xa98,
-    off_tls13_client_app_secret: 0xad8,
-    off_tls13_server_app_secret: 0xb18,
-    off_tls13_exporter_secret: 0xb58,
+    off_cipher_id: 0x18,
+    off_tls13_handshake_secret: 0x544,
+    off_session_cipher: 0x2f8,
+    off_session_cipher_id: 0x300,
+    off_tls13_client_app_secret: 0x704,
+    off_tls13_server_app_secret: 0x744,
+    off_tls13_exporter_secret: 0x784,
     secret_len_hint: 32,
 };
 
-const OPENSSL_3_3_AARCH64: SslStructOffsets = SslStructOffsets {
-    off_version: 0x40,
-    off_session: 0x958,
+/// Verified OpenSSL 3.5.x `SSL_CONNECTION` profile.
+const OPENSSL_3_5_0_LP64: SslStructOffsets = SslStructOffsets {
+    off_version: 0x48,
+    off_session: 0x900,
     off_s3: 0x00,
-    off_s3_client_random: 0x168,
+    off_s3_client_random: 0x188,
     off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
-    off_tls13_handshake_secret: 0x9c8,
-    off_tls13_client_hs_secret: 0xa48,
-    off_tls13_server_hs_secret: 0xa88,
-    off_tls13_client_app_secret: 0xac8,
-    off_tls13_server_app_secret: 0xb08,
-    off_tls13_exporter_secret: 0xb48,
+    off_cipher_id: 0x18,
+    off_tls13_handshake_secret: 0x5bc,
+    off_session_cipher: 0x2f8,
+    off_session_cipher_id: 0x300,
+    off_tls13_client_app_secret: 0x77c,
+    off_tls13_server_app_secret: 0x7bc,
+    off_tls13_exporter_secret: 0x7fc,
     secret_len_hint: 32,
 };
 
 /// BoringSSL (Envoy / Chromium / Android-derived Linux builds).
-/// BoringSSL typically exports or uses `ssl_log_secret`, so these offsets mainly locate `client_random`.
-const BORINGSSL_X86_64: SslStructOffsets = SslStructOffsets {
+/// BoringSSL typically uses `ssl_log_secret`, so these offsets locate `client_random`.
+const BORINGSSL_LP64: SslStructOffsets = SslStructOffsets {
     off_version: 0x10,
     off_session: 0x30,
     off_s3: 0x30,
     off_s3_client_random: 0x30,
     off_session_master_key: 0x50,
-    off_session_master_key_len: 0x48,
+    off_cipher_id: 0x18,
     off_tls13_handshake_secret: 0x00,
-    off_tls13_client_hs_secret: 0x00,
-    off_tls13_server_hs_secret: 0x00,
+    off_session_cipher: 0x00,
+    off_session_cipher_id: 0x00,
     off_tls13_client_app_secret: 0x00,
     off_tls13_server_app_secret: 0x00,
     off_tls13_exporter_secret: 0x00,
     secret_len_hint: 32,
 };
 
-const BORINGSSL_AARCH64: SslStructOffsets = BORINGSSL_X86_64;
-
-/// Resolves an OpenSSL/BoringSSL version string (e.g. `"OpenSSL 3.0.13"`, `"3.2.2"`, `"BoringSSL"`)
-/// into a canonical profile name and [`SslStructOffsets`].
+/// Resolves an OpenSSL/BoringSSL version string (e.g. `"OpenSSL 3.0.13"`, `"3.2.4"`, `"BoringSSL"`)
+/// into a canonical profile name and verified [`SslStructOffsets`].
 pub fn resolve_openssl_offsets(
     version_str: &str,
-    arch: Arch,
+    _arch: Arch,
 ) -> Option<(&'static str, SslStructOffsets)> {
     let lower = version_str.trim().to_ascii_lowercase();
     if lower.contains("boringssl") {
-        let offsets = match arch {
-            Arch::X86_64 => BORINGSSL_X86_64,
-            Arch::Aarch64 => BORINGSSL_AARCH64,
-        };
-        return Some(("BoringSSL", offsets));
+        return Some(("BoringSSL", BORINGSSL_LP64));
     }
 
-    let ver = extract_major_minor(&lower)?;
-    match ver {
-        (1, 1) => Some((
-            "OpenSSL 1.1.1",
-            match arch {
-                Arch::X86_64 => OPENSSL_1_1_1_X86_64,
-                Arch::Aarch64 => OPENSSL_1_1_1_AARCH64,
-            },
-        )),
-        (3, 0) => Some((
-            "OpenSSL 3.0.x",
-            match arch {
-                Arch::X86_64 => OPENSSL_3_0_X86_64,
-                Arch::Aarch64 => OPENSSL_3_0_AARCH64,
-            },
-        )),
-        (3, 1) => Some((
-            "OpenSSL 3.1.x",
-            match arch {
-                Arch::X86_64 => OPENSSL_3_1_X86_64,
-                Arch::Aarch64 => OPENSSL_3_1_AARCH64,
-            },
-        )),
-        (3, 2) => Some((
-            "OpenSSL 3.2.x",
-            match arch {
-                Arch::X86_64 => OPENSSL_3_2_X86_64,
-                Arch::Aarch64 => OPENSSL_3_2_AARCH64,
-            },
-        )),
-        (3, 3) => Some((
-            "OpenSSL 3.3.x",
-            match arch {
-                Arch::X86_64 => OPENSSL_3_3_X86_64,
-                Arch::Aarch64 => OPENSSL_3_3_AARCH64,
-            },
-        )),
-        (3, 4) => Some((
-            "OpenSSL 3.4.x",
-            match arch {
-                Arch::X86_64 => OPENSSL_3_3_X86_64,
-                Arch::Aarch64 => OPENSSL_3_3_AARCH64,
-            },
-        )),
+    let (maj, min, patch) = extract_major_minor_patch(&lower)?;
+    match (maj, min) {
+        (1, 1) => Some(("OpenSSL 1.1.1", OPENSSL_1_1_1_LP64)),
+        (3, 0) => {
+            if patch >= 12 {
+                Some(("OpenSSL 3.0.12+", OPENSSL_3_0_12_LP64))
+            } else {
+                Some(("OpenSSL 3.0.0-11", OPENSSL_3_0_0_LP64))
+            }
+        }
+        (3, 1) => Some(("OpenSSL 3.1.x", OPENSSL_3_0_0_LP64)),
+        (3, 2) => {
+            if patch >= 4 {
+                Some(("OpenSSL 3.2.4+", OPENSSL_3_2_4_LP64))
+            } else {
+                Some(("OpenSSL 3.2.0-3", OPENSSL_3_2_0_LP64))
+            }
+        }
+        (3, 3) => {
+            if patch >= 3 {
+                Some(("OpenSSL 3.3.3+", OPENSSL_3_2_4_LP64))
+            } else if patch == 2 {
+                Some(("OpenSSL 3.3.2", OPENSSL_3_3_2_LP64))
+            } else {
+                Some(("OpenSSL 3.3.0-1", OPENSSL_3_2_0_LP64))
+            }
+        }
+        (3, 4) => {
+            if patch >= 1 {
+                Some(("OpenSSL 3.4.1+", OPENSSL_3_2_4_LP64))
+            } else {
+                Some(("OpenSSL 3.4.0", OPENSSL_3_3_2_LP64))
+            }
+        }
+        (3, 5) => Some(("OpenSSL 3.5.x", OPENSSL_3_5_0_LP64)),
         _ => None,
     }
 }
 
-fn extract_major_minor(s: &str) -> Option<(u32, u32)> {
+fn extract_major_minor_patch(s: &str) -> Option<(u32, u32, u32)> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -404,7 +328,21 @@ fn extract_major_minor(s: &str) -> Option<(u32, u32)> {
                 if i > start_min {
                     let maj = s[start_maj..start_min - 1].parse().ok()?;
                     let min = s[start_min..i].parse().ok()?;
-                    return Some((maj, min));
+                    let patch = if i < bytes.len() && bytes[i] == b'.' {
+                        let start_patch = i + 1;
+                        let mut j = start_patch;
+                        while j < bytes.len() && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > start_patch {
+                            s[start_patch..j].parse().unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    return Some((maj, min, patch));
                 }
             }
         }
@@ -419,38 +357,66 @@ mod tests {
 
     #[test]
     fn resolves_all_supported_openssl_and_boringssl_profiles() {
-        assert_eq!(
-            resolve_openssl_offsets("OpenSSL 1.1.1w  11 Sep 2023", Arch::X86_64)
-                .unwrap()
-                .0,
-            "OpenSSL 1.1.1"
-        );
-        assert_eq!(
-            resolve_openssl_offsets("OpenSSL 3.0.13 30 Jan 2024", Arch::X86_64)
-                .unwrap()
-                .0,
-            "OpenSSL 3.0.x"
-        );
+        let (n111, o111) =
+            resolve_openssl_offsets("OpenSSL 1.1.1w  11 Sep 2023", Arch::X86_64).unwrap();
+        assert_eq!(n111, "OpenSSL 1.1.1");
+        assert_eq!(o111.off_s3, 0xa8);
+        assert_eq!(o111.off_s3_client_random, 0xb8);
+
+        let (n302, o302) =
+            resolve_openssl_offsets("OpenSSL 3.0.2 15 Mar 2022", Arch::X86_64).unwrap();
+        assert_eq!(n302, "OpenSSL 3.0.0-11");
+        assert_eq!(o302.off_s3, 0, "OpenSSL 3.0+ uses inline s3");
+        assert_eq!(o302.off_s3_client_random, 0x160);
+        assert_eq!(o302.off_session, 0x918);
+
+        let (n3013, o3013) =
+            resolve_openssl_offsets("OpenSSL 3.0.13 30 Jan 2024", Arch::X86_64).unwrap();
+        assert_eq!(n3013, "OpenSSL 3.0.12+");
+        assert_eq!(o3013.off_s3, 0);
+        assert_eq!(o3013.off_session, 0x938);
+        assert_eq!(o3013.off_tls13_client_app_secret, 0x744);
+        assert_eq!(o3013.off_tls13_server_app_secret, 0x784);
+
         assert_eq!(
             resolve_openssl_offsets("OpenSSL 3.1.5", Arch::Aarch64)
                 .unwrap()
                 .0,
             "OpenSSL 3.1.x"
         );
-        let (name_32, off_32) = resolve_openssl_offsets("OpenSSL 3.2.2", Arch::X86_64).unwrap();
-        assert_eq!(name_32, "OpenSSL 3.2.x");
-        assert_eq!(off_32.off_s3, 0, "OpenSSL 3.2+ uses inline s3");
+        let (n322, o322) = resolve_openssl_offsets("OpenSSL 3.2.2", Arch::X86_64).unwrap();
+        assert_eq!(n322, "OpenSSL 3.2.0-3");
+        assert_eq!(o322.off_version, 0x40);
+        assert_eq!(o322.off_s3_client_random, 0x140);
+
+        let (n326, o326) = resolve_openssl_offsets("OpenSSL 3.2.6", Arch::X86_64).unwrap();
+        assert_eq!(n326, "OpenSSL 3.2.4+");
+        assert_eq!(o326.off_version, 0x48);
+        assert_eq!(o326.off_s3_client_random, 0x148);
+
         assert_eq!(
             resolve_openssl_offsets("OpenSSL 3.3.1", Arch::Aarch64)
                 .unwrap()
                 .0,
-            "OpenSSL 3.3.x"
+            "OpenSSL 3.3.0-1"
+        );
+        assert_eq!(
+            resolve_openssl_offsets("OpenSSL 3.3.3", Arch::X86_64)
+                .unwrap()
+                .0,
+            "OpenSSL 3.3.3+"
         );
         assert_eq!(
             resolve_openssl_offsets("OpenSSL 3.4.0", Arch::X86_64)
                 .unwrap()
                 .0,
-            "OpenSSL 3.4.x"
+            "OpenSSL 3.4.0"
+        );
+        assert_eq!(
+            resolve_openssl_offsets("OpenSSL 3.5.0", Arch::X86_64)
+                .unwrap()
+                .0,
+            "OpenSSL 3.5.x"
         );
         assert_eq!(
             resolve_openssl_offsets("BoringSSL", Arch::X86_64)

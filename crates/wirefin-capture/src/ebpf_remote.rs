@@ -13,7 +13,7 @@ use wirefin_core::CoreError;
 
 use crate::remote::{
     RemoteCaptureConfig, RemoteExecTransport, RemotePrivilegeMode, SshRuntimeAuth, SshTargetConfig,
-    posix_shell_quote, validate_remote_iface,
+    posix_shell_quote, validate_and_parse_remote_ifaces,
 };
 
 /// Prefix emitted on remote `stderr` for live TLS keylog lines.
@@ -85,6 +85,8 @@ pub struct RemoteEbpfConfig {
     pub timeout_secs: u32,
     pub auto_inject: bool,
     pub local_probe_override: Option<PathBuf>,
+    /// Optional pre-probed capability snapshot (avoids a duplicate SSH probe handshake on start).
+    pub cached_capability: Option<RemoteEbpfCapability>,
 }
 
 impl Default for RemoteEbpfConfig {
@@ -96,6 +98,7 @@ impl Default for RemoteEbpfConfig {
             timeout_secs: 300,
             auto_inject: true,
             local_probe_override: None,
+            cached_capability: None,
         }
     }
 }
@@ -428,7 +431,41 @@ pub fn inject_ebpf_probe_to_shm(
     let remote_path = format!("/dev/shm/.wirefin-ebpf-{safe_tag}");
     let quoted_path = posix_shell_quote(&remote_path);
 
-    // Initialize empty file with restrictive permissions.
+    // Fast path: stream the entire binary in ONE compressed SSH stdin pipe (~0.2s vs ~8s chunked).
+    let single_shot_cmd = format!(
+        "umask 077 && cat > {quoted_path} && chmod 700 {quoted_path} && wc -c < {quoted_path}"
+    );
+    if let Some(res) =
+        transport.exec_with_stdin(target, auth, &single_shot_cmd, &bytes, INJECT_CMD_TIMEOUT)?
+    {
+        match res {
+            (0, stdout, _) => {
+                let remote_len = stdout.trim().parse::<usize>().unwrap_or(0);
+                if remote_len != bytes.len() {
+                    cleanup_remote_temp_file(transport, target, auth, &remote_path);
+                    return Err(CoreError::Capture(format!(
+                        "eBPF probe size mismatch on remote '{remote_path}': expected {} bytes, got {remote_len}",
+                        bytes.len()
+                    )));
+                }
+                return Ok(remote_path);
+            }
+            (c, _, e) => {
+                cleanup_remote_temp_file(transport, target, auth, &remote_path);
+                return Err(CoreError::Capture(format!(
+                    "failed streaming eBPF probe to '{remote_path}': {}",
+                    if e.trim().is_empty() {
+                        format!("exit status {c}")
+                    } else {
+                        e.trim().to_string()
+                    }
+                )));
+            }
+        }
+    }
+
+    // Fallback for transports without raw stdin streaming (e.g. unit-test mocks):
+    // initialize empty file with restrictive permissions.
     let init_cmd = format!("umask 077 && : > {quoted_path}");
     let (code, _out, err) = transport.exec_once(target, auth, &init_cmd, INJECT_CMD_TIMEOUT)?;
     if code != 0 {
@@ -584,14 +621,27 @@ impl StderrKeylogRouter {
             let trimmed = status.trim();
             if !trimmed.is_empty() {
                 if let Ok(mut st) = ebpf_status.lock() {
-                    *st = Some(trimmed.to_string());
+                    let keep_existing_err = st.as_deref().is_some_and(|cur| {
+                        cur.starts_with("ERROR:") && !trimmed.starts_with("ready")
+                    });
+                    if !keep_existing_err {
+                        *st = Some(trimmed.to_string());
+                    }
                 }
-                if trimmed.starts_with("ERROR:") {
+                if trimmed.starts_with("ERROR:") || trimmed.starts_with("warn ") {
                     append_stderr_tail(stderr_tail, trimmed.as_bytes());
                     append_stderr_tail(stderr_tail, b"\n");
                 }
             }
             return;
+        }
+        if let Some(err_msg) = stripped.strip_prefix("error:") {
+            let msg = err_msg.trim();
+            if !msg.is_empty()
+                && let Ok(mut st) = ebpf_status.lock()
+            {
+                *st = Some(format!("ERROR:{msg}"));
+            }
         }
         append_stderr_tail(stderr_tail, raw);
     }
@@ -620,9 +670,15 @@ pub fn build_remote_ebpf_capture_command(
     engine_bin: &str,
     temp_cleanup_path: Option<&str>,
 ) -> Result<String, CoreError> {
-    let iface = validate_remote_iface(&config.iface)?;
+    let ifaces = validate_and_parse_remote_ifaces(&config.iface)?;
+    // `tcpdump` accepts only a single `-i`; `dumpcap` accepts repeated `-i` flags.
+    let tcpdump_iface_flag = format!("-i {}", posix_shell_quote(&ifaces[0]));
+    let dumpcap_iface_flags = ifaces
+        .iter()
+        .map(|iface| format!("-i {}", posix_shell_quote(iface)))
+        .collect::<Vec<_>>()
+        .join(" ");
     let target_proc = validate_target_proc(&config.ebpf_tls.target_proc)?;
-    let quoted_iface = posix_shell_quote(iface);
     let quoted_bpf = posix_shell_quote(config.bpf_filter.trim());
     let quoted_engine_bin = posix_shell_quote(engine_bin);
     let snaplen = config.snaplen.max(64);
@@ -631,6 +687,7 @@ pub fn build_remote_ebpf_capture_command(
         .max_packets
         .map(|n| format!(" -c {n}"))
         .unwrap_or_default();
+    let ssh_port = config.target.port.unwrap_or(22);
 
     let privilege_snippet = if has_sudo_password {
         // Read password ONCE from stdin, prime sudo timestamp, then clear WF_PW immediately.
@@ -649,7 +706,7 @@ else WF_SUDO=\"\"; fi"
     let filter_snippet = if config.exclude_ssh_session {
         format!(
             "WF_USER_BPF={quoted_bpf}; \
-WF_EXCL=\"\"; \
+WF_EXCL=\"not (tcp and port {ssh_port})\"; \
 if [ -n \"$SSH_CONNECTION\" ]; then \
 set -- $SSH_CONNECTION; \
 if [ \"$#\" -ge 4 ]; then \
@@ -737,20 +794,21 @@ if [ -z \"$WF_BIN\" ] && [ -x /usr/sbin/tcpdump ]; then WF_BIN=/usr/sbin/tcpdump
 if [ -z \"$WF_BIN\" ] && [ -x /sbin/tcpdump ]; then WF_BIN=/sbin/tcpdump; fi; \
 if [ -z \"$WF_BIN\" ]; then WF_BIN=$(command -v dumpcap 2>/dev/null || true); WF_TOOL=dumpcap; fi; \
 if [ -z \"$WF_BIN\" ]; then echo 'wirefin: neither tcpdump nor dumpcap found on remote host' >&2; exit 127; fi; \
+WF_NICE=\"\"; if command -v nice >/dev/null 2>&1; then WF_NICE=\"nice -n 10\"; fi; \
 {privilege_snippet}; \
 {filter_snippet}; \
 {ebpf_launch}; \
 if [ \"$WF_TOOL\" = \"tcpdump\" ]; then \
 if [ -n \"$WF_BPF\" ]; then \
-$WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} -i {quoted_iface} \"$WF_BPF\"; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} {tcpdump_iface_flag} \"$WF_BPF\"; \
 else \
-$WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} -i {quoted_iface}; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -U -n -w - -s {snaplen}{count_flag} {tcpdump_iface_flag}; \
 fi; \
 else \
 if [ -n \"$WF_BPF\" ]; then \
-$WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} -i {quoted_iface} -f \"$WF_BPF\"; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} {dumpcap_iface_flags} -f \"$WF_BPF\"; \
 else \
-$WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} -i {quoted_iface}; \
+$WF_NICE $WF_SUDO \"$WF_BIN\" -q -w - -s {snaplen}{count_flag} {dumpcap_iface_flags}; \
 fi; \
 fi; \
 WF_RC=$?; WF_CLEANUP; exit $WF_RC"
@@ -955,6 +1013,8 @@ mod tests {
         assert!(cmd.contains("--format wirefin --stack auto --timeout 120 --comm 'nginx'"));
         assert!(cmd.contains("WF_EBPF_STATUS:started:wirefin-ebpf-shm"));
         assert!(cmd.contains("WF_TMP_BIN='/dev/shm/.wirefin-ebpf-test'"));
+        assert!(cmd.contains("nice -n 10"));
+        assert!(cmd.contains("not (tcp and port 22)"));
         assert!(!cmd.contains("exec $WF_SUDO"));
 
         cfg.ebpf_tls.stack = EbpfTlsStack::GoTls;
@@ -970,5 +1030,67 @@ mod tests {
         assert!(ecap_cmd.contains("mkfifo -m 600"));
         assert!(ecap_cmd.contains("gotls -m keylog --keylogfile \"$WF_FIFO\" -p 4321"));
         assert!(ecap_cmd.contains("WF_EBPF_STATUS:attached:ecapture"));
+    }
+
+    #[test]
+    fn inject_ebpf_probe_to_shm_prefers_single_shot_stdin_stream() {
+        struct StdinStreamTransport {
+            received: Mutex<Vec<u8>>,
+            cmds: Mutex<Vec<String>>,
+        }
+        impl RemoteExecTransport for StdinStreamTransport {
+            fn exec_once(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                _remote_command: &str,
+                _timeout: Duration,
+            ) -> Result<(i32, String, String), CoreError> {
+                panic!("exec_once should not be called when exec_with_stdin succeeds");
+            }
+            fn exec_with_stdin(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                remote_command: &str,
+                stdin_bytes: &[u8],
+                _timeout: Duration,
+            ) -> Result<Option<(i32, String, String)>, CoreError> {
+                self.cmds.lock().unwrap().push(remote_command.to_string());
+                *self.received.lock().unwrap() = stdin_bytes.to_vec();
+                Ok(Some((0, format!("{}\n", stdin_bytes.len()), String::new())))
+            }
+            fn spawn_capture_stream(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                _remote_command: &str,
+                _initial_stdin: Option<String>,
+            ) -> Result<crate::remote::RemoteCaptureStream, CoreError> {
+                Err(CoreError::Capture("unused".into()))
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("wirefin-ebpf-stream-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let probe_path = dir.join("wirefin-ebpf-linux-x86_64");
+        let payload = vec![0xab; 100_000];
+        fs::write(&probe_path, &payload).unwrap();
+
+        let transport = StdinStreamTransport {
+            received: Mutex::new(Vec::new()),
+            cmds: Mutex::new(Vec::new()),
+        };
+        let target = SshTargetConfig::parse_target_spec("root@10.0.0.1");
+        let auth = SshRuntimeAuth::default();
+        let remote =
+            inject_ebpf_probe_to_shm(&transport, &target, &auth, &probe_path, "fast1").unwrap();
+        assert_eq!(remote, "/dev/shm/.wirefin-ebpf-fast1");
+        assert_eq!(transport.cmds.lock().unwrap().len(), 1);
+        assert_eq!(transport.received.lock().unwrap().len(), payload.len());
+
+        let _ = fs::remove_file(&probe_path);
+        let _ = fs::remove_dir(&dir);
     }
 }

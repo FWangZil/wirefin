@@ -45,7 +45,7 @@ impl LiveAnalyzer {
             proto,
         }
         .canonical();
-        let key = (key, raw.iface.clone());
+        let key = (key, raw.iface.clone(), raw.capture_node.clone());
         let flow = self.flows.entry(key.clone()).or_insert_with(|| {
             self.next_id += 1;
             LiveFlow {
@@ -94,6 +94,7 @@ impl LiveAnalyzer {
             for ep in &pkt.l7_meta.sip_sdp_media {
                 announced.push(AnnouncedMedia {
                     iface: key.1.clone(),
+                    capture_node: key.2.clone(),
                     sip_flow_id: self.flows[key].id,
                     endpoint: ep.clone(),
                 });

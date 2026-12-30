@@ -237,9 +237,15 @@ pub struct FlowChain {
     pub stages: Vec<FlowStage>,
     pub ai_summary: String,
     pub traces: Vec<TraceContext>,
+    /// Optional capture vantage node label (e.g. `"gw-01"`, `"order-02"`) for multi-node sessions.
+    pub capture_node: Option<String>,
 }
 
 impl FlowChain {
+    pub fn node_label(&self) -> Option<&str> {
+        self.capture_node.as_deref()
+    }
+
     pub fn primary_trace(&self) -> Option<&TraceContext> {
         self.traces.first()
     }

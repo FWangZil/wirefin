@@ -23,7 +23,7 @@ pub fn pill_badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla, border: Hs
         .border_color(border)
         .bg(bg)
         .text_size(tokens::FONT_MICRO)
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(label.into())
 }

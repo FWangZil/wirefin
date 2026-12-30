@@ -13,16 +13,18 @@ use wirefin_protocol::{
 
 const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
 
-type CaptureKey = (FlowKey, Option<String>);
+type CaptureKey = (FlowKey, Option<String>, Option<String>);
 struct AnnouncedMedia {
     iface: Option<String>,
     sip_flow_id: FlowId,
+    capture_node: Option<String>,
     endpoint: SdpMediaEndpoint,
 }
 
 struct FlowBuilder {
     id: FlowId,
     key: FlowKey,
+    capture_node: Option<String>,
     /// Endpoint that originated the first packet in the flow (treated as local client).
     client: Endpoint,
     packets: Vec<ParsedPacket>,
@@ -56,6 +58,7 @@ fn new_flow(id: FlowId, canonical: FlowKey, parsed: &ParsedPacket) -> FlowBuilde
             server,
         },
         client,
+        capture_node: parsed.decoded.capture_node.clone(),
         packets: Vec::new(),
         process: None,
     }
@@ -64,8 +67,137 @@ fn new_flow(id: FlowId, canonical: FlowKey, parsed: &ParsedPacket) -> FlowBuilde
 mod rolling;
 pub use rolling::{FlowChanges, LiveAnalyzer};
 
+/// Applies a signed nanosecond clock offset to a raw Unix timestamp without underflow.
+pub fn apply_clock_offset_ns(ts_ns: u64, offset_ns: i64) -> u64 {
+    if offset_ns >= 0 {
+        ts_ns.saturating_add(offset_ns as u64)
+    } else {
+        ts_ns.saturating_sub(offset_ns.unsigned_abs())
+    }
+}
+
+/// Estimates relative clock offsets (nanoseconds) across distinct capture nodes by matching
+/// identical TCP 5-tuple handshakes (`SYN` + `SYN-ACK`) observed from two vantage points.
+///
+/// The alphabetically first node acts as the reference anchor (`offset = 0`).
+/// Positive offset means `node`'s clock is behind the reference (`calibrated = raw + offset`).
+pub fn estimate_dual_vantage_clock_offsets(flows: &[FlowChain]) -> HashMap<String, i64> {
+    #[derive(Clone, Copy)]
+    struct SynSample {
+        syn_ns: u64,
+        syn_ack_ns: u64,
+    }
+
+    let mut samples_by_key: HashMap<FlowKey, Vec<(String, SynSample)>> = HashMap::new();
+    let mut nodes: Vec<String> = Vec::new();
+
+    for flow in flows {
+        let Some(ref node) = flow.capture_node else {
+            continue;
+        };
+        if !nodes.contains(node) {
+            nodes.push(node.clone());
+        }
+        if flow.key.proto != TransportProto::Tcp {
+            continue;
+        }
+        let mut syn_ns = None;
+        let mut syn_ack_ns = None;
+        for stage in &flow.stages {
+            for pkt in &stage.packets {
+                if syn_ns.is_none()
+                    && pkt.direction == Direction::Outbound
+                    && pkt.summary.contains("[SYN]")
+                    && !pkt.summary.contains("ACK")
+                {
+                    syn_ns = Some(pkt.timestamp_ns);
+                } else if syn_ack_ns.is_none()
+                    && pkt.direction == Direction::Inbound
+                    && pkt.summary.contains("SYN")
+                    && pkt.summary.contains("ACK")
+                {
+                    syn_ack_ns = Some(pkt.timestamp_ns);
+                }
+            }
+        }
+        if let (Some(syn_ns), Some(syn_ack_ns)) = (syn_ns, syn_ack_ns) {
+            samples_by_key
+                .entry(flow.key.canonical())
+                .or_default()
+                .push((node.clone(), SynSample { syn_ns, syn_ack_ns }));
+        }
+    }
+
+    if nodes.len() < 2 {
+        return HashMap::new();
+    }
+    nodes.sort();
+    let anchor = nodes[0].clone();
+
+    // For a TCP connection observed at both nodes A and B:
+    // midpoint_A = (syn_A + syn_ack_A) / 2, midpoint_B = (syn_B + syn_ack_B) / 2
+    // Under symmetric transit delay, midpoint_A ≈ midpoint_B + skew(A - B).
+    let mut pair_diffs: HashMap<(String, String), Vec<i64>> = HashMap::new();
+    for entries in samples_by_key.values() {
+        if entries.len() < 2 {
+            continue;
+        }
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                let (ref na, sa) = entries[i];
+                let (ref nb, sb) = entries[j];
+                if na == nb {
+                    continue;
+                }
+                let mid_a = ((sa.syn_ns as u128 + sa.syn_ack_ns as u128) / 2) as i128;
+                let mid_b = ((sb.syn_ns as u128 + sb.syn_ack_ns as u128) / 2) as i128;
+                // Offset to bring B into A's clock: raw_b + (mid_a - mid_b) ≈ raw_a
+                let diff_ab = (mid_a - mid_b).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                // Guard against unrelated reused ephemeral ports far apart in time (> 60s).
+                if diff_ab.unsigned_abs() <= 60_000_000_000 {
+                    pair_diffs
+                        .entry((na.clone(), nb.clone()))
+                        .or_default()
+                        .push(diff_ab);
+                    pair_diffs
+                        .entry((nb.clone(), na.clone()))
+                        .or_default()
+                        .push(diff_ab.saturating_neg());
+                }
+            }
+        }
+    }
+
+    let mut offsets: HashMap<String, i64> = HashMap::new();
+    offsets.insert(anchor.clone(), 0);
+    // BFS propagation from anchor across observed node pairs.
+    let mut queue: VecDeque<String> = VecDeque::from([anchor]);
+    while let Some(cur) = queue.pop_front() {
+        let cur_offset = offsets[&cur];
+        for next in &nodes {
+            if offsets.contains_key(next) {
+                continue;
+            }
+            if let Some(diffs) = pair_diffs.get(&(cur.clone(), next.clone()))
+                && !diffs.is_empty()
+            {
+                let mut sorted = diffs.clone();
+                sorted.sort_unstable();
+                let median = sorted[sorted.len() / 2];
+                offsets.insert(next.clone(), cur_offset.saturating_add(median));
+                queue.push_back(next.clone());
+            }
+        }
+    }
+
+    offsets
+}
+
 /// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
 /// TCP derived analysis, L7 RTT linkage, SDP -> RTP correlation, and break-event diagnostics.
+///
+/// Flows are partitioned by `(FlowKey, iface, capture_node)` so dual-vantage multi-node captures of
+/// the same 5-tuple never collide or produce false TCP retransmission/out-of-order alerts.
 pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
     let mut order: Vec<CaptureKey> = Vec::new();
     let mut builders: HashMap<CaptureKey, FlowBuilder> = HashMap::new();
@@ -85,22 +217,23 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             server: dst,
         }
         .canonical();
+        let bucket_key: CaptureKey = (canonical, raw.iface.clone(), raw.capture_node.clone());
 
-        let builder = builders
-            .entry((canonical, raw.iface.clone()))
-            .or_insert_with(|| {
-                let id = FlowId(next_flow_id);
-                next_flow_id += 1;
-                order.push((canonical, raw.iface.clone()));
-                new_flow(id, canonical, &parsed)
-            });
+        let builder = builders.entry(bucket_key.clone()).or_insert_with(|| {
+            let id = FlowId(next_flow_id);
+            next_flow_id += 1;
+            order.push(bucket_key);
+            new_flow(id, canonical, &parsed)
+        });
 
         if !parsed.l7_meta.sip_sdp_media.is_empty() {
             let sip_flow_id = builder.id;
+            let sip_node = builder.capture_node.clone();
             for ep in &parsed.l7_meta.sip_sdp_media {
                 announced_media.push(AnnouncedMedia {
                     iface: raw.iface.clone(),
                     sip_flow_id,
+                    capture_node: sip_node.clone(),
                     endpoint: ep.clone(),
                 });
             }
@@ -185,10 +318,23 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut has_warn = false;
     let mut detected_service: Option<String> = None;
     let mut detected_app: Option<AppProto> = None;
+    let mut is_ssh_flow = builder.key.proto == TransportProto::Tcp
+        && (builder.key.client.port == 22 || builder.key.server.port == 22);
     let mut title_hint: Option<String> = None;
     let mut packet_traces: Vec<wirefin_core::TraceContext> = Vec::new();
 
     for mut pkt in builder.packets {
+        if !is_ssh_flow
+            && builder.key.proto == TransportProto::Tcp
+            && let Some((_, range)) = extract_tcp_segment_info(&pkt.decoded)
+            && let Some(payload) = pkt.decoded.raw_bytes.get(range.start..range.end)
+            && wirefin_protocol::looks_like_ssh_banner(payload)
+        {
+            is_ssh_flow = true;
+            // Clear any speculative L7 label that may have collided before the SSH banner arrived.
+            detected_app = None;
+            title_hint = None;
+        }
         if !pkt.l7_meta.traces.is_empty() {
             packet_traces.extend(pkt.l7_meta.traces.iter().cloned());
         }
@@ -204,57 +350,59 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             Direction::Inbound
         };
 
-        // Track metadata for flow summary & service attribution
-        if let Some(ref sni) = pkt.l7_meta.tls_sni {
-            detected_service = Some(sni.clone());
-            detected_app = Some(AppProto::Https);
-        }
-        if let Some(ref host) = pkt.l7_meta.http_host
-            && detected_service.is_none()
-        {
-            detected_service = Some(host.clone());
-        }
-        if let Some(ref domain) = pkt.l7_meta.dns_domain
-            && detected_service.is_none()
-        {
-            detected_service = Some(domain.clone());
-            detected_app = Some(AppProto::Dns);
-        }
-        if pkt.app_proto == AppProto::Sip {
-            detected_app = Some(AppProto::Sip);
-            if let Some(ref host) = pkt.l7_meta.sip_host
+        // Track metadata for flow summary & service attribution (skip speculative L7 on SSH sessions)
+        if !is_ssh_flow {
+            if let Some(ref sni) = pkt.l7_meta.tls_sni {
+                detected_service = Some(sni.clone());
+                detected_app = Some(AppProto::Https);
+            }
+            if let Some(ref host) = pkt.l7_meta.http_host
                 && detected_service.is_none()
             {
                 detected_service = Some(host.clone());
             }
-        }
-        if matches!(
-            pkt.app_proto,
-            AppProto::Redis
-                | AppProto::MySql
-                | AppProto::Postgres
-                | AppProto::Kafka
-                | AppProto::Oracle
-                | AppProto::Bgp
-                | AppProto::Bfd
-        ) && detected_app.is_none()
-        {
-            detected_app = Some(pkt.app_proto);
-        } else if pkt.app_proto == AppProto::WebSocket {
-            detected_app = Some(AppProto::WebSocket);
-        } else if pkt.app_proto == AppProto::Grpc {
-            detected_app = Some(AppProto::Grpc);
-        } else if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
-            detected_app = Some(AppProto::Http1);
-        } else if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
-            detected_app = Some(AppProto::Tls);
+            if let Some(ref domain) = pkt.l7_meta.dns_domain
+                && detected_service.is_none()
+            {
+                detected_service = Some(domain.clone());
+                detected_app = Some(AppProto::Dns);
+            }
+            if pkt.app_proto == AppProto::Sip {
+                detected_app = Some(AppProto::Sip);
+                if let Some(ref host) = pkt.l7_meta.sip_host
+                    && detected_service.is_none()
+                {
+                    detected_service = Some(host.clone());
+                }
+            }
+            if matches!(
+                pkt.app_proto,
+                AppProto::Redis
+                    | AppProto::MySql
+                    | AppProto::Postgres
+                    | AppProto::Kafka
+                    | AppProto::Oracle
+                    | AppProto::Bgp
+                    | AppProto::Bfd
+            ) && detected_app.is_none()
+            {
+                detected_app = Some(pkt.app_proto);
+            } else if pkt.app_proto == AppProto::WebSocket {
+                detected_app = Some(AppProto::WebSocket);
+            } else if pkt.app_proto == AppProto::Grpc {
+                detected_app = Some(AppProto::Grpc);
+            } else if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
+                detected_app = Some(AppProto::Http1);
+            } else if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
+                detected_app = Some(AppProto::Tls);
+            }
         }
         if let Some(ref svc) = pkt.l2_service_name
             && detected_service.is_none()
         {
             detected_service = Some(svc.clone());
         }
-        if title_hint.is_none() {
+        if title_hint.is_none() && !is_ssh_flow {
             if let (Some(method), Some(path)) = (&pkt.l7_meta.http_method, &pkt.l7_meta.http_path) {
                 title_hint = Some(format!("{method} {path}"));
             } else if let (Some(method), Some(uri)) =
@@ -802,7 +950,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                         pkt.decoded.pair_id = Some(pid);
                         StageKind::TlsHandshake
                     }
-                } else if pkt.app_proto == AppProto::Http1 {
+                } else if !is_ssh_flow && pkt.app_proto == AppProto::Http1 {
                     in_tls_handshake = false;
                     if pkt.l7_meta.http_method.is_some() {
                         http_index += 1;
@@ -1030,6 +1178,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
         stages,
         ai_summary,
         traces: packet_traces,
+        capture_node: builder.capture_node,
     };
 
     if total_packets > 0
@@ -1179,11 +1328,12 @@ fn find_matching_sdp_media<'a>(
     };
     let c = flow.key.client;
     let s = flow.key.server;
-    // Prefer exact (ip, port, is_tcp) match, then fallback to (port, is_tcp) match.
+    // Prefer same-node exact (ip, port, is_tcp) match, then cross-node exact match, then port-only fallback.
     announced
         .iter()
         .find(|m| {
             m.iface == flow.iface
+                && m.capture_node == flow.capture_node
                 && m.endpoint.is_tcp == is_tcp
                 && m.endpoint.port > 0
                 && m.endpoint.ip.is_some_and(|ip| {
@@ -1193,7 +1343,21 @@ fn find_matching_sdp_media<'a>(
         })
         .or_else(|| {
             announced.iter().find(|m| {
+                m.capture_node != flow.capture_node
+                    && m.capture_node.is_some()
+                    && flow.capture_node.is_some()
+                    && m.endpoint.is_tcp == is_tcp
+                    && m.endpoint.port > 0
+                    && m.endpoint.ip.is_some_and(|ip| {
+                        (ip == c.ip && m.endpoint.port == c.port)
+                            || (ip == s.ip && m.endpoint.port == s.port)
+                    })
+            })
+        })
+        .or_else(|| {
+            announced.iter().find(|m| {
                 m.iface == flow.iface
+                    && m.capture_node == flow.capture_node
                     && m.endpoint.is_tcp == is_tcp
                     && m.endpoint.port > 0
                     && m.endpoint.ip.is_none()

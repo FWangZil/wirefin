@@ -1,4 +1,4 @@
-//! Headless MCP stdio/HTTP server exposing 14 forensic tools + 4 optional live capture tools.
+//! Headless MCP stdio/HTTP server exposing 15 forensic tools + 4 optional live capture tools.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
 use wirefin_analyzer::{
-    analyze_packets, build_trace_waterfall_with_options, list_all_traces,
+    TopologyGranularity, TopologyOptions, analyze_packets, build_service_topology,
+    build_trace_waterfall_with_options, estimate_dual_vantage_clock_offsets, list_all_traces,
     read_capture_with_secrets, write_pcapng,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -35,7 +36,7 @@ use wirefin_protocol::{
 use crate::json::{JsonValue, json_quote, parse_json};
 
 /// Read-only forensic MCP tool names (always exposed, including GUI-embedded servers).
-pub const READONLY_TOOL_NAMES: [&str; 14] = [
+pub const READONLY_TOOL_NAMES: [&str; 15] = [
     "open_capture",
     "get_capture_summary",
     "list_flows",
@@ -50,6 +51,7 @@ pub const READONLY_TOOL_NAMES: [&str; 14] = [
     "compare_flows",
     "list_traces",
     "get_trace_waterfall",
+    "get_service_topology",
 ];
 
 /// Headless live capture MCP tool names (disabled when server is read-only / GUI-managed).
@@ -60,8 +62,8 @@ pub const LIVE_CAPTURE_TOOL_NAMES: [&str; 4] = [
     "stop_capture",
 ];
 
-/// All 18 canonical MCP tool names exposed when live capture is enabled.
-pub const TOOL_NAMES: [&str; 18] = [
+/// All 19 canonical MCP tool names exposed when live capture is enabled.
+pub const TOOL_NAMES: [&str; 19] = [
     "open_capture",
     "get_capture_summary",
     "list_flows",
@@ -76,6 +78,7 @@ pub const TOOL_NAMES: [&str; 18] = [
     "compare_flows",
     "list_traces",
     "get_trace_waterfall",
+    "get_service_topology",
     "list_interfaces",
     "capture_live",
     "start_capture",
@@ -419,6 +422,7 @@ impl McpServer {
             "compare_flows" => self.tool_compare_flows(args),
             "list_traces" => self.tool_list_traces(args),
             "get_trace_waterfall" => self.tool_get_trace_waterfall(args),
+            "get_service_topology" => self.tool_get_service_topology(args),
             "list_interfaces" => self.tool_list_interfaces(),
             "capture_live" => self.tool_capture_live(args),
             "start_capture" => self.tool_start_capture(args),
@@ -523,7 +527,8 @@ impl McpServer {
                 json!({
                     "id": f.id.0,
                     "proto": f.app_proto.label(),
-                    "iface": f.iface.as_deref().map(|s|self.redactor.redact_text(s)),
+                    "iface": f.iface.as_deref().map(|s| self.redactor.redact_text(s)),
+                    "capture_node": f.capture_node.as_deref().map(|s| self.redactor.redact_text(s)),
                     "service": self.redactor.redact_text(&f.service_name),
                     "title": self.redactor.redact_text(&f.title),
                     "duration_ms": round_ms(f.duration_ms()),
@@ -544,7 +549,8 @@ impl McpServer {
                     "id": f.id.0,
                     "proto": f.app_proto.label(),
                     "severity": severity_label(f.severity),
-                    "iface": f.iface.as_deref().map(|s|self.redactor.redact_text(s)),
+                    "iface": f.iface.as_deref().map(|s| self.redactor.redact_text(s)),
+                    "capture_node": f.capture_node.as_deref().map(|s| self.redactor.redact_text(s)),
                     "service": self.redactor.redact_text(&f.service_name),
                     "title": self.redactor.redact_text(&f.title),
                     "flag": f.flag_text.as_deref().map(|s| self.redactor.redact_text(s)),
@@ -554,7 +560,7 @@ impl McpServer {
             .collect();
 
         let mut summary = json!({
-            "source": self.source_label.as_deref().unwrap_or("none"),
+            "source": self.redactor.redact_text(self.source_label.as_deref().unwrap_or("none")),
             "total_flows": self.flows.len(),
             "total_packets": total_packets,
             "error_flows": error_flows,
@@ -604,6 +610,11 @@ impl McpServer {
             .and_then(JsonValue::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let node_filter = args
+            .and_then(|a| a.get("node"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let sort_by = args
             .and_then(|a| a.get("sort_by"))
             .and_then(JsonValue::as_str)
@@ -637,10 +648,24 @@ impl McpServer {
                 {
                     return false;
                 }
-                if let Some(ref tf) = text_filter
-                    && !tf.matches(flow)
-                {
-                    return false;
+                if node_filter.is_some() || text_filter.is_some() {
+                    // Match source labels exactly as exposed to the client.
+                    let node = self
+                        .redactor
+                        .redact_text(flow.capture_node.as_deref().unwrap_or_default());
+                    if let Some(ref nf) = node_filter
+                        && !node.to_ascii_lowercase().contains(nf)
+                    {
+                        return false;
+                    }
+                    if let Some(ref tf) = text_filter {
+                        let iface = self
+                            .redactor
+                            .redact_text(flow.iface.as_deref().unwrap_or_default());
+                        if !tf.matches_with_sources(flow, &iface, &node) {
+                            return false;
+                        }
+                    }
                 }
                 true
             })
@@ -679,9 +704,14 @@ impl McpServer {
                 .primary_trace()
                 .map(|t| format!(" | trace={}:{}", t.format.code(), t.short_id()))
                 .unwrap_or_default();
+            let node_str = flow
+                .capture_node
+                .as_deref()
+                .map(|n| format!(" | node={}", self.redactor.redact_text(n)))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}{}{iface}",
+                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}{}{node_str}{iface}",
                 flow.id.0,
                 flow.app_proto.label(),
                 self.redactor.redact_text(&flow.service_name),
@@ -689,9 +719,9 @@ impl McpServer {
                 flow.key.server,
                 flow.duration_ms(),
                 flow.packet_count(),
-                flag,
-                proc_str,
-                trace_str
+                self.redactor.redact_text(flag),
+                self.redactor.redact_text(&proc_str),
+                self.redactor.redact_text(&trace_str),
             );
         }
         if total_matched > limit {
@@ -1926,7 +1956,187 @@ impl McpServer {
     }
 
     // -------------------------------------------------------------------------
-    // Tool 15: list_interfaces
+    // Tool 15: get_service_topology
+    // -------------------------------------------------------------------------
+    fn tool_get_service_topology(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let granularity = args
+            .and_then(|a| a.get("granularity"))
+            .and_then(JsonValue::as_str)
+            .map(|s| {
+                TopologyGranularity::from_str_opt(s).ok_or_else(|| {
+                    format!("invalid granularity: {s} (expected service|host|hybrid)")
+                })
+            })
+            .transpose()?
+            .unwrap_or(TopologyGranularity::Service);
+
+        let include_dns_and_control = args
+            .and_then(|a| a.get("include_dns"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let only_anomalies = args
+            .and_then(|a| a.get("only_anomalies"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let trace_id = args
+            .and_then(|a| a.get("trace_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let format = args
+            .and_then(|a| a.get("format"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "json".to_string());
+
+        let max_nodes = parse_bounded_limit(args, "max_nodes", 24, 120);
+
+        let extra_txs = self.collect_decrypted_txs();
+        let clock_offsets = estimate_dual_vantage_clock_offsets(&self.flows);
+        let options = TopologyOptions {
+            granularity,
+            include_dns_and_control,
+            only_anomalies,
+            trace_id,
+            max_nodes,
+            node_clock_offsets: (!clock_offsets.is_empty()).then_some(clock_offsets),
+        };
+        let graph = build_service_topology(&self.flows, &extra_txs, &options);
+
+        if format == "mermaid" {
+            return Ok(self.redactor.redact_text(&graph.to_mermaid()));
+        }
+
+        let nodes: Vec<Value> = graph
+            .nodes
+            .iter()
+            .map(|n| {
+                json!({
+                    "id": n.id,
+                    "label": n.label,
+                    "subtitle": n.subtitle,
+                    "kind": n.kind.as_str(),
+                    "capture_node": n.capture_node,
+                    "observed_on_nodes": n.observed_on_nodes,
+                    "ips": n.ips,
+                    "protocols": n.protocols,
+                    "inbound_flows": n.inbound_flows,
+                    "outbound_flows": n.outbound_flows,
+                    "inbound_requests": n.inbound_requests,
+                    "outbound_requests": n.outbound_requests,
+                    "total_bytes": n.total_bytes,
+                    "error_count": n.error_count,
+                    "warn_count": n.warn_count,
+                    "severity": severity_label(n.severity),
+                    "p95_ms": n.p95_ms.map(round_ms),
+                    "collapsed_member_count": n.collapsed_member_count,
+                    "layer": n.layer,
+                })
+            })
+            .collect();
+
+        let edges: Vec<Value> = graph
+            .edges
+            .iter()
+            .map(|e| {
+                let top_endpoints: Vec<Value> = e
+                    .top_endpoints
+                    .iter()
+                    .map(|ep| {
+                        json!({
+                            "method_or_op": ep.method_or_op,
+                            "target": ep.target,
+                            "protocol": ep.protocol,
+                            "count": ep.count,
+                            "error_count": ep.error_count,
+                            "p95_ms": ep.p95_ms.map(round_ms),
+                            "max_ms": ep.max_ms.map(round_ms),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": e.id,
+                    "source": e.source,
+                    "target": e.target,
+                    "protocols": e.protocols,
+                    "primary_protocol": e.primary_protocol,
+                    "flow_ids": e.flow_ids.iter().map(|f| f.0).collect::<Vec<_>>(),
+                    "flow_count": e.flow_count,
+                    "request_count": e.request_count,
+                    "packet_count": e.packet_count,
+                    "total_bytes": e.total_bytes,
+                    "error_count": e.error_count,
+                    "warn_count": e.warn_count,
+                    "error_rate_pct": round_ms(e.error_rate_pct),
+                    "p50_ms": e.p50_ms.map(round_ms),
+                    "p95_ms": e.p95_ms.map(round_ms),
+                    "p99_ms": e.p99_ms.map(round_ms),
+                    "avg_ms": e.avg_ms.map(round_ms),
+                    "tcp_retransmissions": e.tcp_retransmissions,
+                    "tcp_resets": e.tcp_resets,
+                    "tls_handshake_avg_ms": e.tls_handshake_avg_ms.map(round_ms),
+                    "trace_ids": e.trace_ids,
+                    "observed_on_nodes": e.observed_on_nodes,
+                    "net_transit_ms": e.net_transit_ms.map(round_ms),
+                    "packet_drop_suspected": e.packet_drop_suspected,
+                    "severity": severity_label(e.severity),
+                    "bidirectional": e.bidirectional,
+                    "top_endpoints": top_endpoints,
+                })
+            })
+            .collect();
+
+        let groups: Vec<Value> = graph
+            .groups
+            .iter()
+            .map(|g| {
+                json!({
+                    "capture_node": g.capture_node,
+                    "node_ids": g.node_ids,
+                })
+            })
+            .collect();
+
+        let mut payload = json!({
+            "granularity": graph.granularity.as_str(),
+            "total_flows_considered": graph.total_flows_considered,
+            "filtered_noise_flows": graph.filtered_noise_flows,
+            "collapsed_node_count": graph.collapsed_node_count,
+            "distinct_capture_nodes": graph.distinct_capture_nodes,
+            "nodes": nodes,
+            "edges": edges,
+            "groups": groups,
+        });
+        // Node names also appear in IDs, group membership and edge references.
+        // Redact values before serializing so quotes and newlines remain valid JSON.
+        fn redact_graph(value: &mut Value, redactor: &SecretRedactor) {
+            match value {
+                Value::String(s) => *s = redactor.redact_text(s),
+                Value::Array(items) => {
+                    for item in items {
+                        redact_graph(item, redactor);
+                    }
+                }
+                Value::Object(fields) => {
+                    for item in fields.values_mut() {
+                        redact_graph(item, redactor);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.redactor.enabled {
+            redact_graph(&mut payload, &self.redactor);
+        }
+        serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 16: list_interfaces
     // -------------------------------------------------------------------------
     fn tool_list_interfaces(&self) -> Result<String, String> {
         let perm = check_capture_permission();
@@ -3050,13 +3260,14 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "list_flows",
-            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, error, query (including interface name) filters, sort order, and limit",
+            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, node, error, query (including interface name) filters, sort order, and limit",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "only_errors": { "type": "boolean" },
                     "protocol": { "type": "string" },
                     "trace_id": { "type": "string" },
+                    "node": { "type": "string" },
                     "query": { "type": "string" },
                     "sort_by": { "type": "string", "enum": ["time", "duration", "packets", "errors"] },
                     "limit": { "type": "integer" }
@@ -3200,6 +3411,21 @@ fn tools_list_json(include_live_capture: bool) -> String {
                     "include_inferred": { "type": "boolean" }
                 },
                 "required": ["trace_id"]
+            }
+        },
+        {
+            "name": "get_service_topology",
+            "description": "Build a service/host/hybrid call topology graph across all captured flows with edge latency percentiles (P50/P95/P99), error rates, TCP retransmissions/RSTs, top endpoints, and dual-vantage multi-node transit diagnostics. Supports JSON or Mermaid output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "granularity": { "type": "string", "enum": ["service", "host", "hybrid"] },
+                    "include_dns": { "type": "boolean" },
+                    "only_anomalies": { "type": "boolean" },
+                    "trace_id": { "type": "string" },
+                    "format": { "type": "string", "enum": ["json", "mermaid"] },
+                    "max_nodes": { "type": "integer" }
+                }
             }
         }
     ]) {

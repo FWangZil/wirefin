@@ -72,12 +72,14 @@ pub struct OpenSslElfProbe {
     pub offsets: SslStructOffsets,
     pub ssl_log_secret_offset: Option<u64>,
     pub ssl_write_offset: Option<u64>,
+    pub ssl_write_ex_offset: Option<u64>,
     pub ssl_read_offset: Option<u64>,
+    pub ssl_read_ex_offset: Option<u64>,
     pub ssl_do_handshake_offset: Option<u64>,
 }
 
 impl OpenSslElfProbe {
-    /// Returns the preferred uprobe symbol name and file offset.
+    /// Returns the preferred single uprobe symbol name and file offset.
     pub fn preferred_hook(&self) -> Option<(&'static str, u64, bool)> {
         if let Some(off) = self.ssl_log_secret_offset {
             return Some(("ssl_log_secret", off, true));
@@ -85,13 +87,46 @@ impl OpenSslElfProbe {
         if let Some(off) = self.ssl_write_offset {
             return Some(("SSL_write", off, false));
         }
+        if let Some(off) = self.ssl_write_ex_offset {
+            return Some(("SSL_write_ex", off, false));
+        }
         if let Some(off) = self.ssl_do_handshake_offset {
             return Some(("SSL_do_handshake", off, false));
         }
         if let Some(off) = self.ssl_read_offset {
             return Some(("SSL_read", off, false));
         }
+        if let Some(off) = self.ssl_read_ex_offset {
+            return Some(("SSL_read_ex", off, false));
+        }
         None
+    }
+
+    /// Returns all deduplicated hooks to attach for maximum TLS 1.2 / 1.3 coverage.
+    ///
+    /// When `ssl_log_secret` is present (unstripped / BoringSSL), attaches only that symbol.
+    /// Otherwise attaches `SSL_do_handshake`, `SSL_write`, `SSL_write_ex`, `SSL_read`, and
+    /// `SSL_read_ex` so clients and servers using either legacy or OpenSSL 3 `_ex` APIs are caught.
+    pub fn all_hooks(&self) -> Vec<(&'static str, u64, bool)> {
+        if let Some(off) = self.ssl_log_secret_offset {
+            return vec![("ssl_log_secret", off, true)];
+        }
+        let candidates = [
+            ("SSL_do_handshake", self.ssl_do_handshake_offset),
+            ("SSL_write", self.ssl_write_offset),
+            ("SSL_write_ex", self.ssl_write_ex_offset),
+            ("SSL_read", self.ssl_read_offset),
+            ("SSL_read_ex", self.ssl_read_ex_offset),
+        ];
+        let mut hooks = Vec::new();
+        for (sym, maybe_off) in candidates {
+            if let Some(off) = maybe_off
+                && !hooks.iter().any(|&(_, prev_off, _)| prev_off == off)
+            {
+                hooks.push((sym, off, false));
+            }
+        }
+        hooks
     }
 }
 
@@ -593,27 +628,59 @@ impl<'a> Elf64View<'a> {
     }
 }
 
+/// Extracts an OpenSSL / BoringSSL version string from an ELF64 binary (e.g., `libssl.so` or
+/// sibling `libcrypto.so`), checking `.rodata` first and `.dynstr` symbol-version tags as fallback.
+pub fn extract_openssl_version_from_elf(bytes: &[u8]) -> Option<String> {
+    let elf = parse_elf64(bytes).ok()?;
+    let rodata = elf.section_bytes(".rodata").unwrap_or(&[]);
+    if let Some(v) = extract_openssl_version(rodata) {
+        return Some(v);
+    }
+    let dynstr = elf.section_bytes(".dynstr").unwrap_or(&[]);
+    extract_openssl_symver_tag(dynstr)
+}
+
 /// Inspects an OpenSSL or BoringSSL ELF64 library/executable for uprobe hook offsets.
 pub fn inspect_openssl_elf(bytes: &[u8]) -> Result<OpenSslElfProbe, String> {
+    inspect_openssl_elf_with_version_hint(bytes, None)
+}
+
+/// Inspects an OpenSSL or BoringSSL ELF64 library/executable, optionally using a version string
+/// obtained from a sibling `libcrypto.so` when `libssl.so` itself omits `OPENSSL_VERSION_TEXT`.
+pub fn inspect_openssl_elf_with_version_hint(
+    bytes: &[u8],
+    version_hint: Option<&str>,
+) -> Result<OpenSslElfProbe, String> {
     let elf = parse_elf64(bytes)?;
     let rodata = elf.section_bytes(".rodata").unwrap_or(&[]);
-    let version_string = extract_openssl_version(rodata);
+    let dynstr = elf.section_bytes(".dynstr").unwrap_or(&[]);
+    let version_string = extract_openssl_version(rodata)
+        .or_else(|| {
+            version_hint
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| extract_openssl_symver_tag(dynstr));
 
     let (profile_name, offsets) = version_string
         .as_deref()
         .and_then(|v| resolve_openssl_offsets(v, elf.arch))
         .unwrap_or_else(|| {
-            resolve_openssl_offsets("OpenSSL 3.0.0", elf.arch).expect("fallback profile")
+            resolve_openssl_offsets("OpenSSL 3.0.12", elf.arch).expect("fallback profile")
         });
 
     let ssl_log_secret_offset = elf.find_symbol_file_offset("ssl_log_secret");
     let ssl_write_offset = elf.find_symbol_file_offset("SSL_write");
+    let ssl_write_ex_offset = elf.find_symbol_file_offset("SSL_write_ex");
     let ssl_read_offset = elf.find_symbol_file_offset("SSL_read");
+    let ssl_read_ex_offset = elf.find_symbol_file_offset("SSL_read_ex");
     let ssl_do_handshake_offset = elf.find_symbol_file_offset("SSL_do_handshake");
 
     if ssl_log_secret_offset.is_none()
         && ssl_write_offset.is_none()
+        && ssl_write_ex_offset.is_none()
         && ssl_read_offset.is_none()
+        && ssl_read_ex_offset.is_none()
         && ssl_do_handshake_offset.is_none()
     {
         return Err("No OpenSSL/BoringSSL TLS symbols found in ELF binary".to_string());
@@ -626,7 +693,9 @@ pub fn inspect_openssl_elf(bytes: &[u8]) -> Result<OpenSslElfProbe, String> {
         offsets,
         ssl_log_secret_offset,
         ssl_write_offset,
+        ssl_write_ex_offset,
         ssl_read_offset,
+        ssl_read_ex_offset,
         ssl_do_handshake_offset,
     })
 }
@@ -697,6 +766,41 @@ fn extract_openssl_version(rodata: &[u8]) -> Option<String> {
         start = idx + needle.len();
     }
     None
+}
+
+fn extract_openssl_symver_tag(dynstr: &[u8]) -> Option<String> {
+    // ELF `.dynstr` in stripped `libssl.so.3` / `libssl.so.1.1` carries symbol-version tags
+    // such as `OPENSSL_3.0.0`, `OPENSSL_3.2.0`, `OPENSSL_3.4.0`, `OPENSSL_1_1_1`.
+    // Pick the highest version tag present.
+    let needle = b"OPENSSL_";
+    let mut best: Option<(u32, u32, u32)> = None;
+    let mut start = 0usize;
+    while let Some(rel) = find_bytes(&dynstr[start..], needle) {
+        let idx = start + rel + needle.len();
+        let rest = &dynstr[idx..];
+        let end = rest
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or_else(|| rest.len().min(24));
+        if let Ok(tag) = std::str::from_utf8(&rest[..end.min(24)]) {
+            let nums: Vec<u32> = tag
+                .split(['.', '_'])
+                .take(3)
+                .filter_map(|p| {
+                    let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    digits.parse::<u32>().ok()
+                })
+                .collect();
+            if nums.len() >= 2 {
+                let ver = (nums[0], nums[1], nums.get(2).copied().unwrap_or(0));
+                if best.is_none_or(|b| ver > b) {
+                    best = Some(ver);
+                }
+            }
+        }
+        start = idx;
+    }
+    best.map(|(maj, min, patch)| format!("OpenSSL {maj}.{min}.{patch}"))
 }
 
 fn extract_go_version(rodata: &[u8]) -> Option<String> {
@@ -909,7 +1013,7 @@ mod tests {
 
         let probe = inspect_openssl_elf(&elf).expect("valid OpenSSL ELF");
         assert_eq!(probe.arch, Arch::X86_64);
-        assert_eq!(probe.profile_name, "OpenSSL 3.0.x");
+        assert_eq!(probe.profile_name, "OpenSSL 3.0.12+");
         assert_eq!(
             probe.version_string.as_deref(),
             Some("OpenSSL 3.0.13 30 Jan 2024")
@@ -920,6 +1024,10 @@ mod tests {
             probe.preferred_hook(),
             Some(("ssl_log_secret", 0x3000, true))
         );
+        assert_eq!(probe.all_hooks(), vec![("ssl_log_secret", 0x3000, true)]);
+
+        let hinted = inspect_openssl_elf_with_version_hint(&elf, Some("OpenSSL 3.2.6")).unwrap();
+        assert_eq!(hinted.profile_name, "OpenSSL 3.0.12+");
     }
 
     #[test]

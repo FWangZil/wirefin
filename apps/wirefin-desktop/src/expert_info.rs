@@ -540,6 +540,7 @@ mod tests {
             raw_bytes: Arc::from([]),
             payload_preview: None,
             curl: None,
+            capture_node: None,
         }
     }
 

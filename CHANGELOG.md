@@ -5,6 +5,65 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.12] - 2026-12-29
+
+### Fixes / 问题修复
+- **修复 SSH 加密流量被误识别为 HTTP/2（Fix SSH Streams Misclassified as HTTP/2）**：
+  - 加固 RFC 7540 HTTP/2 帧头校验（`validate_http2_frame`）：严格检查各帧类型 `flags` 掩码、`SETTINGS` 标识符范围（`1..=6 | 8 | 9`）、`WINDOW_UPDATE` 增量及 `PADDED`/`PRIORITY`/`PUSH_PROMISE`/`GOAWAY` 长度与保留位。
+  - 新增 `looks_like_http2_packet` 供逐包启发式探测使用，拒绝无 Preface 的孤立模糊帧（避免 OpenSSH `aes-gcm@openssh.com` 等明文 4 字节长度包头撞车 `FRAME_DATA` 产生虚假 `HTTP` 徽章与 `N reqs`）。
+  - 新增 `looks_like_ssh_banner`（识别 `SSH-2.0-` / `SSH-1.99-` / `SSH-1.5-`）：`EnterpriseTcpL7Dissector` 与 `dissect_protocol_streams` 自动跳过端口 `22` 与 SSH 横幅会话的猜测性明文二进制 L7 探测，会话引擎对端口 `22` 或含 SSH 横幅的 TCP 流（覆盖 `2222` 等自定义端口）锁定为 `TCP` 并禁止生成 `HttpExchange` 阶段。
+- **修复欢迎页英文按钮溢出卡片边框（Fix Welcome Screen English Button Overflow）**：
+  - 将欢迎页容器宽由 `580px` 放宽至 `680px` 并调整按钮间距为 `8px`；为按钮行补齐 `.w_full().min_w_0()`、为按钮补齐 `.flex_shrink_0()` / `.whitespace_nowrap()` 并对网卡名标签加 `.truncate()`，窄窗或长网卡名下不再冲出圆角边框。
+
+### Docs & Samples / 文档与示例
+- **全面更新中英文 `README` 至 `v0.1.11+` 能力矩阵**：修正 MCP 工具数为 `19`（含 `get_service_topology`），更新 `wirefin topology` CLI 与 `⌘⇧N` 快捷键说明，将凭据存储声明校准为真实 `ssh_vault.enc`（`HKDF-SHA256 + AES-256-GCM`、`0600` 权限），并替换为最新工作台首图与多节点混合拓扑图。
+- **新增脱敏多节点微服务演示样本（`fixtures/demo-topology.pcapng`）**：通过 `wirefin gen-fixture --topology` 确定性生成（`10.10.x.x` RFC 1918 地址、4 个采集节点、17 服务节点 / 19 链路、Keep-Alive 多请求、MySQL 事务、Redis 流水线、Kafka RecordBatch v2、双端时钟偏移及 `sw8` / W3C 分布式 Trace）。
+
+---
+
+## [v0.1.11] - 2026-12-29
+
+### Features / 新增功能
+- **服务/节点调用拓扑与 Trace 联合工作台（Unified Service/Node Call Topology & Trace Workbench）**：
+  - 新增正交圆角曼哈顿布线拓扑引擎（分布式端口锚点、列间通道、外侧绕行母线）与极简健康状态节点卡（左侧 `3px` 状态条、异常角标与紧凑缩放告警三角图标双编码）。
+  - 将「分布式 Trace 列表 / 瀑布」正式并入同一个可 8 向拖拽缩放、最大化的弹窗顶部页签（`拓扑 | Trace`），支持从拓扑链路抽屉原地切至关联 Trace 瀑布，或从 Trace 瀑布一键切回 scoped 拓扑图。
+  - 增强被动服务发现能力：支持 OpenTelemetry W3C `baggage`、OTLP `service.name` 旁听学习及无 `sw8` 场景的父子 Span 链路服务名反推；补齐节点/链路抽屉「异常根因」列表（点击直达对应会话）与「其余低频节点」折叠成员查看及逐级展开。
+  - 支持原生 macOS 触摸板双指捏合缩放（`PinchEvent`）与围绕光标锚定的 `Ctrl/Cmd + 滚轮` 缩放；底部范围切换升级为支持多选采集节点的下拉框。
+  - 将「拓扑」按钮移至顶栏 `AI` 左侧（移除底栏重复入口），顶层「工具」菜单项更新为 **「调用拓扑与 Trace…」**（`⌘⇧N` / `Ctrl+Shift+N`）。
+- **混合多通道抓包、多网卡复选与 AES-256-GCM 加密凭据库（Multi-Channel Capture, Multi-NIC & Encrypted SSH Vault）**：
+  - 新增 `820×580` 主从分栏实时抓包配置窗及欢迎页入口，支持在单次会话中联合抓取**本机 + 多台远程 SSH 主机**，并支持本地与远程**多网卡复选**（`dumpcap` 原生多 `-i`，纯 `tcpdump` 自动派生同级子线程按增量汇总流量）。
+  - 按 `(user, host, port)` 实时去重告警并拦截重复保存/抓包；常用主机上限提升至 `32` 台，密码经 `HKDF-SHA256 + AES-256-GCM`（`0600` 权限）加密存储于本地 `ssh_vault.enc`（删除主机同步清理密文）。
+  - 持久化 SSH 验证状态（`verified` / `last_verified_at_ms`），打开弹窗时在后台低并发静默复核已存主机（`30s` 冷却），侧栏新增一键 **「全部测试」**；移除「仅保存」，统一为 **「测试并保存」** 并修正密码框占位提示为「可选（加密保存）」。
+
+### Improvements & Fixes / 体验优化与修复
+- **拓扑路由与 DNS 叠加语义修复**：
+  - 修复 `Hybrid` 混合多机模式下跨泳道连线挤入同一窄缝重叠并横穿容器标题的问题，改为沿泳道间水平走廊绕行至最右侧独立垂直母线，并按泳道内竖线数动态撑开列间距。
+  - 拆分控制面/广播噪音与 DNS 叠加语义：开启 **「含 DNS」** 严格仅叠加 DNS（不再混入 ARP/mDNS/路由协议），同时保底保留原有业务节点 Top-N 名额（最多额外叠加 8 个 DNS 节点）并冻结主链列深，避免切换开关导致布局大幅重排。
+  - 优化拓扑默认横向紧凑布局（`NODE_W 216`、`NODE_H 44`、`ROW_GAP 14` + `ALAP` 右靠齐遍历）与 IPv4 等宽完整展示；移除右下角可见拖放图标，保留无痕缩放热区。
+- **高流量防掉帧、远端过载保护与单节点断联隔离**：
+  - 抓包排空升级为 `4096` 批量循环读取 + 空闲 `15ms` 休眠，实时分析（快照克隆 + `analyze_packets`）移至后台线程并按包量自适应节流（`450ms / 1100ms / 2000ms`），消除大流量下主线程掉帧。
+  - 远端命令补充 `$SSH_CONNECTION` 缺失时的 `not (tcp and port {ssh_port})` 兜底防回声过滤与 `nice -n 10`，保留中途 EOF 的 `stderr` 错误；单节点断联不再拖停其他节点，顶栏下方弹出可关闭断联提示条并支持节点弹层内一键**重连**。
+- **桌面端 UI 精简与深色模式优化**：
+  - 增强深色模式输入框文本选中高亮对比度；弹窗标题统一由 `16pt` 下调至 `14pt`；`FLOWS` 标题栏内联紧凑「重置筛选」胶囊，通用按钮与重置按钮统一自适应边框防折行。
+  - 去重拓扑详情抽屉内嵌边框与设置页重复标题，降低微标与次级按钮字重噪音，补齐紧凑节点与 SSH 侧栏状态双编码，精简 7 组显而易见的冗余提示文案，并在 [docs/UI_DESIGN_SPEC.md](docs/UI_DESIGN_SPEC.md) 固化最新设计原则。
+
+---
+
+## [v0.1.10] - 2026-12-28
+
+### Improvements & Fixes / 核心修复与性能优化
+- **Linux eBPF HTTPS 实时解密全栈修复（OpenSSL 1.1.1–3.5.x、Go TLS & Docker 容器穿透）**：
+  - **校准真实 OpenSSL 结构体偏移与多版本共存**：修复 OpenSSL 3.0+ 将内联 `s3` 误当指针解引用导致读取失败的根因，精准覆盖 `1.1.1` / `3.0.0–3.0.11` / `3.0.12+`（含 Ubuntu 24.04 `3.0.13`）/ `3.1.x` / `3.2.0–3.2.3` / `3.2.4+` / `3.3.2` / `3.3.3+` / `3.4.x` / `3.5.x`；自动读取同目录 `libcrypto.so` 与 `.dynstr` 识别精确小版本，并为每个 OpenSSL 版本独立分配 `probe_config` BPF Map，支持宿主机与多版本容器并发解密。
+  - **TLS 1.3 套件长度精准区分与多符号挂钩**：按协商的 `cipher_id` 自动区分 `TLS_AES_256_GCM_SHA384`（48 字节）与 `AES-128 / ChaCha20`（32 字节）密钥；同时挂钩 `SSL_do_handshake` / `SSL_write` / `SSL_write_ex` / `SSL_read` / `SSL_read_ex` 并兜底扫描宿主机默认 `libssl.so`（覆盖开抓后新起的短进程），修复握手未完成时零密钥提前写入去重 Map 导致真密钥被永久跳过的缺陷。
+  - **修复 Go TLS `x86_64` 寄存器 ABI 错位**：修正 Go 1.18+ 切片三寄存器布局（`R8` 为 `clientRandom.cap`，`secret` 位于 `R9` / `R10`），恢复 `x86_64` Go 服务无密钥解密。
+  - **Docker 容器挂载命名空间穿透**：通过 `/proc/<pid>/root/...` 解析容器 overlayfs 内的 `libssl.so` 与 Go 可执行文件，并按 `(st_dev, st_ino)` 去重挂载，直接解密容器内服务流量；单个瞬态进程挂载失败不再中断全局会话。
+- **远程 SSH eBPF 启动提速 10×（消除 5–10 秒卡顿）**：
+  - 将 `/dev/shm` 探针注入从 25+ 次串行 Base64 SSH 握手重构为 **单条压缩 SSH stdin 二进制直传**（`Compression=yes`），同时复用桌面端预探测结果，将开启 HTTPS 解密后的出流延迟由 5–10 秒压降至约 0.5 秒以内，并避免触发云服务器 `sshd` 连接速率限制。
+- **桌面端 eBPF 实时状态透明化 & 双语文档同步**：
+  - 底部状态栏即时显示 `注入 eBPF 中…`、`eBPF N hooks · K keys` 及未命中/错误告警提示，悬停查看远端探针详情并同步写入「运行日志」；同步更新中英双语 `README` 至全量新特性。
+
+---
+
 ## [v0.1.9] - 2026-12-28
 
 ### Features / 新增功能

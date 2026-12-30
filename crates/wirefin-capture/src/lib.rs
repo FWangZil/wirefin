@@ -32,8 +32,8 @@ pub use proc_macos::ProcessIndex;
 pub use remote::{
     RemoteCaptureConfig, RemoteCaptureStream, RemoteExecTransport, RemotePacketSource,
     RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
-    build_remote_capture_command, build_remote_probe_command, parse_remote_probe_output,
-    probe_remote_host,
+    build_remote_capture_command, build_remote_probe_command, parse_remote_iface_list,
+    parse_remote_probe_output, probe_remote_host,
 };
 pub use replay::ReplaySource;
 pub use source::{
@@ -62,6 +62,7 @@ mod tests {
             data: Arc::from([0u8; 60]),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 

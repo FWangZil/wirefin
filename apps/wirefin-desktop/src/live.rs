@@ -244,7 +244,6 @@ fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, mut archive: Option<Store
             Ok(batch) => {
                 shared.queue_bytes.fetch_sub(batch.bytes, Relaxed);
                 stats.kernel = batch.kernel.or(stats.kernel);
-                #[cfg(target_os = "macos")]
                 let mut batch = batch;
                 #[cfg(target_os = "macos")]
                 if let Some(index) = &mut index {
@@ -257,8 +256,10 @@ fn run(rx: mpsc::Receiver<Batch>, shared: Arc<Shared>, mut archive: Option<Store
                         p.process = index.lookup_for_frame(&p.data, p.link_type);
                     }
                 }
-                for p in &batch.packets {
+                for p in &mut batch.packets {
                     stats.total += 1;
+                    // Each interface and reconnected SSH reader starts numbering at one.
+                    p.id = wirefin_core::PacketId(stats.total);
                     analyzer.push(p, stats.total);
                 }
                 if archive.is_some() {
@@ -377,6 +378,35 @@ mod tests {
         assert_eq!(shared.lost.load(Relaxed), packets.len() as u64);
         assert_eq!(shared.queue_bytes.load(Relaxed), queued);
         assert_eq!(rx.try_recv().unwrap().packets.len(), packets.len());
+    }
+
+    #[test]
+    fn shared_feed_separates_nodes_and_assigns_session_packet_ids() {
+        let (mut live, mut feed) = Live::start(false, None);
+        let mut packets = wirefin_analyzer::build_demo_packets();
+        for node in ["gateway", "backend"] {
+            for pkt in &mut packets {
+                pkt.capture_node = Some(node.to_string());
+                pkt.iface = Some("eth0".into());
+            }
+            feed.send(packets.clone(), None);
+        }
+        drop(feed);
+        let updates = live.drain();
+        let mut nodes = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for flow in updates.iter().flat_map(|u| &u.changes.updated) {
+            nodes.insert(flow.capture_node.as_deref().unwrap());
+            for pkt in flow.stages.iter().flat_map(|s| &s.packets) {
+                assert!(ids.insert(pkt.id));
+            }
+        }
+        assert_eq!(nodes.len(), 2);
+        assert!(!ids.is_empty());
+        assert_eq!(
+            updates.last().unwrap().metrics.total,
+            packets.len() as u64 * 2
+        );
     }
 
     #[test]

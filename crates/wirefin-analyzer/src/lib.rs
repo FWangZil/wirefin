@@ -1,18 +1,28 @@
 //! Flow aggregation, request/response pairing, break-event diagnostics, and pcap/pcapng I/O.
 
+pub mod demo_topology;
 pub mod engine;
 pub mod pcap;
 pub mod report;
+pub mod topology;
 pub mod trace_graph;
 
-pub use engine::analyze_packets;
+pub use demo_topology::build_demo_topology_packets;
+pub use engine::{analyze_packets, apply_clock_offset_ns, estimate_dual_vantage_clock_offsets};
 pub use pcap::{
-    CaptureData, read_capture, read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
+    CaptureData, read_capture, read_capture_with_secrets, tag_packets_with_node, write_pcapng,
+    write_pcapng_with_dsb,
 };
 pub use report::{build_demo_packets, format_flow_report};
+pub use topology::{
+    CollapsedMemberBrief, TopologyAnomalyItem, TopologyEdge, TopologyEndpointStat,
+    TopologyGranularity, TopologyGraph, TopologyGroupBox, TopologyNode, TopologyNodeKind,
+    TopologyOptions, build_service_topology, compute_orthogonal_routes,
+};
 pub use trace_graph::{
     TraceSpanCorrelation, TraceSpanNode, TraceSummary, TraceWaterfall, build_trace_waterfall,
-    build_trace_waterfall_with_options, format_short_span_id, list_all_traces,
+    build_trace_waterfall_with_clock_offsets, build_trace_waterfall_with_options,
+    format_short_span_id, list_all_traces,
 };
 
 #[cfg(test)]
@@ -66,6 +76,7 @@ mod tests {
             data: Arc::from(frame),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 
@@ -116,6 +127,7 @@ mod tests {
             data: Arc::from(frame),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 
@@ -627,6 +639,7 @@ mod tests {
             data: Arc::from(frame),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 
@@ -986,6 +999,7 @@ mod tests {
             data: Arc::from(frame),
             process: None,
             iface: Some("en0".to_string()),
+            capture_node: None,
         }
     }
 
@@ -1425,6 +1439,7 @@ mod tests {
             link_type: LinkType::Ethernet,
             iface: None,
             process: None,
+            capture_node: None,
         };
         let flows = analyze_packets(&[
             mk_raw(1, icmpv6_frame, 1_000),
@@ -1484,6 +1499,7 @@ mod tests {
                 data: Arc::from(f),
                 process: None,
                 iface: Some("eth0".to_string()),
+                capture_node: None,
             }
         };
 
@@ -1502,6 +1518,7 @@ mod tests {
                 data: Arc::from(f),
                 process: None,
                 iface: Some("eth0".to_string()),
+                capture_node: None,
             }
         };
 
@@ -1602,6 +1619,7 @@ mod tests {
             data: Arc::from(lldp),
             process: None,
             iface: Some("eth0".to_string()),
+            capture_node: None,
         };
 
         // 11. RSTP
@@ -1651,5 +1669,261 @@ mod tests {
         let f_stp = by_proto(AppProto::Stp);
         assert!(f_stp.service_name.starts_with("RSTP "));
         assert!(f_stp.title.contains("RSTP"));
+    }
+
+    #[test]
+    fn multi_node_isolates_identical_five_tuple_without_false_retrans_and_roundtrips_pcapng() {
+        let c = [10, 0, 1, 10];
+        let s = [10, 0, 2, 20];
+        let p1_gw = eth_ipv4_tcp(
+            1,
+            1_000_000_000,
+            c,
+            s,
+            51000,
+            8080,
+            1000,
+            TcpFlags::SYN,
+            b"",
+        );
+        let p2_gw = eth_ipv4_tcp(
+            2,
+            1_004_000_000,
+            s,
+            c,
+            8080,
+            51000,
+            2000,
+            TcpFlags::SYN | TcpFlags::ACK,
+            b"",
+        );
+        let p3_gw = eth_ipv4_tcp(
+            3,
+            1_006_000_000,
+            c,
+            s,
+            51000,
+            8080,
+            1001,
+            TcpFlags::PSH | TcpFlags::ACK,
+            b"GET /orders HTTP/1.1\r\nHost: order-svc\r\n\r\n",
+        );
+
+        // Same 5-tuple observed on order-02 with +50ms clock skew
+        let skew_ns = 50_000_000u64;
+        let p1_ord = eth_ipv4_tcp(
+            4,
+            1_002_000_000 + skew_ns,
+            c,
+            s,
+            51000,
+            8080,
+            1000,
+            TcpFlags::SYN,
+            b"",
+        );
+        let p2_ord = eth_ipv4_tcp(
+            5,
+            1_002_500_000 + skew_ns,
+            s,
+            c,
+            8080,
+            51000,
+            2000,
+            TcpFlags::SYN | TcpFlags::ACK,
+            b"",
+        );
+        let p3_ord = eth_ipv4_tcp(
+            6,
+            1_008_000_000 + skew_ns,
+            c,
+            s,
+            51000,
+            8080,
+            1001,
+            TcpFlags::PSH | TcpFlags::ACK,
+            b"GET /orders HTTP/1.1\r\nHost: order-svc\r\n\r\n",
+        );
+
+        let mut gw_pkts = vec![p1_gw, p2_gw, p3_gw];
+        let mut ord_pkts = vec![p1_ord, p2_ord, p3_ord];
+        tag_packets_with_node(&mut gw_pkts, "gw-01");
+        tag_packets_with_node(&mut ord_pkts, "order-02");
+        let mut combined = Vec::new();
+        combined.extend(gw_pkts);
+        combined.extend(ord_pkts);
+
+        // Verify pcapng round-trip preserves capture_node
+        let bytes = write_pcapng(&combined);
+        let reloaded = read_capture(&bytes).expect("read_capture");
+        assert_eq!(reloaded.len(), 6);
+        assert_eq!(reloaded[0].capture_node.as_deref(), Some("gw-01"));
+        assert_eq!(reloaded[3].capture_node.as_deref(), Some("order-02"));
+
+        // Analyze combined packets: must produce 2 isolated flows with ZERO false retransmissions!
+        let flows = analyze_packets(&reloaded);
+        assert_eq!(flows.len(), 2);
+        assert!(flows.iter().all(|f| f.severity == Severity::Ok));
+        for flow in &flows {
+            for stage in &flow.stages {
+                for pkt in &stage.packets {
+                    assert_ne!(
+                        pkt.direction,
+                        wirefin_core::Direction::Retransmission,
+                        "dual-vantage packet must not be flagged as retransmission"
+                    );
+                }
+            }
+        }
+
+        // Verify dual-vantage clock offset estimation (~ -50ms for order-02 relative to anchor gw-01)
+        let offsets = estimate_dual_vantage_clock_offsets(&flows);
+        assert_eq!(offsets.get("gw-01").copied(), Some(0));
+        let ord_off = offsets.get("order-02").copied().expect("order-02 offset");
+        assert!(
+            (ord_off + 50_000_000).abs() < 2_000_000,
+            "expected ~ -50ms offset, got {ord_off}ns"
+        );
+    }
+
+    #[test]
+    fn ssh_sessions_never_misclassify_as_http() {
+        let client = [10, 0, 0, 10];
+        let server = [10, 0, 0, 20];
+        let t0 = 1_700_000_000_000_000_000u64;
+
+        // Simulated SSH aes-gcm@openssh.com packet colliding with HTTP/2 FRAME_DATA (type 0x00).
+        let mut ssh_data = vec![0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+        ssh_data.resize(9 + 512 + 32, 0xaa);
+        // Also craft a fake exact-length WINDOW_UPDATE-like frame (13 bytes) to prove port-22 and
+        // banner locking protect against even rarer single-packet binary collisions.
+        let fake_wu = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00];
+
+        let pkts = vec![
+            // Case 1: mid-stream capture on port 22 (no banner captured)
+            eth_ipv4_tcp(
+                1,
+                t0,
+                client,
+                server,
+                59902,
+                22,
+                100,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &ssh_data,
+            ),
+            eth_ipv4_tcp(
+                2,
+                t0 + 1_000_000,
+                server,
+                client,
+                22,
+                59902,
+                200,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &fake_wu,
+            ),
+            // Case 2: SSH on custom port 2222 with RFC 4253 banner
+            eth_ipv4_tcp(
+                3,
+                t0,
+                client,
+                server,
+                59903,
+                2222,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"SSH-2.0-OpenSSH_9.6\r\n",
+            ),
+            eth_ipv4_tcp(
+                4,
+                t0 + 1_000_000,
+                server,
+                client,
+                2222,
+                59903,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"SSH-2.0-OpenSSH_9.6p1\r\n",
+            ),
+            eth_ipv4_tcp(
+                5,
+                t0 + 2_000_000,
+                server,
+                client,
+                2222,
+                59903,
+                24,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &ssh_data,
+            ),
+            eth_ipv4_tcp(
+                6,
+                t0 + 3_000_000,
+                server,
+                client,
+                2222,
+                59903,
+                577,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &fake_wu,
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(flows.len(), 2);
+        for flow in &flows {
+            assert_eq!(flow.app_proto, wirefin_core::AppProto::Tcp);
+            assert!(
+                flow.stages
+                    .iter()
+                    .all(|st| !matches!(st.kind, StageKind::HttpExchange { .. })),
+                "SSH flow {} unexpectedly created an HttpExchange stage",
+                flow.title
+            );
+        }
+    }
+
+    #[test]
+    fn demo_topology_fixture_builds_multi_node_traces_and_layers() {
+        let pkts = build_demo_topology_packets();
+        let bytes = write_pcapng(&pkts);
+        let reloaded = read_capture(&bytes).expect("read_capture demo-topology");
+        let flows = analyze_packets(&reloaded);
+
+        assert!(
+            flows.len() >= 18,
+            "expected rich multi-service flows, got {}",
+            flows.len()
+        );
+        let offsets = estimate_dual_vantage_clock_offsets(&flows);
+        assert!(
+            offsets.len() >= 2,
+            "expected dual-vantage clock offsets, got {offsets:?}"
+        );
+
+        let empty_txs = std::collections::HashMap::new();
+        let traces = list_all_traces(&flows, &empty_txs);
+        assert!(
+            traces.len() >= 2,
+            "expected sw8 + W3C traces, got {}",
+            traces.len()
+        );
+
+        let topo = build_service_topology(&flows, &empty_txs, &TopologyOptions::default());
+        assert!(
+            topo.nodes.len() >= 8,
+            "expected >= 8 topology nodes, got {}",
+            topo.nodes.len()
+        );
+        assert!(
+            topo.edges.len() >= 8,
+            "expected >= 8 topology edges, got {}",
+            topo.edges.len()
+        );
+        assert!(
+            topo.edges.iter().any(|e| e.error_count > 0),
+            "expected error edge in checkout failure cascade"
+        );
     }
 }

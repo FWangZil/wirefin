@@ -109,6 +109,8 @@ pub mod tokens {
     pub const MODAL_SETTINGS_H: Pixels = px(640.);
     pub const MODAL_WIDE_W: Pixels = px(960.);
     pub const MODAL_WIDE_H: Pixels = px(660.);
+    pub const MODAL_CANVAS_W: Pixels = px(1120.);
+    pub const MODAL_CANVAS_H: Pixels = px(740.);
 }
 
 /// Semantic color palette shared across all Wirefin views (Dark & Light modes).
@@ -317,6 +319,44 @@ pub fn proto_badge_colors(proto: AppProto, dark: bool) -> (Hsla, Hsla, Hsla) {
     }
 }
 
+/// Deterministic 8-slot semantic color index for a multi-node capture label (e.g. `"gw-01"`).
+pub fn node_color_index(label: &str) -> usize {
+    let mut h: u32 = 2166136261;
+    for b in label.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16777619);
+    }
+    (h as usize) % 8
+}
+
+/// Returns `(fg, bg, border)` for a multi-node capture badge / accent stripe.
+pub fn node_badge_colors(index: usize, dark: bool) -> (Hsla, Hsla, Hsla) {
+    const HUES: [f32; 8] = [
+        211. / 360., // Apple Blue
+        152. / 360., // Emerald
+        268. / 360., // Violet
+        34. / 360.,  // Amber
+        186. / 360., // Teal
+        344. / 360., // Rose
+        236. / 360., // Indigo
+        18. / 360.,  // Orange
+    ];
+    let hue = HUES[index % HUES.len()];
+    if dark {
+        (
+            hsla(hue, 0.84, 0.72, 1.0),
+            hsla(hue, 0.76, 0.52, 0.16),
+            hsla(hue, 0.76, 0.58, 0.44),
+        )
+    } else {
+        (
+            hsla(hue, 0.80, 0.38, 1.0),
+            hsla(hue, 0.76, 0.52, 0.11),
+            hsla(hue, 0.74, 0.46, 0.36),
+        )
+    }
+}
+
 /// Consistent sheet dimming backdrop for all modals (macOS-like light/dark contrast).
 pub fn modal_backdrop(dark: bool) -> Hsla {
     if dark {
@@ -339,7 +379,12 @@ pub fn apply_wirefin_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mu
     theme.colors.input = pal.border;
     theme.colors.ring = pal.primary_bd;
     theme.colors.caret = pal.primary;
-    theme.colors.selection = pal.primary_bg;
+    // High-contrast translucent Apple blue text selection so highlights pop in dark mode.
+    theme.colors.selection = if mode.is_dark() {
+        hsla(211. / 360., 0.90, 0.56, 0.44)
+    } else {
+        hsla(211. / 360., 0.95, 0.50, 0.24)
+    };
     theme.colors.accent = pal.primary;
     theme.colors.accent_foreground = pal.primary_fg;
     theme.tokens.accent = pal.primary.into();
@@ -427,6 +472,7 @@ mod tests {
         let app_src = include_str!("app.rs");
         let audited: &[(&str, &str)] = &[
             ("app.rs", app_src),
+            ("topology_view.rs", include_str!("topology_view.rs")),
             ("ui_kit/badge.rs", include_str!("ui_kit/badge.rs")),
             ("ui_kit/button.rs", include_str!("ui_kit/button.rs")),
             ("ui_kit/icon.rs", include_str!("ui_kit/icon.rs")),

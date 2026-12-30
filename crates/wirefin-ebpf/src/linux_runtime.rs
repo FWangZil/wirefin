@@ -89,16 +89,18 @@ pub fn kernel_supports_ebpf_ringbuf(rel: &str) -> bool {
 pub mod linux {
     use super::*;
     use crate::elf_inspect::{
-        inspect_go_elf, inspect_openssl_elf, parse_bpf_elf64, patch_bpf_map_relocations,
+        extract_openssl_version_from_elf, inspect_go_elf, inspect_openssl_elf_with_version_hint,
+        parse_bpf_elf64, patch_bpf_map_relocations,
     };
     use crate::keylog::{
         KEYLOG_EVENT_SIZE, KeyLogDeduplicator, KeyLogEvent, WIREFIN_EBPF_STATUS_PREFIX,
     };
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{CStr, CString};
     use std::fs;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -251,9 +253,110 @@ pub mod linux {
         (false, false)
     }
 
-    /// Scans `/proc/<pid>/maps` and `/proc/<pid>/exe` for attachable OpenSSL/BoringSSL and Go binaries.
+    const MAX_INSPECT_ELF_BYTES: u64 = 160 * 1024 * 1024;
+
+    /// Returns `(dev, ino)` if `path` is an existing regular ELF file within size bounds.
+    fn elf_file_key(path: &Path) -> Option<(u64, u64)> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() < 64 || meta.len() > MAX_INSPECT_ELF_BYTES {
+            return None;
+        }
+        let mut magic = [0u8; 4];
+        let mut f = fs::File::open(path).ok()?;
+        f.read_exact(&mut magic).ok()?;
+        if &magic != b"\x7fELF" {
+            return None;
+        }
+        Some((meta.dev(), meta.ino()))
+    }
+
+    /// Resolves a mapped path for `pid` across host AND Docker container mount namespaces.
+    ///
+    /// Prefers the canonical host path when its `(dev, ino)` matches `/proc/<pid>/root<path>`,
+    /// otherwise keeps `/proc/<pid>/root<path>` so uprobes attach to the container's overlayfs inode.
+    fn resolve_proc_path(pid: u32, mapped_path: &str) -> Option<(PathBuf, (u64, u64))> {
+        let clean = mapped_path.trim();
+        if !clean.starts_with('/') || clean.ends_with("(deleted)") {
+            return None;
+        }
+        let ns_path = PathBuf::from(format!("/proc/{pid}/root{clean}"));
+        let host_path = PathBuf::from(clean);
+        if let Some(ns_key) = elf_file_key(&ns_path) {
+            if let Some(host_key) = elf_file_key(&host_path)
+                && host_key == ns_key
+            {
+                return Some((host_path, host_key));
+            }
+            return Some((ns_path, ns_key));
+        }
+        elf_file_key(&host_path).map(|k| (host_path, k))
+    }
+
+    /// Attempts to read an OpenSSL version string from a sibling `libcrypto.so*` in the same
+    /// directory (critical on Ubuntu/Debian/Alpine where `libssl.so.3` omits `OPENSSL_VERSION_TEXT`).
+    fn sibling_libcrypto_version(
+        ssl_path: &Path,
+        cache: &mut HashMap<PathBuf, Option<String>>,
+    ) -> Option<String> {
+        let dir = ssl_path.parent()?.to_path_buf();
+        if let Some(cached) = cache.get(&dir) {
+            return cached.clone();
+        }
+        let ssl_name = ssl_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let mut candidates = Vec::new();
+        if ssl_name.starts_with("libssl.so") {
+            candidates.push(dir.join(ssl_name.replacen("libssl.so", "libcrypto.so", 1)));
+        }
+        candidates.push(dir.join("libcrypto.so.3"));
+        candidates.push(dir.join("libcrypto.so.1.1"));
+
+        let mut found = None;
+        for cand in candidates {
+            if elf_file_key(&cand).is_some()
+                && let Ok(bytes) = fs::read(&cand)
+                && let Some(ver) = extract_openssl_version_from_elf(&bytes)
+            {
+                found = Some(ver);
+                break;
+            }
+        }
+        cache.insert(dir, found.clone());
+        found
+    }
+
+    fn inspect_and_push_openssl(
+        path: PathBuf,
+        pid_filter: u32,
+        crypto_ver_cache: &mut HashMap<PathBuf, Option<String>>,
+        results: &mut Vec<DiscoveredTarget>,
+    ) {
+        let Ok(bytes) = fs::read(&path) else {
+            return;
+        };
+        let hint = sibling_libcrypto_version(&path, crypto_ver_cache);
+        let Ok(probe) = inspect_openssl_elf_with_version_hint(&bytes, hint.as_deref()) else {
+            return;
+        };
+        let cfg = probe.offsets.to_config_bytes(pid_filter);
+        for (sym, offset, is_log_secret) in probe.all_hooks() {
+            results.push(DiscoveredTarget {
+                stack: "openssl",
+                binary_path: path.clone(),
+                symbol_name: sym,
+                file_offset: offset,
+                profile: probe.profile_name.to_string(),
+                is_ssl_log_secret: is_log_secret,
+                config_bytes: Some(cfg),
+            });
+        }
+    }
+
+    /// Scans `/proc/<pid>/maps` (penetrating Docker mount namespaces via `/proc/<pid>/root`),
+    /// `/proc/<pid>/exe`, and standard host `libssl.so` locations for attachable OpenSSL/BoringSSL
+    /// and Go TLS binaries, deduplicated by `(st_dev, st_ino)`.
     pub fn scan_linux_targets(target: &ProbeTarget) -> Vec<DiscoveredTarget> {
-        let mut seen_bins = HashSet::<PathBuf>::new();
+        let mut seen_inodes = HashSet::<(u64, u64)>::new();
+        let mut crypto_ver_cache = HashMap::<PathBuf, Option<String>>::new();
         let mut results = Vec::new();
         let pid_filter = target.pid.unwrap_or(0);
 
@@ -290,54 +393,79 @@ pub mod linux {
                         if !path_str.contains("libssl.so") || !path_str.starts_with('/') {
                             continue;
                         }
-                        let path = PathBuf::from(path_str);
-                        if !seen_bins.insert(path.clone()) {
-                            continue;
-                        }
-                        if let Ok(bytes) = fs::read(&path) {
-                            if let Ok(probe) = inspect_openssl_elf(&bytes) {
-                                if let Some((sym, offset, is_log_secret)) = probe.preferred_hook() {
-                                    results.push(DiscoveredTarget {
-                                        stack: "openssl",
-                                        binary_path: path,
-                                        symbol_name: sym,
-                                        file_offset: offset,
-                                        profile: probe.profile_name.to_string(),
-                                        is_ssl_log_secret: is_log_secret,
-                                        config_bytes: Some(
-                                            probe.offsets.to_config_bytes(pid_filter),
-                                        ),
-                                    });
-                                }
-                            }
+                        if let Some((resolved, key)) = resolve_proc_path(pid, path_str)
+                            && seen_inodes.insert(key)
+                        {
+                            inspect_and_push_openssl(
+                                resolved,
+                                pid_filter,
+                                &mut crypto_ver_cache,
+                                &mut results,
+                            );
                         }
                     }
                 }
             }
 
             if matches!(target.stack, TargetStack::All | TargetStack::Go) {
-                let exe_path = format!("/proc/{pid}/exe");
-                if let Ok(resolved) = fs::read_link(exe_path) {
-                    if seen_bins.insert(resolved.clone()) {
-                        if let Ok(bytes) = fs::read(&resolved) {
-                            if let Ok(probe) = inspect_go_elf(&bytes) {
-                                results.push(DiscoveredTarget {
-                                    stack: "go-tls",
-                                    binary_path: resolved,
-                                    symbol_name: probe.symbol_name,
-                                    file_offset: probe.write_key_log_offset,
-                                    profile: probe
-                                        .go_version
-                                        .unwrap_or_else(|| "Go TLS".to_string()),
-                                    is_ssl_log_secret: false,
-                                    config_bytes: None,
-                                });
-                            }
-                        }
+                let exe_link = format!("/proc/{pid}/exe");
+                if let Ok(target_path) = fs::read_link(&exe_link) {
+                    let mapped_str = target_path.to_string_lossy();
+                    let resolved_opt = resolve_proc_path(pid, &mapped_str).or_else(|| {
+                        let proc_exe = PathBuf::from(&exe_link);
+                        elf_file_key(&proc_exe).map(|k| (proc_exe, k))
+                    });
+                    if let Some((resolved, key)) = resolved_opt
+                        && seen_inodes.insert(key)
+                        && let Ok(bytes) = fs::read(&resolved)
+                        && let Ok(probe) = inspect_go_elf(&bytes)
+                    {
+                        results.push(DiscoveredTarget {
+                            stack: "go-tls",
+                            binary_path: resolved,
+                            symbol_name: probe.symbol_name,
+                            file_offset: probe.write_key_log_offset,
+                            profile: probe.go_version.unwrap_or_else(|| "Go TLS".to_string()),
+                            is_ssl_log_secret: false,
+                            config_bytes: None,
+                        });
                     }
                 }
             }
         }
+
+        // Also attach to default host `libssl.so` when scanning globally so short-lived
+        // processes launched *after* capture starts (e.g. `curl`, `python`, `openssl`) are caught.
+        if target.pid.is_none()
+            && target.comm.is_none()
+            && matches!(target.stack, TargetStack::All | TargetStack::OpenSsl)
+        {
+            const DEFAULT_LIBSSL_PATHS: &[&str] = &[
+                "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+                "/lib/x86_64-linux-gnu/libssl.so.3",
+                "/usr/lib/aarch64-linux-gnu/libssl.so.3",
+                "/lib/aarch64-linux-gnu/libssl.so.3",
+                "/usr/lib64/libssl.so.3",
+                "/usr/lib/libssl.so.3",
+                "/lib/libssl.so.3",
+                "/usr/lib/x86_64-linux-gnu/libssl.so.1.1",
+                "/lib/x86_64-linux-gnu/libssl.so.1.1",
+                "/usr/lib/aarch64-linux-gnu/libssl.so.1.1",
+                "/lib/aarch64-linux-gnu/libssl.so.1.1",
+                "/usr/lib64/libssl.so.1.1",
+                "/usr/lib/libssl.so.1.1",
+                "/lib/libssl.so.1.1",
+            ];
+            for p in DEFAULT_LIBSSL_PATHS {
+                let path = PathBuf::from(p);
+                if let Some(key) = elf_file_key(&path)
+                    && seen_inodes.insert(key)
+                {
+                    inspect_and_push_openssl(path, pid_filter, &mut crypto_ver_cache, &mut results);
+                }
+            }
+        }
+
         results
     }
 
@@ -728,7 +856,8 @@ pub mod linux {
             );
         }
 
-        // Create kernel maps matching ebpf/wirefin_tls.bpf.c
+        // Create shared ringbuf & dedup maps + per-profile `probe_config` array maps so
+        // mixed host + Docker OpenSSL versions (e.g. 1.1.1, 3.0.13, 3.2.x, 3.5.x) work concurrently.
         let ringbuf_size = 256 * 1024usize;
         let ringbuf_fd = bpf_map_create(
             BPF_MAP_TYPE_RINGBUF,
@@ -737,13 +866,6 @@ pub mod linux {
             ringbuf_size as u32,
             "keylog_events",
         )?;
-        let cfg_fd = OwnedFd(bpf_map_create(
-            BPF_MAP_TYPE_ARRAY,
-            4,
-            crate::offsets::PROBE_CONFIG_SIZE as u32,
-            1,
-            "probe_config",
-        )?);
         let seen_fd = OwnedFd(bpf_map_create(
             BPF_MAP_TYPE_LRU_HASH,
             36,
@@ -752,25 +874,17 @@ pub mod linux {
             "seen_secrets",
         )?);
 
-        // Populate initial config with target PID and first OpenSSL profile if present
-        let mut cfg_bytes = [0u8; crate::offsets::PROBE_CONFIG_SIZE];
+        let mut default_cfg = [0u8; crate::offsets::PROBE_CONFIG_SIZE];
         if let Some(pid) = target.pid {
-            cfg_bytes[0..4].copy_from_slice(&pid.to_le_bytes());
+            default_cfg[0..4].copy_from_slice(&pid.to_le_bytes());
         }
-        if let Some(first_ssl) = env.targets.iter().find_map(|t| t.config_bytes) {
-            cfg_bytes = first_ssl;
-        }
-        bpf_map_update_elem(cfg_fd.0, &0u32.to_le_bytes(), &cfg_bytes)?;
-
-        let map_fds = [
-            ("keylog_events", ringbuf_fd),
-            ("probe_config", cfg_fd.0),
-            ("seen_secrets", seen_fd.0),
-        ];
+        let mut cfg_maps: HashMap<[u8; crate::offsets::PROBE_CONFIG_SIZE], OwnedFd> =
+            HashMap::new();
 
         // Relocate BPF map FDs, load BPF programs, and attach uprobes
         let mut _progs = Vec::new();
         let mut _links = Vec::new();
+        let mut last_err: Option<String> = None;
         for disc in &env.targets {
             let section_name = if disc.stack == "go-tls" {
                 "uprobe/go_tls_write_key_log"
@@ -779,28 +893,71 @@ pub mod linux {
             } else {
                 "uprobe/ssl_master_key"
             };
+            let cfg_key = disc.config_bytes.unwrap_or(default_cfg);
+            let cfg_fd = if let Some(existing) = cfg_maps.get(&cfg_key) {
+                existing.0
+            } else {
+                let fd = bpf_map_create(
+                    BPF_MAP_TYPE_ARRAY,
+                    4,
+                    crate::offsets::PROBE_CONFIG_SIZE as u32,
+                    1,
+                    "probe_config",
+                )?;
+                bpf_map_update_elem(fd, &0u32.to_le_bytes(), &cfg_key)?;
+                cfg_maps.insert(cfg_key, OwnedFd(fd));
+                fd
+            };
+            let map_fds = [
+                ("keylog_events", ringbuf_fd),
+                ("probe_config", cfg_fd),
+                ("seen_secrets", seen_fd.0),
+            ];
             let insns = match patch_bpf_map_relocations(&obj_elf, section_name, &map_fds) {
                 Ok(patched) => patched,
                 Err(err) => {
                     eprintln!(
                         "{WIREFIN_EBPF_STATUS_PREFIX}warn relocate_failed section={section_name} err={err}"
                     );
+                    last_err = Some(err);
                     continue;
                 }
             };
-            let prog = bpf_prog_load(disc.symbol_name, &insns)?;
-            let link = attach_uprobe(
+            let prog = match bpf_prog_load(disc.symbol_name, &insns) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "{WIREFIN_EBPF_STATUS_PREFIX}warn prog_load_failed sym={} err={err}",
+                        disc.symbol_name
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            let link = match attach_uprobe(
                 uprobe_pmu,
                 prog.0,
                 &disc.binary_path,
                 disc.file_offset,
                 target.pid,
-            )?;
+            ) {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!(
+                        "{WIREFIN_EBPF_STATUS_PREFIX}warn attach_failed sym={} path={} err={err}",
+                        disc.symbol_name,
+                        disc.binary_path.display()
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+            };
             _progs.push(prog);
             _links.push(link);
             println!(
-                "{WIREFIN_EBPF_STATUS_PREFIX}attached stack={} sym={} path={} offset=0x{:x}",
+                "{WIREFIN_EBPF_STATUS_PREFIX}attached stack={} profile={} sym={} path={} offset=0x{:x}",
                 disc.stack,
+                disc.profile,
                 disc.symbol_name,
                 disc.binary_path.display(),
                 disc.file_offset
@@ -809,7 +966,10 @@ pub mod linux {
         let _ = io::stdout().flush();
 
         if _links.is_empty() {
-            return Err("No uprobes could be attached from the supplied BPF object".to_string());
+            let detail = last_err.unwrap_or_else(|| "unknown error".to_string());
+            println!("{WIREFIN_EBPF_STATUS_PREFIX}ERROR:{detail}");
+            let _ = io::stdout().flush();
+            return Err(format!("No uprobes could be attached: {detail}"));
         }
 
         STOP_REQUESTED.store(false, Ordering::SeqCst);

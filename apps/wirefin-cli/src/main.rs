@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use wirefin_analyzer::{
-    analyze_packets, build_demo_packets, format_flow_report, read_capture_with_secrets,
-    write_pcapng, write_pcapng_with_dsb,
+    TopologyGranularity, TopologyOptions, analyze_packets, build_demo_packets,
+    build_demo_topology_packets, build_service_topology, estimate_dual_vantage_clock_offsets,
+    format_flow_report, read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureStatus, PacketSource};
@@ -158,6 +159,32 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
+    /// 构建服务/主机/混合调用拓扑图（支持 text / json / mermaid 输出、异常过滤与多节点分组）。
+    Topology {
+        /// 输入的 .pcap 或 .pcapng 文件路径
+        path: PathBuf,
+        /// 聚合粒度：service | host | hybrid
+        #[arg(long, default_value = "service")]
+        granularity: String,
+        /// 仅保留存在异常/重传/RST/高延迟的调用边
+        #[arg(long)]
+        only_anomalies: bool,
+        /// 包含 DNS 与路由控制面协议流量
+        #[arg(long)]
+        include_dns: bool,
+        /// 仅筛选指定 Trace ID 的调用路径
+        #[arg(long)]
+        trace: Option<String>,
+        /// 输出格式：text | json | mermaid
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// 最大节点数（超出部分自动折叠为 Other Nodes）
+        #[arg(long, default_value_t = 24)]
+        max_nodes: usize,
+        /// 禁用敏感字段自动脱敏
+        #[arg(long)]
+        no_redact: bool,
+    },
     /// 追踪单条会话的重组流（支持 text / json / hex）。
     Follow {
         /// 输入的 .pcap 或 .pcapng 文件路径
@@ -179,6 +206,9 @@ enum Commands {
         /// 输出 .pcapng 文件路径
         #[arg(default_value = "fixtures/demo.pcapng")]
         output: PathBuf,
+        /// 生成脱敏多节点微服务调用拓扑与分布式 Trace 展示样本
+        #[arg(long)]
+        topology: bool,
     },
     /// 列出本机或远端 SSH 主机可用于实时抓包的网络接口。
     Interfaces {
@@ -438,6 +468,25 @@ fn main() {
             json,
             no_redact,
         ),
+        Commands::Topology {
+            path,
+            granularity,
+            only_anomalies,
+            include_dns,
+            trace,
+            format,
+            max_nodes,
+            no_redact,
+        } => run_topology(
+            &path,
+            &granularity,
+            only_anomalies,
+            include_dns,
+            trace.as_deref(),
+            &format,
+            max_nodes,
+            no_redact,
+        ),
         Commands::Follow {
             path,
             flow_id,
@@ -445,7 +494,7 @@ fn main() {
             max_chars,
             no_redact,
         } => run_follow(&path, flow_id, &format, max_chars, no_redact),
-        Commands::GenFixture { output } => run_gen_fixture(&output),
+        Commands::GenFixture { output, topology } => run_gen_fixture(&output, topology),
         Commands::Interfaces {
             ssh,
             ssh_port,
@@ -489,6 +538,7 @@ fn main() {
                     timeout_secs: ebpf_timeout,
                     auto_inject: !ebpf_no_inject,
                     local_probe_override: ebpf_probe,
+                    cached_capability: None,
                 };
                 run_remote_ssh_capture(
                     ssh_spec,
@@ -800,6 +850,58 @@ fn run_search(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_topology(
+    path: &PathBuf,
+    granularity: &str,
+    only_anomalies: bool,
+    include_dns: bool,
+    trace_id: Option<&str>,
+    format: &str,
+    max_nodes: usize,
+    no_redact: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gran = TopologyGranularity::from_str_opt(granularity).ok_or_else(|| {
+        format!("invalid --granularity '{granularity}' (expected service|host|hybrid)")
+    })?;
+    let fmt = format.trim().to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "text" | "json" | "mermaid") {
+        return Err(format!("invalid --format '{format}' (expected text|json|mermaid)").into());
+    }
+
+    let mut server = load_server(path, no_redact)?;
+    if fmt == "text" {
+        let clock_offsets = estimate_dual_vantage_clock_offsets(&server.flows);
+        let options = TopologyOptions {
+            granularity: gran,
+            include_dns_and_control: include_dns,
+            only_anomalies,
+            trace_id: trace_id.map(str::to_string),
+            max_nodes,
+            node_clock_offsets: (!clock_offsets.is_empty()).then_some(clock_offsets),
+        };
+        let graph =
+            build_service_topology(&server.flows, &std::collections::HashMap::new(), &options);
+        let text = graph.to_text_report();
+        print!("{}", server.redactor.redact_text(&text));
+        return Ok(());
+    }
+
+    let mut args = json!({
+        "granularity": gran.as_str(),
+        "include_dns": include_dns,
+        "only_anomalies": only_anomalies,
+        "format": fmt,
+        "max_nodes": max_nodes,
+    });
+    if let Some(tid) = trace_id {
+        args["trace_id"] = Value::String(tid.to_string());
+    }
+    let out = server.call_tool_direct("get_service_topology", &args.to_string())?;
+    println!("{out}");
+    Ok(())
+}
+
 fn run_expert(
     path: &PathBuf,
     severity: &str,
@@ -985,13 +1087,18 @@ fn run_follow(
     Ok(())
 }
 
-fn run_gen_fixture(output: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn run_gen_fixture(output: &PathBuf, topology: bool) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let bytes = write_pcapng(&build_demo_packets());
+    let packets = if topology {
+        build_demo_topology_packets()
+    } else {
+        build_demo_packets()
+    };
+    let bytes = write_pcapng(&packets);
     fs::write(output, bytes)?;
     println!("Wrote deterministic fixture to {}", output.display());
     Ok(())
@@ -1770,5 +1877,73 @@ mod tests {
             ("127.0.0.1".to_string(), 9000)
         );
         assert!(parse_loopback_addr("0.0.0.0:17890").is_err());
+    }
+
+    #[test]
+    fn cli_parses_topology_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "wirefin",
+            "topology",
+            "sample.pcapng",
+            "--granularity",
+            "hybrid",
+            "--only-anomalies",
+            "--include-dns",
+            "--trace",
+            "abc123",
+            "--format",
+            "mermaid",
+            "--max-nodes",
+            "16",
+        ])
+        .expect("parse topology command");
+
+        match cli.command {
+            Commands::Topology {
+                path,
+                granularity,
+                only_anomalies,
+                include_dns,
+                trace,
+                format,
+                max_nodes,
+                no_redact,
+            } => {
+                assert_eq!(path, PathBuf::from("sample.pcapng"));
+                assert_eq!(granularity, "hybrid");
+                assert!(only_anomalies);
+                assert!(include_dns);
+                assert_eq!(trace.as_deref(), Some("abc123"));
+                assert_eq!(format, "mermaid");
+                assert_eq!(max_nodes, 16);
+                assert!(!no_redact);
+            }
+            _ => panic!("expected Commands::Topology"),
+        }
+    }
+
+    #[test]
+    fn topology_text_json_and_mermaid_format_on_demo() {
+        let pkts = build_demo_packets();
+        let flows = analyze_packets(&pkts);
+        let graph = build_service_topology(
+            &flows,
+            &std::collections::HashMap::new(),
+            &TopologyOptions::default(),
+        );
+        assert!(
+            graph
+                .to_text_report()
+                .contains("Service Topology (service)")
+        );
+        assert!(graph.to_mermaid().starts_with("flowchart LR\n"));
+
+        let mut srv = McpServer::new();
+        srv.load_flows("demo", flows);
+        let json_out = srv
+            .call_tool_direct("get_service_topology", r#"{"format":"json"}"#)
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["granularity"], "service");
     }
 }

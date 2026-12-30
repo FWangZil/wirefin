@@ -43,6 +43,7 @@ pub enum FilterExpr {
     TraceId(String),
     TraceSpan(String),
     TraceFormat(String),
+    Node(EqOp, String),
     RtpSsrc(String),
     TlsJa3(String),
     IpFragmented(bool),
@@ -115,6 +116,7 @@ pub enum TextField {
     Interface,
     Host,
     Process,
+    Node,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +467,16 @@ impl FilterExpr {
                     .is_some_and(|s| s.eq_ignore_ascii_case(name))
                     == (*op == EqOp::Eq)
             }
+            Self::Node(op, target) => {
+                let matched = flow
+                    .capture_node
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target));
+                match op {
+                    EqOp::Eq => matched,
+                    EqOp::Ne => !matched,
+                }
+            }
             Self::TextContains(field, needle) => match field {
                 TextField::Host => {
                     flow.service_name.to_ascii_lowercase().contains(needle)
@@ -482,6 +494,10 @@ impl FilterExpr {
                             || p.pid.to_string().contains(needle)
                     })
                     .unwrap_or(false),
+                TextField::Node => flow
+                    .capture_node
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(needle)),
             },
             Self::PayloadContains(needle) => flow_payload_contains(flow, needle),
         }
@@ -973,6 +989,8 @@ fn is_in_supported_field(field: &str) -> bool {
             | "sip.status_code"
             | "sip.response.code"
             | "sip.method"
+            | "node"
+            | "capture.node"
     )
 }
 
@@ -1117,6 +1135,7 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
                 Ok(FilterExpr::TextContains(TextField::Interface, val))
             }
             "proc" | "process" => Ok(FilterExpr::TextContains(TextField::Process, val)),
+            "node" | "capture.node" => Ok(FilterExpr::TextContains(TextField::Node, val)),
             "payload" => Ok(FilterExpr::PayloadContains(val)),
             "sip.call_id" | "sip.call-id" => Ok(FilterExpr::SipCallId(val)),
             "trace.id" | "trace_id" => Ok(FilterExpr::TraceId(val)),
@@ -1257,6 +1276,14 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
             CmpOp::Eq => Ok(FilterExpr::TraceFormat(val.to_ascii_lowercase())),
             _ => Err(format!("{field} 仅支持 == 或 contains")),
         },
+        "node" | "capture.node" => {
+            let eq_op = match op {
+                CmpOp::Eq => EqOp::Eq,
+                CmpOp::Ne => EqOp::Ne,
+                _ => return Err(format!("{field} 仅支持 == / != / in / contains")),
+            };
+            Ok(FilterExpr::Node(eq_op, val.to_ascii_lowercase()))
+        }
         "rtp.ssrc" => match op {
             CmpOp::Eq => Ok(FilterExpr::RtpSsrc(val.to_ascii_lowercase())),
             _ => Err(format!("{field} 仅支持 == 或 contains")),
@@ -1347,6 +1374,7 @@ enum FieldKind {
     TraceId,
     TraceSpan,
     TraceFormat,
+    Node,
     RtpSsrc,
     TlsJa3,
     FrameLen,
@@ -1481,6 +1509,12 @@ const FIELD_SPECS: &[FieldSpec] = &[
         desc: "Trace 协议格式 (w3c/b3/sw8/jaeger)",
         kind: FieldKind::TraceFormat,
         starter: false,
+    },
+    FieldSpec {
+        name: "node",
+        desc: "多机采集节点名 (如 gw-01 / order-02)",
+        kind: FieldKind::Node,
+        starter: true,
     },
     FieldSpec {
         name: "rtp.ssrc",
@@ -1796,6 +1830,12 @@ fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
         | FieldKind::TlsJa3 => &[("contains", "包含子串"), ("==", "等于")],
         FieldKind::TraceFormat => &[("==", "等于")],
         FieldKind::TextIface => &[("==", "等于"), ("!=", "不等于"), ("contains", "包含子串")],
+        FieldKind::Node => &[
+            ("==", "等于"),
+            ("!=", "不等于"),
+            ("contains", "包含子串"),
+            ("in", "属于集合"),
+        ],
         FieldKind::TextHost | FieldKind::TextProc | FieldKind::Payload => {
             &[("contains", "包含子串")]
         }
@@ -1860,6 +1900,7 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
             ("request-id", "X-Request-Id / Correlation-Id"),
             ("sip", "SIP Call-ID"),
         ],
+        FieldKind::Node => &[("\"gw-01\"", "按采集节点名过滤")],
         FieldKind::RtpSsrc => &[("\"0x\"", "十六进制或国标十进制 SSRC")],
         FieldKind::TlsJa3 => &[("\"771\"", "32 位 MD5 JA3 指纹")],
         FieldKind::FrameLen => &[("1000", ">1KB 大包"), ("1400", "接近 MTU"), ("64", "小包")],
@@ -2189,6 +2230,7 @@ pub struct FilterSuggestContext {
     pub processes: Vec<String>,
     pub sip_call_ids: Vec<String>,
     pub trace_ids: Vec<String>,
+    pub nodes: Vec<String>,
     pub rtp_ssrcs: Vec<String>,
     pub tls_ja3s: Vec<String>,
 }
@@ -2216,6 +2258,7 @@ impl FilterSuggestContext {
         let mut proc_counts: HashMap<String, usize> = HashMap::new();
         let mut call_id_counts: HashMap<String, usize> = HashMap::new();
         let mut trace_id_counts: HashMap<String, usize> = HashMap::new();
+        let mut node_counts: HashMap<String, usize> = HashMap::new();
         let mut ssrc_counts: HashMap<String, usize> = HashMap::new();
         let mut ja3_counts: HashMap<String, usize> = HashMap::new();
 
@@ -2265,6 +2308,11 @@ impl FilterSuggestContext {
                     *trace_id_counts.entry(tr.trace_id.clone()).or_insert(0) += 1;
                 }
             }
+            if let Some(ref node) = flow.capture_node
+                && !node.trim().is_empty()
+            {
+                *node_counts.entry(node.clone()).or_insert(0) += 1;
+            }
 
             // Cap deep packet scans per flow so context extraction stays fast.
             for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()).take(16) {
@@ -2300,6 +2348,7 @@ impl FilterSuggestContext {
             processes: top_freq_strings(proc_counts, TOP_LIMIT),
             sip_call_ids: top_freq_strings(call_id_counts, TOP_LIMIT),
             trace_ids: top_freq_strings(trace_id_counts, TOP_LIMIT),
+            nodes: top_freq_strings(node_counts, TOP_LIMIT),
             rtp_ssrcs: top_freq_strings(ssrc_counts, TOP_LIMIT),
             tls_ja3s: top_freq_strings(ja3_counts, TOP_LIMIT),
         }
@@ -2361,6 +2410,7 @@ fn context_values_for(kind: FieldKind, ctx: &FilterSuggestContext) -> Vec<String
             .map(|v| format!("\"{v}\""))
             .collect(),
         FieldKind::TraceId => ctx.trace_ids.iter().map(|v| format!("\"{v}\"")).collect(),
+        FieldKind::Node => ctx.nodes.iter().map(|v| format!("\"{v}\"")).collect(),
         FieldKind::RtpSsrc => ctx.rtp_ssrcs.iter().map(|v| format!("\"{v}\"")).collect(),
         FieldKind::TlsJa3 => ctx.tls_ja3s.iter().map(|v| format!("\"{v}\"")).collect(),
         _ => Vec::new(),
@@ -2872,6 +2922,7 @@ mod tests {
             payload_preview: payload_preview.map(ToString::to_string),
             curl: None,
             raw_bytes: Arc::from(vec![0u8; 10]),
+            capture_node: None,
         };
         FlowChain {
             iface: None,
@@ -2910,6 +2961,7 @@ mod tests {
             }],
             ai_summary: String::new(),
             traces: Vec::new(),
+            capture_node: None,
         }
     }
 
@@ -3243,5 +3295,71 @@ mod tests {
         assert_eq!(ctx.trace_ids, vec!["4bf92f3577b34da6a3ce929d0e0e4736"]);
         let sugs = suggest_completions_with_context("trace.id == ", &ctx);
         assert_eq!(sugs[0].label, "\"4bf92f3577b34da6a3ce929d0e0e4736\"");
+    }
+
+    #[test]
+    fn parses_and_evaluates_capture_node_filters_and_suggestions() {
+        let mut f_gw = make_test_flow(
+            1,
+            TransportProto::Tcp,
+            "10.0.1.10",
+            51000,
+            "10.0.2.20",
+            8080,
+            12,
+            1,
+            "order-svc",
+            "GET /orders",
+            None,
+        );
+        f_gw.capture_node = Some("gw-01".to_string());
+
+        let mut f_ord = make_test_flow(
+            2,
+            TransportProto::Tcp,
+            "10.0.2.20",
+            52000,
+            "10.0.3.30",
+            3306,
+            8,
+            2,
+            "mysql-db",
+            "SELECT",
+            None,
+        );
+        f_ord.capture_node = Some("order-02".to_string());
+
+        let DisplayFilterStatus::Expr(e_eq) = parse_display_filter("node == \"gw-01\"") else {
+            panic!("node == should parse");
+        };
+        assert!(e_eq.matches(&f_gw));
+        assert!(!e_eq.matches(&f_ord));
+
+        let DisplayFilterStatus::Expr(e_ne) = parse_display_filter("node != \"gw-01\"") else {
+            panic!("node != should parse");
+        };
+        assert!(!e_ne.matches(&f_gw));
+        assert!(e_ne.matches(&f_ord));
+
+        let DisplayFilterStatus::Expr(e_contains) = parse_display_filter("node contains order")
+        else {
+            panic!("node contains should parse");
+        };
+        assert!(!e_contains.matches(&f_gw));
+        assert!(e_contains.matches(&f_ord));
+
+        let DisplayFilterStatus::Expr(e_in) =
+            parse_display_filter("node in {\"gw-01\", \"order-02\"}")
+        else {
+            panic!("node in should parse");
+        };
+        assert!(e_in.matches(&f_gw));
+        assert!(e_in.matches(&f_ord));
+
+        let ctx = FilterSuggestContext::from_flows(&[f_gw, f_ord]);
+        assert!(ctx.nodes.contains(&"gw-01".to_string()));
+        assert!(ctx.nodes.contains(&"order-02".to_string()));
+        let sugs = suggest_completions_with_context("node == ", &ctx);
+        assert!(sugs.iter().any(|s| s.label == "\"gw-01\""));
     }
 }

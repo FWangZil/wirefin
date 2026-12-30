@@ -282,6 +282,7 @@ mod tests {
             stages: Vec::new(),
             ai_summary: String::new(),
             traces: Vec::new(),
+            capture_node: None,
         };
         let pkt = DecodedPacket {
             id: PacketId(1),
@@ -298,6 +299,7 @@ mod tests {
             layers: Default::default(),
             payload_preview: None,
             curl: None,
+            capture_node: None,
         };
         let cmd = build_curl_command(&flow, &pkt).expect("expected curl command");
         assert!(cmd.starts_with("curl -i -X GET '"));

@@ -20,6 +20,7 @@ actions!(
     [
         QuitApp,
         OpenCaptureFile,
+        AppendCaptureFile,
         CloseCapture,
         ExportCurrentFlow,
         ExportFilteredFlows,
@@ -35,6 +36,7 @@ actions!(
         CycleTimeMode,
         OpenFollowStream,
         OpenTraceWaterfall,
+        OpenTopology,
         OpenExpertInfo,
         OpenStats,
         OpenTcpTrend,
@@ -77,6 +79,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenCaptureFile, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-o", OpenCaptureFile, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-o", AppendCaptureFile, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-o", AppendCaptureFile, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-e", ExportCurrentFlow, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -137,6 +143,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-y", OpenTraceWaterfall, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-y", OpenTraceWaterfall, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-n", OpenTopology, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-n", OpenTopology, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-x", OpenExpertInfo, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -208,6 +218,7 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
 
     let mut file_items = vec![
         MenuItem::action(t("menu.file.open_pcap"), OpenCaptureFile),
+        MenuItem::action(t("menu.file.append_pcap"), AppendCaptureFile).disabled(!state.has_flows),
         MenuItem::separator(),
         MenuItem::action(t("menu.file.export_flow"), ExportCurrentFlow)
             .disabled(!state.has_selected_flow),
@@ -263,6 +274,7 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
             .disabled(!state.has_selected_flow),
         MenuItem::action(t("menu.tools.trace_waterfall"), OpenTraceWaterfall)
             .disabled(!state.has_flows),
+        MenuItem::action(t("menu.tools.topology"), OpenTopology).disabled(!state.has_flows),
         MenuItem::action(t("menu.tools.expert_info"), OpenExpertInfo).disabled(!state.has_flows),
         MenuItem::action(t("menu.tools.stats"), OpenStats).disabled(!state.has_flows),
         MenuItem::action(t("menu.tools.tcp_trend"), OpenTcpTrend)
@@ -356,6 +368,7 @@ mod tests {
             enabled_flags,
             vec![
                 ("Open…", false),
+                ("Append Capture File as Node…", true),
                 ("Export Current Flow (.pcapng)…", true),
                 ("Export Filtered Flows (.pcapng)…", true),
             ]

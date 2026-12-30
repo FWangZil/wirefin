@@ -64,6 +64,14 @@ pub struct L7Output {
     pub meta: L7Meta,
 }
 
+/// Returns `true` if `bytes` begins with an RFC 4253 SSH identification banner (`SSH-2.0-`,
+/// `SSH-1.99-`, or `SSH-1.5-`).
+pub fn looks_like_ssh_banner(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"SSH-2.0-")
+        || bytes.starts_with(b"SSH-1.99-")
+        || bytes.starts_with(b"SSH-1.5-")
+}
+
 /// Modular trait allowing community contributors to add new L7 dissectors cleanly.
 pub trait ProtocolDissector {
     fn name(&self) -> &'static str;
@@ -1662,9 +1670,13 @@ impl ProtocolDissector for EnterpriseTcpL7Dissector {
         if payload.len() < 4 {
             return None;
         }
+        // Never run speculative cleartext binary L7 probes on encrypted SSH sessions (port 22 or SSH banner).
+        if ctx.src_port == 22 || ctx.dst_port == 22 || looks_like_ssh_banner(payload) {
+            return None;
+        }
 
         // 1. Cleartext HTTP/2 / gRPC (h2c)
-        if crate::http2::looks_like_http2(payload) {
+        if crate::http2::looks_like_http2_packet(payload) {
             let is_grpc = payload
                 .windows(16)
                 .any(|w| w.eq_ignore_ascii_case(b"application/grpc"))

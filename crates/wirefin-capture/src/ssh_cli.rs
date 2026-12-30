@@ -345,6 +345,101 @@ impl RemoteExecTransport for OpenSshCliTransport {
         Ok((status.code().unwrap_or(-1), stdout, stderr))
     }
 
+    fn exec_with_stdin(
+        &self,
+        target: &SshTargetConfig,
+        auth: &SshRuntimeAuth,
+        remote_command: &str,
+        stdin_bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<Option<(i32, String, String)>, CoreError> {
+        let has_pw = auth.ssh_password.is_some();
+        let has_jump_pw = auth.jump_password.is_some();
+        let ssh_bin = self.resolve_binary();
+        let mut args = build_ssh_args_for_binary(ssh_bin, target, has_pw, has_jump_pw);
+        // Enable SSH stream compression right before the host argument to shrink static ELF upload ~2.5x.
+        if let Some(host_pos) = args.len().checked_sub(1) {
+            args.insert(host_pos, "Compression=yes".to_string());
+            args.insert(host_pos, "-o".to_string());
+        }
+
+        let mut cmd = Command::new(ssh_bin);
+        cmd.args(args)
+            .arg(remote_command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let _askpass = if has_pw || has_jump_pw {
+            let guard = EphemeralAskpass::create()?;
+            guard.apply(
+                &mut cmd,
+                auth.ssh_password.as_deref(),
+                auth.jump_password.as_deref(),
+            );
+            Some(guard)
+        } else {
+            None
+        };
+
+        let mut child = cmd.spawn().map_err(CoreError::Io)?;
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let payload = stdin_bytes.to_vec();
+        let stdin_handle = thread::spawn(move || {
+            if let Some(mut inp) = stdin_pipe {
+                for chunk in payload.chunks(32 * 1024) {
+                    if inp.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+                let _ = inp.flush();
+            }
+        });
+
+        let stdout_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = out.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait().map_err(CoreError::Io)? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdin_handle.join();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(CoreError::Capture(format!(
+                        "SSH binary upload timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                None => thread::sleep(Duration::from_millis(15)),
+            }
+        };
+
+        let _ = stdin_handle.join();
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        Ok(Some((status.code().unwrap_or(-1), stdout, stderr)))
+    }
+
     fn spawn_capture_stream(
         &self,
         target: &SshTargetConfig,

@@ -8546,7 +8546,7 @@ dependencies = [
 
 [[package]]
 name = "wirefin-ai"
-version = "0.1.9"
+version = "0.1.12"
 dependencies = [
  "dbus-secret-service",
  "getrandom 0.2.17",
@@ -8557,7 +8557,7 @@ dependencies = [
 
 [[package]]
 name = "wirefin-analyzer"
-version = "0.1.9"
+version = "0.1.12"
 dependencies = [
  "wirefin-core",
  "wirefin-protocol",
@@ -8565,14 +8565,14 @@ dependencies = [
 
 [[package]]
 name = "wirefin-capture"
-version = "0.1.9"
+version = "0.1.12"
 dependencies = [
  "wirefin-core",
 ]
 
 [[package]]
 name = "wirefin-cli"
-version = "0.1.9"
+version = "0.1.12"
 dependencies = [
  "clap",
  "serde_json",
@@ -8584,11 +8584,11 @@ dependencies = [
 
 [[package]]
 name = "wirefin-core"
-version = "0.1.9"
+version = "0.1.12"
 
 [[package]]
 name = "wirefin-desktop"
-version = "0.1.9"
+version = "0.1.12"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -8618,11 +8618,11 @@ dependencies = [
 
 [[package]]
 name = "wirefin-ebpf"
-version = "0.1.9"
+version = "0.1.12"
 
 [[package]]
 name = "wirefin-mcp"
-version = "0.1.9"
+version = "0.1.12"
 dependencies = [
  "getrandom 0.2.17",
  "serde_json",
@@ -8636,7 +8636,7 @@ dependencies = [
 
 [[package]]
 name = "wirefin-protocol"
-version = "0.1.9"
+version = "0.1.12"
 dependencies = [
  "flate2",
  "percent-encoding",

@@ -13,6 +13,7 @@ pub enum ModalTier {
     Standard,
     Settings,
     Wide,
+    Canvas,
 }
 
 impl ModalTier {
@@ -22,6 +23,7 @@ impl ModalTier {
             Self::Standard => (tokens::MODAL_STANDARD_W, tokens::MODAL_STANDARD_H),
             Self::Settings => (tokens::MODAL_SETTINGS_W, tokens::MODAL_SETTINGS_H),
             Self::Wide => (tokens::MODAL_WIDE_W, tokens::MODAL_WIDE_H),
+            Self::Canvas => (tokens::MODAL_CANVAS_W, tokens::MODAL_CANVAS_H),
         }
     }
 }
@@ -101,10 +103,10 @@ pub fn modal_header_bar(pal: UiPalette) -> Div {
         .bg(pal.shell)
 }
 
-/// Standardized `16px Semibold` modal title text element.
+/// Standardized `14px Semibold` modal title text element (compact macOS sheet scale).
 pub fn modal_title(title: impl Into<SharedString>, pal: UiPalette) -> Div {
     div()
-        .text_size(tokens::FONT_TITLE)
+        .text_size(tokens::FONT_SUBHEAD)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(pal.fg)
         .truncate()

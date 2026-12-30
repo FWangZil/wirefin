@@ -12,7 +12,8 @@ pub mod linux_runtime;
 pub mod offsets;
 
 pub use elf_inspect::{
-    BpfElf64, GoTlsElfProbe, OpenSslElfProbe, inspect_go_elf, inspect_openssl_elf, parse_bpf_elf64,
+    BpfElf64, GoTlsElfProbe, OpenSslElfProbe, extract_openssl_version_from_elf, inspect_go_elf,
+    inspect_openssl_elf, inspect_openssl_elf_with_version_hint, parse_bpf_elf64,
     patch_bpf_map_relocations,
 };
 pub use keylog::{

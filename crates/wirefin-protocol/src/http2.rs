@@ -57,14 +57,11 @@ pub struct H2FlowAnalysis {
     pub transactions: Vec<HttpTransaction>,
 }
 
-/// Returns `true` if `bytes` starts with the HTTP/2 connection preface or a complete,
-/// structurally plausible HTTP/2 frame header + payload.
-pub fn looks_like_http2(bytes: &[u8]) -> bool {
-    if bytes.starts_with(HTTP2_CLIENT_PREFACE) {
-        return true;
-    }
+/// Validates a single RFC 7540 HTTP/2 frame starting at `bytes[0]`, returning its total wire length
+/// (`9 + length`) when header, reserved bits, flags, and payload structure are all valid.
+fn validate_http2_frame(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 9 {
-        return false;
+        return None;
     }
     let length =
         (usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]);
@@ -74,29 +71,143 @@ pub fn looks_like_http2(bytes: &[u8]) -> bool {
 
     if length > 16_777_215 || frame_type > FRAME_CONTINUATION || (raw_stream_id & 0x8000_0000) != 0
     {
-        return false;
+        return None;
     }
-    if bytes.len() < 9 + length {
-        return false;
+    let total_len = 9usize.checked_add(length)?;
+    if bytes.len() < total_len {
+        return None;
     }
     let stream_id = raw_stream_id & 0x7fff_ffff;
-    match frame_type {
-        FRAME_DATA | FRAME_HEADERS | FRAME_CONTINUATION => stream_id > 0,
-        FRAME_PRIORITY => stream_id > 0 && length == 5,
-        FRAME_RST_STREAM => stream_id > 0 && length == 4,
-        FRAME_SETTINGS => {
-            stream_id == 0
-                && if (flags & FLAG_ACK) != 0 {
-                    length == 0
-                } else {
-                    length % 6 == 0
-                }
+    let payload = &bytes[9..total_len];
+
+    let valid = match frame_type {
+        FRAME_DATA => {
+            if stream_id == 0 || (flags & !(FLAG_END_STREAM | FLAG_PADDED)) != 0 {
+                false
+            } else if (flags & FLAG_PADDED) != 0 {
+                !payload.is_empty() && usize::from(payload[0]) < payload.len()
+            } else {
+                true
+            }
         }
-        FRAME_PUSH_PROMISE => stream_id > 0 && length >= 4,
-        FRAME_PING => stream_id == 0 && length == 8,
-        FRAME_GOAWAY => stream_id == 0 && length >= 8,
-        FRAME_WINDOW_UPDATE => length == 4,
+        FRAME_HEADERS => {
+            if stream_id == 0
+                || (flags & !(FLAG_END_STREAM | FLAG_END_HEADERS | FLAG_PADDED | FLAG_PRIORITY))
+                    != 0
+            {
+                false
+            } else {
+                let mut overhead = 0usize;
+                if (flags & FLAG_PADDED) != 0 {
+                    if payload.is_empty() {
+                        return None;
+                    }
+                    overhead = 1usize.saturating_add(usize::from(payload[0]));
+                }
+                if (flags & FLAG_PRIORITY) != 0 {
+                    overhead = overhead.saturating_add(5);
+                }
+                overhead <= payload.len()
+            }
+        }
+        FRAME_PRIORITY => stream_id > 0 && flags == 0 && length == 5,
+        FRAME_RST_STREAM => stream_id > 0 && flags == 0 && length == 4,
+        FRAME_SETTINGS => {
+            if stream_id != 0 || (flags & !FLAG_ACK) != 0 {
+                false
+            } else if (flags & FLAG_ACK) != 0 {
+                length == 0
+            } else if length % 6 != 0 {
+                false
+            } else {
+                // RFC 7540 defines 1..=6; RFC 8441 / RFC 9218 add 8 and 9.
+                payload.chunks_exact(6).all(|chunk| {
+                    let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                    matches!(id, 1..=6 | 8 | 9)
+                })
+            }
+        }
+        FRAME_PUSH_PROMISE => {
+            if stream_id == 0 || (flags & !(FLAG_END_HEADERS | FLAG_PADDED)) != 0 {
+                false
+            } else {
+                let (pad_off, pad_len) = if (flags & FLAG_PADDED) != 0 {
+                    if payload.is_empty() {
+                        return None;
+                    }
+                    (1usize, usize::from(payload[0]))
+                } else {
+                    (0usize, 0usize)
+                };
+                if payload.len() < pad_off + 4 + pad_len {
+                    false
+                } else {
+                    let promised = u32::from_be_bytes([
+                        payload[pad_off],
+                        payload[pad_off + 1],
+                        payload[pad_off + 2],
+                        payload[pad_off + 3],
+                    ]);
+                    (promised & 0x8000_0000) == 0 && promised > 0
+                }
+            }
+        }
+        FRAME_PING => stream_id == 0 && (flags & !FLAG_ACK) == 0 && length == 8,
+        FRAME_GOAWAY => {
+            stream_id == 0
+                && flags == 0
+                && length >= 8
+                && (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    & 0x8000_0000)
+                    == 0
+        }
+        FRAME_WINDOW_UPDATE => {
+            if flags != 0 || length != 4 {
+                false
+            } else {
+                let inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                (inc & 0x8000_0000) == 0 && inc > 0
+            }
+        }
+        FRAME_CONTINUATION => stream_id > 0 && (flags & !FLAG_END_HEADERS) == 0,
         _ => false,
+    };
+
+    valid.then_some(total_len)
+}
+
+/// Returns `true` if `bytes` starts with the HTTP/2 connection preface or a complete,
+/// structurally valid RFC 7540 HTTP/2 frame.
+pub fn looks_like_http2(bytes: &[u8]) -> bool {
+    bytes.starts_with(HTTP2_CLIENT_PREFACE) || validate_http2_frame(bytes).is_some()
+}
+
+/// Stricter single-packet cleartext HTTP/2 (`h2c`) detector for per-packet speculative probing.
+///
+/// Rejects isolated ambiguous frames (e.g., encrypted SSH packets with plaintext 4-byte lengths
+/// such as `0x00 0x00 0x02 0x00` colliding with `FRAME_DATA`) unless accompanied by the client
+/// preface, a strict `SETTINGS` frame, an exact-length `WINDOW_UPDATE`, gRPC `HEADERS`, or two
+/// consecutive valid HTTP/2 frames.
+pub fn looks_like_http2_packet(bytes: &[u8]) -> bool {
+    if bytes.starts_with(HTTP2_CLIENT_PREFACE) {
+        return true;
+    }
+    let Some(frame_len) = validate_http2_frame(bytes) else {
+        return false;
+    };
+    let frame_type = bytes[3];
+    let has_next_valid_frame =
+        frame_len < bytes.len() && validate_http2_frame(&bytes[frame_len..]).is_some();
+    match frame_type {
+        FRAME_SETTINGS => frame_len == bytes.len() || has_next_valid_frame,
+        FRAME_WINDOW_UPDATE => frame_len == bytes.len() || has_next_valid_frame,
+        FRAME_HEADERS if frame_len == bytes.len() => {
+            has_next_valid_frame
+                || bytes[9..]
+                    .windows(16)
+                    .any(|w| w.eq_ignore_ascii_case(b"application/grpc"))
+        }
+        _ => has_next_valid_frame,
     }
 }
 
@@ -972,6 +1083,34 @@ mod tests {
             0, 0, 5, 0x04, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5
         ])); // SETTINGS len % 6 != 0
         assert!(!looks_like_http2(&settings[..settings.len() - 1])); // incomplete frame
+        // Invalid SETTINGS identifier & reserved/invalid flags must be rejected.
+        assert!(!looks_like_http2(&encode_frame(
+            FRAME_SETTINGS,
+            0,
+            0,
+            &[0x12, 0x34, 0, 0, 0, 1]
+        )));
+        assert!(!looks_like_http2(&encode_frame(
+            FRAME_DATA, 0x02, 1, b"abc"
+        )));
+        assert!(!looks_like_http2(&encode_frame(
+            FRAME_WINDOW_UPDATE,
+            0,
+            0,
+            &0u32.to_be_bytes()
+        )));
+
+        // Simulated SSH aes-gcm@openssh.com packet with plaintext length 0x00000200 (512B),
+        // which previously collided with HTTP/2 FRAME_DATA (type 0x00) inside random traffic.
+        let mut fake_ssh_pkt = vec![0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+        fake_ssh_pkt.resize(9 + 512 + 32, 0xaa);
+        assert!(!looks_like_http2_packet(&fake_ssh_pkt));
+        assert!(looks_like_http2_packet(HTTP2_CLIENT_PREFACE));
+        assert!(looks_like_http2_packet(&settings));
+        assert!(looks_like_http2_packet(&win_upd));
+        let mut chained = encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x82");
+        chained.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 1, b"ok"));
+        assert!(looks_like_http2_packet(&chained));
     }
 
     #[test]

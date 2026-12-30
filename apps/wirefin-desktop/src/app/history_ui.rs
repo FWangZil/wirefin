@@ -106,7 +106,12 @@ impl WirefinApp {
                     Ok(Some(page)) => {
                         if app.history.saved.is_none() {
                             app.history.saved = Some(CaptureRollbackSnapshot {
+                                // History replaces only the visible flows. Acquisition stays live.
                                 live: Default::default(),
+                                live_node_workers: Vec::new(),
+                                loaded_raw_packets: Vec::new(),
+                                primary_capture_node_hint: None,
+                                node_clock_offsets: Default::default(),
                                 flows: std::mem::take(&mut app.flows),
                                 source_label: app.source_label.clone(),
                                 active_capture_label: app.active_capture_label.clone(),

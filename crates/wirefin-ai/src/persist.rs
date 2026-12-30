@@ -75,12 +75,16 @@ fn credential(reference: &str, op: Operation<'_>) -> Result<String, String> {
         .strip_prefix(PREFIX)
         .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or(STORE_ERROR)?;
-    platform_credential(id, op).map_err(|_| STORE_ERROR.to_owned())
+    platform_credential("wirefin.ai", id, op).map_err(|_| STORE_ERROR.to_owned())
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn platform_credential(id: &str, op: Operation<'_>) -> Result<String, keyring::Error> {
-    let item = keyring::Entry::new("wirefin.ai", id)?;
+fn platform_credential(
+    service_name: &str,
+    id: &str,
+    op: Operation<'_>,
+) -> Result<String, keyring::Error> {
+    let item = keyring::Entry::new(service_name, id)?;
     match op {
         Operation::Read => return item.get_password(),
         Operation::Write(key) => item.set_password(key)?,
@@ -90,13 +94,22 @@ fn platform_credential(id: &str, op: Operation<'_>) -> Result<String, keyring::E
 }
 
 #[cfg(target_os = "linux")]
-fn platform_credential(id: &str, op: Operation<'_>) -> Result<String, Box<dyn std::error::Error>> {
+fn platform_credential(
+    service_name: &str,
+    id: &str,
+    op: Operation<'_>,
+) -> Result<String, Box<dyn std::error::Error>> {
     use dbus_secret_service::{EncryptionType, SecretService};
     let service = SecretService::connect(EncryptionType::Dh)?;
     let collection = service.get_default_collection()?;
-    let attrs = std::collections::HashMap::from([("service", "wirefin.ai"), ("account", id)]);
+    let attrs = std::collections::HashMap::from([("service", service_name), ("account", id)]);
     if let Operation::Write(key) = op {
-        collection.create_item("Wirefin AI", attrs, key.as_bytes(), true, "text/plain")?;
+        let label = if service_name == "wirefin.ssh" {
+            "Wirefin SSH"
+        } else {
+            "Wirefin AI"
+        };
+        collection.create_item(label, attrs, key.as_bytes(), true, "text/plain")?;
     } else {
         let items = collection.search_items(attrs)?;
         let [item] = items.as_slice() else {
@@ -111,8 +124,30 @@ fn platform_credential(id: &str, op: Operation<'_>) -> Result<String, Box<dyn st
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn platform_credential(_: &str, _: Operation<'_>) -> Result<String, ()> {
+fn platform_credential(_: &str, _: &str, _: Operation<'_>) -> Result<String, ()> {
     Err(())
+}
+
+/// The SSH vault stores only its master key here. Never accept a provider
+/// reference as a vault ID, even when the two services use the same backend.
+fn ssh_master_key(id: &str, op: Operation<'_>) -> Result<String, String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid SSH vault key ID".to_owned());
+    }
+    platform_credential("wirefin.ssh", id, op)
+        .map_err(|_| "SSH credential store unavailable. Unlock it and try again.".to_owned())
+}
+
+pub fn read_ssh_master_key(id: &str) -> Result<String, String> {
+    ssh_master_key(id, Operation::Read)
+}
+
+pub fn write_ssh_master_key(id: &str, key: &str) -> Result<(), String> {
+    ssh_master_key(id, Operation::Write(key)).map(|_| ())
+}
+
+pub fn delete_ssh_master_key(id: &str) -> Result<(), String> {
+    ssh_master_key(id, Operation::Delete).map(|_| ())
 }
 
 pub(crate) fn stored_key(raw: &str) -> Option<Result<String, String>> {

@@ -14,8 +14,11 @@ pub const MB: u64 = 1024 * 1024;
 const HEADER: u64 = 32;
 // High bit on both lengths separates sessions even when the same endpoints recur.
 const SESSION: u32 = 1 << 31;
+// Old records retain their exact layout. Only tagged records carry a length-prefixed
+// capture node after the interface name, before the raw packet bytes.
+const HAS_NODE: u32 = 1 << 30;
 fn length(b: &[u8]) -> usize {
-    (number(b) & !SESSION) as usize
+    (number(b) & !(SESSION | HAS_NODE)) as usize
 }
 const MIN: usize = 32;
 const PAGE: usize = 2 * 1024 * 1024;
@@ -37,11 +40,15 @@ fn encode(p: &RawPacket, out: &mut Vec<u8>) -> io::Result<()> {
         .as_ref()
         .map(|p| (p.pid, p.name.as_bytes()))
         .unwrap_or_default();
-    let n = MIN + name.len() + iface.len() + p.data.len();
+    let node = p.capture_node.as_deref().unwrap_or_default().as_bytes();
+    let node_len = u16::try_from(node.len()).map_err(|_| invalid())?;
+    let extra = if node.is_empty() { 0 } else { 2 + node.len() };
+    let n = MIN + name.len() + iface.len() + extra + p.data.len();
     if n > PAGE || iface.len() > 65535 || name.len() > 65535 {
         return Err(invalid());
     }
-    out.extend((n as u32).to_le_bytes());
+    let marker = n as u32 | if node.is_empty() { 0 } else { HAS_NODE };
+    out.extend(marker.to_le_bytes());
     out.extend(p.timestamp_ns.to_le_bytes());
     out.extend(p.wire_len.to_le_bytes());
     out.extend(p.link_type.to_dlt().to_le_bytes());
@@ -50,8 +57,12 @@ fn encode(p: &RawPacket, out: &mut Vec<u8>) -> io::Result<()> {
     out.extend((iface.len() as u16).to_le_bytes());
     out.extend(name);
     out.extend(iface);
+    if !node.is_empty() {
+        out.extend(node_len.to_le_bytes());
+        out.extend_from_slice(node);
+    }
     out.extend_from_slice(&p.data);
-    out.extend((n as u32).to_le_bytes());
+    out.extend(marker.to_le_bytes());
     Ok(())
 }
 fn decode(b: &[u8], offset: u64) -> io::Result<RawPacket> {
@@ -64,6 +75,16 @@ fn decode(b: &[u8], offset: u64) -> io::Result<RawPacket> {
     if j > b.len() - 4 {
         return Err(invalid());
     }
+    let mut payload = &b[j..b.len() - 4];
+    let capture_node = if number(b) & HAS_NODE != 0 {
+        let (len, rest) = payload.split_at_checked(2).ok_or_else(invalid)?;
+        let size = u16::from_le_bytes([len[0], len[1]]) as usize;
+        let (node, rest) = rest.split_at_checked(size).ok_or_else(invalid)?;
+        payload = rest;
+        Some(std::str::from_utf8(node).map_err(|_| invalid())?.to_owned())
+    } else {
+        None
+    };
     let pid = number(&b[20..]);
     Ok(RawPacket {
         id: PacketId(offset + 1),
@@ -76,7 +97,8 @@ fn decode(b: &[u8], offset: u64) -> io::Result<RawPacket> {
             exe_path: None,
         }),
         iface: (j > i).then(|| String::from_utf8_lossy(&b[i..j]).into_owned()),
-        data: Arc::from(&b[j..b.len() - 4]),
+        capture_node,
+        data: Arc::from(payload),
     })
 }
 
@@ -202,11 +224,11 @@ impl Archive {
         }
         let mut start = 0;
         while b.len() - start > self.cap as usize {
-            start += number(&b[start..]) as usize
+            start += length(&b[start..])
         }
         if session_start && start < b.len() {
             let n = length(&b[start..]);
-            let marked = (n as u32 | SESSION).to_le_bytes();
+            let marked = (number(&b[start..]) | SESSION).to_le_bytes();
             b[start..start + 4].copy_from_slice(&marked);
             b[start + n - 4..start + n].copy_from_slice(&marked);
         }
@@ -481,11 +503,48 @@ mod tests {
         assert!(a.page(0, end, false).is_err());
     }
     #[test]
+    fn mixed_legacy_and_tagged_records_survive_batch_eviction() {
+        let mut legacy = build_demo_packets().remove(0);
+        legacy.capture_node = None;
+        legacy.process = None;
+        legacy.iface = None;
+        let mut remote = legacy.clone();
+        remote.capture_node = Some("gateway".into());
+        let mut records = vec![];
+        encode(&legacy, &mut records).unwrap();
+        assert_eq!(number(&records) as usize, MIN + legacy.data.len());
+        encode(&remote, &mut records).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames");
+        let limit = HEADER + records.len() as u64;
+        let store = Archive::open(path.clone(), limit).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .append(&[remote.clone(), legacy.clone(), remote.clone()], true)
+            .unwrap();
+        drop(store);
+        let store = Archive::open(path, limit).unwrap();
+        let mut archive = store.lock().unwrap();
+        let end = archive.end;
+        let (_, page) = archive.page(0, end, false).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].capture_node, None);
+        assert_eq!(page[1].capture_node, remote.capture_node);
+        assert_eq!(page[1].data, remote.data);
+
+        let start = length(&records);
+        records[start + 28..start + 30].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(decode(&records[start..], 0).is_err());
+    }
+    #[test]
     fn ring_wrap_reopen_shrink_and_clear() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("history");
         let mut p = build_demo_packets().remove(0);
         p.iface = Some("utun3".into());
+        p.capture_node = Some("edge".into());
         let mut record = vec![];
         encode(&p, &mut record).unwrap();
         let n = record.len() as u64;
@@ -509,6 +568,7 @@ mod tests {
                 [27, 28, 29]
             );
             assert_eq!(page[0].iface, p.iface);
+            assert_eq!(page[0].capture_node, p.capture_node);
         }
         a.resize(HEADER + 2 * n).unwrap();
         assert_eq!(a.end, 2 * n);
@@ -522,21 +582,25 @@ mod tests {
     fn identical_tuples_are_isolated_in_live_history_and_export() {
         let mut pkt = build_demo_packets().remove(0);
         pkt.iface = Some("en1".into());
+        pkt.capture_node = Some("edge-a".into());
         let mut tun = pkt.clone();
         tun.iface = Some("utun3".into());
         tun.id = PacketId(2);
-        let pair = [pkt, tun];
+        let mut remote = tun.clone();
+        remote.id = PacketId(3);
+        remote.capture_node = Some("edge-b".into());
+        let pair = [pkt, tun, remote];
         let mut live = LiveAnalyzer::default();
         for (i, p) in pair.iter().enumerate() {
             live.push(p, i as u64 + 1)
         }
-        assert_eq!(live.changes().updated.len(), 2);
+        assert_eq!(live.changes().updated.len(), 3);
         let decoded = read_capture(&write_pcapng(&pair)).unwrap();
-        assert_eq!(analyze_packets(&decoded).len(), 2);
+        assert_eq!(analyze_packets(&decoded).len(), 3);
         let d = tempfile::tempdir().unwrap();
         let store = Archive::open(d.path().join("frames"), MB).unwrap();
-        for _ in 0..520 {
-            store.lock().unwrap().append(&pair, false).unwrap();
+        for i in 0..520 {
+            store.lock().unwrap().append(&pair, i == 0).unwrap();
         }
         let page = scan(&store, None, true, None, |_| true, false)
             .unwrap()
@@ -555,13 +619,15 @@ mod tests {
             None,
             false,
             Some(&path),
-            |f| f.iface.as_deref() == Some("utun3"),
+            |f| f.iface.as_deref() == Some("utun3") && f.capture_node.as_deref() == Some("edge-a"),
             true,
         )
         .unwrap();
         let out = read_capture(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(out.len(), 520);
-        assert!(out.iter().all(|p| p.iface == pair[1].iface));
+        assert!(out.iter().all(|p| p.iface == pair[1].iface
+            && p.capture_node == pair[1].capture_node
+            && p.data == pair[1].data));
     }
     #[cfg(target_os = "macos")]
     #[test]
@@ -569,8 +635,34 @@ mod tests {
     fn routed_pair_smoke() {
         let ifaces = wirefin_capture::list_live_interfaces().unwrap();
         let routes = crate::routes::Routes::probe();
-        let (tun, wan) = routes.pair(&ifaces).unwrap();
+        let (tun, wan) = routes
+            .pair(&ifaces)
+            .expect("requires an active routed tunnel and uplink");
         eprintln!("{} / {tun} + {wan}", routes.summary("Clash/Mihomo running"));
+        capture_pair(tun, wan);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a routed uplink, traffic and BPF permission"]
+    fn loopback_pair_smoke() {
+        let ifaces = wirefin_capture::list_live_interfaces().unwrap();
+        let wan = crate::routes::Routes::probe().recommend(&ifaces);
+        let sender = std::thread::spawn(|| {
+            let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                socket
+                    .send_to(b"test", socket.local_addr().unwrap())
+                    .unwrap();
+            }
+        });
+        capture_pair("lo0".into(), wan);
+        sender.join().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn capture_pair(first: String, wan: String) {
         let d = tempfile::tempdir().unwrap();
         let store = Archive::open(d.path().join("history"), 100 * MB).unwrap();
         let (mut live, mut feed) = crate::live::Live::start(true, Some(store.clone()));
@@ -581,7 +673,7 @@ mod tests {
             flag.store(true, std::sync::atomic::Ordering::Relaxed)
         });
         crate::live::read_local(
-            vec![tun.clone(), wan.clone()],
+            vec![first.clone(), wan.clone()],
             "not port 5353".into(),
             &stop,
             &mut feed,
@@ -600,11 +692,13 @@ mod tests {
             let (next, packets) = a.page(pos, end, false).unwrap();
             pos = next;
             for p in packets {
-                counts[usize::from(p.iface.as_ref() == Some(&wan))] += 1
+                let iface = p.iface.as_ref().expect("missing interface");
+                assert!(iface == &first || iface == &wan);
+                counts[usize::from(iface == &wan)] += 1
             }
         }
         eprintln!(
-            "{tun} {} / {wan} {} / drops {}",
+            "{first} {} / {wan} {} / drops {}",
             counts[0],
             counts[1],
             stats.drops()

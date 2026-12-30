@@ -96,6 +96,8 @@ pub fn segmented_item(
         .h(tokens::CONTROL_H_XS)
         .px(tokens::SPACE_2)
         .flex()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .items_center()
         .rounded(tokens::RADIUS_MD)
         .cursor_pointer()
@@ -103,7 +105,7 @@ pub fn segmented_item(
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
-            FontWeight::MEDIUM
+            FontWeight::NORMAL
         })
         .bg(if active { pal.surface } else { pal.transparent })
         .text_color(if active { pal.fg } else { pal.muted })
@@ -126,6 +128,8 @@ pub fn action_btn_primary(
         .h(tokens::CONTROL_H_SM)
         .px(tokens::SPACE_3)
         .gap(tokens::SPACE_1)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .items_center()
         .justify_center()
         .rounded(tokens::RADIUS_MD)
@@ -151,6 +155,8 @@ pub fn action_btn_secondary(
         .h(tokens::CONTROL_H_SM)
         .px(tokens::SPACE_3)
         .gap(tokens::SPACE_1)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .items_center()
         .justify_center()
         .rounded(tokens::RADIUS_MD)
@@ -178,12 +184,14 @@ pub fn action_btn_ghost(
         .h(tokens::CONTROL_H_SM)
         .px(tokens::SPACE_2)
         .gap(tokens::SPACE_1)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .items_center()
         .justify_center()
         .rounded(tokens::RADIUS_MD)
         .cursor_pointer()
         .text_size(tokens::FONT_COMPACT)
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::NORMAL)
         .text_color(pal.muted)
         .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
         .child(label.into())

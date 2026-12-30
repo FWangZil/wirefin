@@ -13,13 +13,14 @@ Wirefin 是一款面向开发者的**高信息密度网络抓包与排障工作�
 - **分析数据面**（FLOWS 列表、TIMEFLOW 时序流、Packet L7→L1 协议树、Hex/ASCII）：追求高密度、等宽对齐、低噪音、瞬时扫描（对标 **Proxyman / Zed / TablePlus**）。
 - **系统与配置面**（菜单栏、工具栏、Settings 工作台、诊断 Modal、AI 侧栏）：追求原生呼吸感、清晰分区、可预测的几何比例与快捷键体验（对标 **Apple macOS HIG / Xcode / Linear / Motty**）。
 
-### 五条硬性原则
+### 六条硬性原则
 
 1. **零魔法数字（Token-Only）**：所有字号、倒角、间距、控件高度、面板尺寸、语义色与阴影必须引用 `ui_tokens.rs` 常量或 `ui_kit/` 封装组件；严禁在业务视图中散落裸 `.text_xs()`、裸 `.rounded(px(...))` 或裸 `hsla(...)`。
-2. **90% 中性灰阶 + 10% 语义提示**：主界面保持克制单色工业视觉，仅在状态（正常/重传/错误）、协议微标、焦点/选中态和 AI 入口处使用受控语义色。
-3. **同心几何与锚点定位**：嵌套圆角严格遵守同心公式 $R_{\text{inner}} = \max(R_{\text{outer}} - P_{\text{inset}},\ 3\text{px})$；所有下拉菜单、选择器和右键菜单必须绑定触发器锚点或光标位置并自动防溢出翻转，严禁写死屏幕绝对坐标。
-4. **矢量图标纪律**：统一使用 `gpui-kit` 内置 Lucide SVG 矢量图标（`gpui_kit::component::Icon` + `IconName`），严禁使用 Emoji 或杂乱 Unicode 符号（`⚙`、`☀`、`☾`、`◐`、`⚡` 等）作为结构化控件图标。
-5. **优先复用框架能力，薄层封装隔离升级**：充分利用 `gpui-kit 1.0.0` 已提供的 `Root` 弹层栈、`TitleBar`、`PopupMenu` / `DropdownMenu` / `ContextMenu` / `NativeMenu`、`Popover`、`Select` / `Combobox`、`StatusBar`，并通过本地 `ui_kit/` 统一封装 Wirefin 风格，避免业务代码直接耦合底层细节。
+2. **90% 中性灰阶 + 10% 语义提示（去重边框与字重降噪）**：主界面保持克制单色工业视觉；减少「卡片套卡片」与重复全描边，优先使用轻量底色阶差（`shell` vs `surface`）与单边分割线（`border_b_1`）；避免所有文字同时 `SEMIBOLD`，将粗字重留给区块标题、当前焦点与核心数字。
+3. **同心几何与锚点定位**：嵌套圆角严格遵守同心公式 $R_{\text{inner}} = \max(R_{\text{outer}} - P_{\text{inset}},\ 3\text{px})$；大结构间距遵循 `8 / 12 / 16 / 24`（仅微控件内部保留 `2 / 6`）；所有下拉菜单、选择器和右键菜单必须绑定触发器锚点或光标位置并自动防溢出翻转，严禁写死屏幕绝对坐标。
+4. **矢量图标与状态双编码**：统一使用 `gpui-kit` 内置 Lucide SVG 矢量图标（`IconName`），严禁 Emoji/Unicode 控件符号；禁止仅靠颜色区分状态，关键状态点须配短文字或形状差异（如告警三角形图标 `IconName::TriangleAlert` / 数字角标）。
+5. **零废话文案（克制说明）**：显而易见的操作逻辑（如「选择语言…」「点击任意行…」「勾选多个…」）**不写注释或说明文案**；仅在涉及隐藏规则、快捷键、格式边界、安全提示或数据覆盖风险时保留精简说明。
+6. **优先复用框架能力，薄层封装隔离升级**：充分利用 `gpui-kit 1.0.0` 已提供的 `Root` 弹层栈、`TitleBar`、`PopupMenu` / `DropdownMenu` / `ContextMenu` / `NativeMenu`、`Popover`、`Select` / `Combobox`、`StatusBar`，并通过本地 `ui_kit/` 统一封装 Wirefin 风格，避免业务代码直接耦合底层细节。
 
 ---
 

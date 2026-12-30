@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Optional Git pre-commit and commit-msg hook. Never print matched content."""
+import hashlib
 import re
 import subprocess
 import sys
@@ -34,6 +35,8 @@ SENSITIVE = re.compile(
 
 
 def check(text, location):
+    # OpenSSH cipher identifiers in the protocol fixtures are not email addresses.
+    text = re.sub(r"(?<![\w.+-])aes-gcm@openssh\.com(?![\w.-])", "", text)
     for label, pattern in PATTERNS.items():
         if (label != "personal email" or "@" in text) and pattern.search(text):
             sys.exit(f"Privacy check blocked {location}: possible {label}")
@@ -58,6 +61,11 @@ def check_diff(*revisions):
         path = raw.decode(errors="replace")
         check(path, "staged filename")
         if SENSITIVE.search(path) and Path(path).name not in (".env.example", ".env.sample"):
+            # Only the exact public v0.1.12 synthetic fixture may enter the index.
+            if path == "fixtures/demo-topology.pcapng" and "--cached" in revisions:
+                digest = hashlib.sha256(git("show", ":" + path)).hexdigest()
+                if digest == "cb1a4e427c04c72d89cadc882afc779b1b1afaac7e2934cba050f58cd4e53218":
+                    continue
             sys.exit("Privacy check blocked a sensitive filename or capture")
     patch = git(*diff, "--unified=0", "--no-color", "--output-indicator-new=>")
     for i, line in enumerate(patch.split(b"\n"), 1):

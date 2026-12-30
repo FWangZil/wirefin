@@ -580,5 +580,21 @@
   "远程 SSH 抓包": "Remote SSH Capture",
   "请先填写远端主机地址或 SSH 别名": "Please enter a remote host or SSH alias first",
   "请先填写远端网卡名（如 any / eth0）": "Please enter a remote interface name (e.g. any / eth0)",
-  "已保存 SSH 主机配置（不含密码）": "Saved SSH host profile (passwords excluded)"
+  "已保存 SSH 主机配置（不含密码）": "Saved SSH host profile (passwords excluded)",
+  "注入 eBPF 中…": "injecting eBPF…",
+  "未命中目标": "no target",
+  "已提取密钥：": "Extracted keys:",
+  "已暴露工具（19）": "Exposed Tools (19)",
+  "• list_flows            按协议/节点/异常/关键词筛选与排序会话链": "• list_flows            Filter & sort flows by protocol/node/anomaly/keyword",
+  "• get_service_topology  生成服务/节点调用拓扑图（JSON / Mermaid，含延迟与错误率）": "• get_service_topology  Build service/node call topology (JSON / Mermaid with latency & error rate)",
+  "追加合并抓包文件为新节点": "Append Capture File as New Node",
+  "服务/节点调用拓扑图": "Service / Node Call Topology",
+  "选择要作为新节点追加合并的 .pcap / .pcapng 文件": "Choose .pcap / .pcapng file to append as a new node",
+  "已复制拓扑 Mermaid 源码到剪贴板": "Copied topology Mermaid source to clipboard",
+  "多机采集节点名 (如 gw-01 / order-02)": "Multi-node capture label (e.g. gw-01 / order-02)",
+  "属于集合": "in set",
+  "按采集节点名过滤": "Filter by capture node name",
+  "远程主机": "Remote host",
+  "需要 BPF/Npcap 权限才能启用本地通道": "BPF/Npcap permission is required to enable the local channel",
+  "未找到对应的远程主机配置": "Matching remote host profile not found"
 }

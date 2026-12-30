@@ -1281,6 +1281,7 @@ mod tests {
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw),
+            capture_node: None,
         }
     }
 
@@ -1318,6 +1319,7 @@ mod tests {
             }],
             ai_summary: String::new(),
             traces: Vec::new(),
+            capture_node: None,
         }
     }
 
@@ -1594,6 +1596,7 @@ mod tests {
                     data: Arc::from(frame),
                     process: None,
                     iface: None,
+                    capture_node: None,
                 }
             };
 

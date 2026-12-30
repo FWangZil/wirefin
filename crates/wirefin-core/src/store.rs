@@ -102,6 +102,8 @@ pub struct FlowFilter {
     pub only_errors: bool,
     pub only_hosts: BTreeSet<String>,
     pub excluded_hosts: BTreeSet<String>,
+    /// Optional multi-node allow-list; empty means show all capture nodes.
+    pub only_nodes: BTreeSet<String>,
 }
 
 impl FlowFilter {
@@ -111,6 +113,7 @@ impl FlowFilter {
             || self.only_errors
             || !self.only_hosts.is_empty()
             || !self.excluded_hosts.is_empty()
+            || !self.only_nodes.is_empty()
     }
 
     pub fn clear_all(&mut self) {
@@ -120,9 +123,25 @@ impl FlowFilter {
         self.only_errors = false;
         self.only_hosts.clear();
         self.excluded_hosts.clear();
+        self.only_nodes.clear();
     }
 
     pub fn matches(&self, flow: &FlowChain) -> bool {
+        self.matches_with_sources(
+            flow,
+            flow.iface.as_deref().unwrap_or_default(),
+            flow.capture_node.as_deref().unwrap_or_default(),
+        )
+    }
+
+    /// Use the same source labels for filtering that a caller presents to its users.
+    /// This lets redacting clients avoid exposing raw labels through search results.
+    pub fn matches_with_sources(&self, flow: &FlowChain, iface: &str, node_name: &str) -> bool {
+        if !self.only_nodes.is_empty()
+            && (node_name.is_empty() || !self.only_nodes.contains(node_name))
+        {
+            return false;
+        }
         if self.excluded_hosts.contains(&flow.service_name) {
             return false;
         }
@@ -154,15 +173,16 @@ impl FlowFilter {
             .map(|p| p.name.as_str())
             .unwrap_or_default();
         let haystack = format!(
-            "{} {} {} {} {} {} {} {}",
-            flow.iface.as_deref().unwrap_or_default(),
+            "{} {} {} {} {} {} {} {} {}",
+            iface,
             flow.title,
             flow.service_name,
             flow.app_proto.label(),
             flow.flag_text.as_deref().unwrap_or_default(),
             flow.key.client,
             flow.key.server,
-            process_name
+            process_name,
+            node_name
         )
         .to_ascii_lowercase();
 
