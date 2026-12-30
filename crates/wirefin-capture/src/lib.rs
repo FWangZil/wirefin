@@ -12,6 +12,7 @@ pub mod ebpf_remote;
 pub mod macos;
 pub mod pcap_stream;
 pub mod platform;
+pub mod probe_remote;
 #[cfg(all(feature = "local-pcap", target_os = "macos"))]
 pub mod proc_macos;
 pub mod remote;
@@ -33,13 +34,18 @@ pub use pcap_stream::StreamingPcapReader;
 #[cfg(all(feature = "local-pcap", target_os = "macos"))]
 pub use platform::request_bpf_permission_persistent;
 pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
+pub use probe_remote::{
+    LaunchedEdgeProbeSession, RemoteEdgeProbeCapability, RemoteEdgeProbeConfig,
+    build_remote_edge_probe_command, discover_local_edge_probe, probe_remote_edge_support,
+    start_remote_edge_probe_duplex, upload_edge_probe_to_shm,
+};
 #[cfg(all(feature = "local-pcap", target_os = "macos"))]
 pub use proc_macos::ProcessIndex;
 pub use remote::{
-    RemoteCaptureConfig, RemoteCaptureStream, RemoteExecTransport, RemotePacketSource,
-    RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
-    build_remote_capture_command, build_remote_probe_command, parse_remote_iface_list,
-    parse_remote_probe_output, probe_remote_host,
+    RemoteCaptureConfig, RemoteCaptureStream, RemoteDuplexStream, RemoteExecTransport,
+    RemotePacketSource, RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth,
+    SshTargetConfig, build_remote_capture_command, build_remote_probe_command,
+    parse_remote_iface_list, parse_remote_probe_output, probe_remote_host,
 };
 pub use replay::ReplaySource;
 pub use source::{

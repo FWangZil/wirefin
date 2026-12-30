@@ -559,6 +559,91 @@ impl RemoteExecTransport for OpenSshCliTransport {
             stop_fn,
         })
     }
+
+    fn spawn_duplex_stream(
+        &self,
+        target: &SshTargetConfig,
+        auth: &SshRuntimeAuth,
+        remote_command: &str,
+        initial_stdin: Option<String>,
+    ) -> Result<Option<crate::remote::RemoteDuplexStream>, CoreError> {
+        let has_pw = auth.ssh_password.is_some();
+        let has_jump_pw = auth.jump_password.is_some();
+        let ssh_bin = self.resolve_binary();
+        let mut args = build_ssh_args_for_binary(ssh_bin, target, has_pw, has_jump_pw);
+        enable_ssh_compression(&mut args);
+        let mut cmd = Command::new(ssh_bin);
+        cmd.args(args)
+            .arg(remote_command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let askpass = if has_pw || has_jump_pw {
+            let guard = EphemeralAskpass::create()?;
+            guard.apply(
+                &mut cmd,
+                auth.ssh_password.as_deref(),
+                auth.jump_password.as_deref(),
+            );
+            Some(guard)
+        } else {
+            None
+        };
+
+        let mut child = cmd.spawn().map_err(CoreError::Io)?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| CoreError::Capture("failed to capture ssh stdin pipe".to_string()))?;
+        if let Some(secret_line) = initial_stdin {
+            stdin
+                .write_all(secret_line.as_bytes())
+                .map_err(CoreError::Io)?;
+            stdin.flush().map_err(CoreError::Io)?;
+        }
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CoreError::Capture("failed to capture ssh stdout pipe".to_string()))?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail_ref = Arc::clone(&stderr_tail);
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let txt = String::from_utf8_lossy(&buf[..n]);
+                    if let Ok(mut tail) = tail_ref.lock() {
+                        tail.push_str(&txt);
+                        if tail.len() > 4096 {
+                            let trim = tail.len() - 4096;
+                            let mut cut = trim;
+                            while !tail.is_char_boundary(cut) && cut < tail.len() {
+                                cut += 1;
+                            }
+                            tail.drain(..cut);
+                        }
+                    }
+                }
+            });
+        }
+
+        let stop_fn = Box::new(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(askpass);
+        });
+
+        Ok(Some(crate::remote::RemoteDuplexStream {
+            writer: Box::new(stdin),
+            reader: Box::new(stdout),
+            stderr_tail,
+            stop_fn,
+        }))
+    }
 }
 
 #[cfg(test)]

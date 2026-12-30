@@ -265,6 +265,17 @@ pub struct RemoteCaptureStream {
     pub stop_fn: Box<dyn FnOnce() + Send>,
 }
 
+/// Active bidirectional streaming handle returned by [`RemoteExecTransport::spawn_duplex_stream`].
+///
+/// Used by `wirefin-probe` (`WFP1`) to receive compressed incremental flow/trace/anomaly batches on
+/// `reader` while sending `fetch_flow` / `flush` / `stop` control commands over `writer`.
+pub struct RemoteDuplexStream {
+    pub writer: Box<dyn std::io::Write + Send>,
+    pub reader: Box<dyn Read + Send>,
+    pub stderr_tail: Arc<Mutex<String>>,
+    pub stop_fn: Box<dyn FnOnce() + Send>,
+}
+
 /// Pluggable non-interactive remote command execution backend.
 pub trait RemoteExecTransport: Send + Sync {
     /// Executes a short read-only command and returns `(exit_code, stdout, stderr)`.
@@ -299,6 +310,19 @@ pub trait RemoteExecTransport: Send + Sync {
         remote_command: &str,
         initial_stdin: Option<String>,
     ) -> Result<RemoteCaptureStream, CoreError>;
+
+    /// Launches a long-running bidirectional SSH stream keeping both `stdin` and `stdout` open.
+    ///
+    /// Returns `Ok(None)` when a transport does not support interactive duplex pipes.
+    fn spawn_duplex_stream(
+        &self,
+        _target: &SshTargetConfig,
+        _auth: &SshRuntimeAuth,
+        _remote_command: &str,
+        _initial_stdin: Option<String>,
+    ) -> Result<Option<RemoteDuplexStream>, CoreError> {
+        Ok(None)
+    }
 }
 
 /// Safely wraps a string in POSIX single quotes (`'` -> `'\''`).

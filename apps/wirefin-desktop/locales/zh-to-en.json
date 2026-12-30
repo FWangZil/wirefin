@@ -595,5 +595,10 @@
   "按采集节点名过滤": "Filter by capture node name",
   "远程主机": "Remote host",
   "需要 BPF/Npcap 权限才能启用本地通道": "BPF/Npcap permission is required to enable the local channel",
-  "未找到对应的远程主机配置": "Matching remote host profile not found"
+  "未找到对应的远程主机配置": "Matching remote host profile not found",
+  "该流原始包已被远端环形缓冲淘汰": "Raw packets for this flow were evicted from the remote ring buffer",
+  "当前 Probe 为纯事件模式，未保留原始包": "Current Probe is in events-only mode; raw packets are not retained",
+  "远端环形缓冲中未找到该流原始包": "Raw packets for this flow were not found in the remote ring buffer",
+  "远端 Probe 连接已关闭，无法拉取原始包": "Remote Probe connection closed; cannot fetch raw packets",
+  "正在从远端环形缓冲按需拉取原始包…": "Fetching raw packets on demand from remote ring buffer…"
 }

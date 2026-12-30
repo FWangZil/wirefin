@@ -383,7 +383,7 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-fn sanitize_session_tag(tag: &str) -> String {
+pub(crate) fn sanitize_session_tag(tag: &str) -> String {
     let sanitized: String = tag
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')

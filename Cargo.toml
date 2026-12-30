@@ -5,6 +5,7 @@ members = [
     "crates/wirefin-protocol",
     "crates/wirefin-analyzer",
     "crates/wirefin-capture",
+    "crates/wirefin-probe",
     "crates/wirefin-ebpf",
     "crates/wirefin-ai",
     "crates/wirefin-mcp",

@@ -48,9 +48,10 @@ use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
 const LIVE_DRAIN_BATCH_SIZE: usize = 4096;
 use wirefin_capture::{
     EbpfTlsStack, InterfaceInfo, OpenSshCliTransport, PermissionState, RemoteCaptureConfig,
-    RemoteEbpfConfig, RemotePacketSource, RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig,
-    SshRuntimeAuth, SshTargetConfig, check_capture_permission, default_interfaces,
-    discover_local_ebpf_probe, parse_remote_iface_list, probe_remote_host,
+    RemoteEbpfConfig, RemoteEdgeProbeConfig, RemotePacketSource, RemotePrivilegeMode,
+    RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig, check_capture_permission,
+    default_interfaces, discover_local_ebpf_probe, parse_remote_iface_list, probe_remote_host,
+    start_remote_edge_probe_duplex,
 };
 use wirefin_core::{
     AppProto, AuditRecord, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId,
@@ -64,6 +65,10 @@ use wirefin_mcp::{
     McpInstallOptions, McpLocalSettings, McpServer, McpTransportMode, detect_mcp_clients,
     generate_random_token, install_mcp_for_client, load_mcp_settings, render_client_config_preview,
     resolve_wirefin_cli_path, save_mcp_settings, uninstall_mcp_for_client,
+};
+use wirefin_probe::{
+    FlowRawStatus, MAX_FRAME_BYTES, ProbeClientEvent, ProbeCommandSender, ProbeStats, gunzip_bytes,
+    is_probe_summary_flow, probe_delta_to_flow_chain, spawn_probe_client,
 };
 use wirefin_protocol::{
     DecodedPayload, ProtocolTransaction, ReassembledStream, StreamSegment, TxSeverity,
@@ -1046,6 +1051,8 @@ struct RemoteCaptureSlot {
     ebpf_stack: EbpfTlsStack,
     ebpf_timeout_secs: u32,
     ebpf_auto_inject: bool,
+    probe_enabled: bool,
+    probe_mode: String,
     probe_result: Option<RemoteProbeResult>,
     probe_error: Option<String>,
 }
@@ -1082,6 +1089,8 @@ impl RemoteCaptureSlot {
             ebpf_stack: EbpfTlsStack::Auto,
             ebpf_timeout_secs: 300,
             ebpf_auto_inject: true,
+            probe_enabled: false,
+            probe_mode: "auto".to_string(),
             probe_result: None,
             probe_error: None,
         }
@@ -1158,6 +1167,8 @@ impl RemoteCaptureSlot {
             ebpf_stack: EbpfTlsStack::from_str_lossy(&saved.ebpf_stack),
             ebpf_timeout_secs: saved.ebpf_timeout_secs.clamp(30, 3600),
             ebpf_auto_inject: true,
+            probe_enabled: false,
+            probe_mode: "auto".to_string(),
             probe_result: None,
             probe_error: None,
         }
@@ -1330,6 +1341,8 @@ struct LiveNodeWorker {
     total_bytes: u64,
     /// Optional remote reconnect spec `(cfg, auth, prefer_dumpcap)` so a dropped node can reconnect independently.
     reconnect_remote: Option<(RemoteCaptureConfig, SshRuntimeAuth, bool)>,
+    /// Optional edge-probe config when this remote node runs `wirefin-probe` (`WFP1`).
+    reconnect_probe: Option<RemoteEdgeProbeConfig>,
     /// Optional local reconnect spec `(iface, bpf)`.
     reconnect_local: Option<(String, String)>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -1520,9 +1533,20 @@ pub(crate) struct WirefinApp {
     ssh_ebpf_stack: EbpfTlsStack,
     ssh_ebpf_timeout_secs: u32,
     ssh_ebpf_auto_inject: bool,
+    ssh_probe_enabled: bool,
+    ssh_probe_mode: String,
     active_ebpf_enabled: bool,
     active_ebpf_key_count: usize,
     active_ebpf_status: Option<String>,
+    capture_probe_events: Arc<Mutex<VecDeque<(String, ProbeClientEvent)>>>,
+    capture_probe_senders: Arc<Mutex<HashMap<String, ProbeCommandSender>>>,
+    probe_flow_id_map: HashMap<(String, u64), FlowId>,
+    probe_reverse_map: HashMap<FlowId, (String, u64)>,
+    probe_flow_chains: HashMap<FlowId, FlowChain>,
+    probe_hydrated_flows: BTreeSet<FlowId>,
+    probe_pending_fetches: HashMap<u64, FlowId>,
+    probe_stats: HashMap<String, ProbeStats>,
+    next_probe_local_flow_id: u64,
     ssh_probing: bool,
     ssh_probe_generation: u64,
     ssh_probe_result: Option<RemoteProbeResult>,
@@ -2313,9 +2337,20 @@ impl WirefinApp {
             ssh_ebpf_stack: EbpfTlsStack::Auto,
             ssh_ebpf_timeout_secs: 300,
             ssh_ebpf_auto_inject: true,
+            ssh_probe_enabled: false,
+            ssh_probe_mode: "auto".to_string(),
             active_ebpf_enabled: false,
             active_ebpf_key_count: 0,
             active_ebpf_status: None,
+            capture_probe_events: Arc::new(Mutex::new(VecDeque::new())),
+            capture_probe_senders: Arc::new(Mutex::new(HashMap::new())),
+            probe_flow_id_map: HashMap::new(),
+            probe_reverse_map: HashMap::new(),
+            probe_flow_chains: HashMap::new(),
+            probe_hydrated_flows: BTreeSet::new(),
+            probe_pending_fetches: HashMap::new(),
+            probe_stats: HashMap::new(),
+            next_probe_local_flow_id: 900_000,
             ssh_probing: false,
             ssh_probe_generation: 0,
             ssh_probe_result: None,
@@ -5814,6 +5849,8 @@ impl WirefinApp {
         slot.ebpf_stack = self.ssh_ebpf_stack;
         slot.ebpf_timeout_secs = self.ssh_ebpf_timeout_secs;
         slot.ebpf_auto_inject = self.ssh_ebpf_auto_inject;
+        slot.probe_enabled = self.ssh_probe_enabled;
+        slot.probe_mode = self.ssh_probe_mode.clone();
         slot.probe_result = self.ssh_probe_result.clone();
         slot.probe_error = self.ssh_probe_error.clone();
     }
@@ -5893,6 +5930,8 @@ impl WirefinApp {
         self.ssh_ebpf_stack = slot.ebpf_stack;
         self.ssh_ebpf_timeout_secs = slot.ebpf_timeout_secs;
         self.ssh_ebpf_auto_inject = slot.ebpf_auto_inject;
+        self.ssh_probe_enabled = slot.probe_enabled;
+        self.ssh_probe_mode = slot.probe_mode;
         self.active_capture_slot = Some(slot_id);
         self.iface_picker_tab = "ssh";
     }
@@ -6198,7 +6237,7 @@ impl WirefinApp {
                 }
             } else if let Some((slot, cfg, auth)) = validated_remotes.into_iter().next() {
                 let multi_remote_ifaces = parse_remote_iface_list(&cfg.iface).len() > 1;
-                if multi_remote_ifaces {
+                if multi_remote_ifaces || slot.probe_enabled {
                     self.start_multi_channel_capture(Vec::new(), vec![(slot, cfg, auth)], cx);
                 } else {
                     if self.active_capture_slot != Some(slot.id) {
@@ -6693,8 +6732,145 @@ impl WirefinApp {
             bytes_per_sec: 0.0,
             total_bytes: 0,
             reconnect_remote: None,
+            reconnect_probe: None,
             reconnect_local: Some((iface_summary, local_bpf)),
             threads,
+        }
+    }
+
+    fn spawn_remote_probe_worker(
+        label: String,
+        cfg: RemoteCaptureConfig,
+        probe_cfg: RemoteEdgeProbeConfig,
+        worker_auth: SshRuntimeAuth,
+        global_stop: Arc<AtomicBool>,
+        shared_events: Arc<Mutex<VecDeque<(String, ProbeClientEvent)>>>,
+        shared_senders: Arc<Mutex<HashMap<String, ProbeCommandSender>>>,
+    ) -> LiveNodeWorker {
+        let iface_summary = parse_remote_iface_list(&cfg.iface).join(",");
+        let node_stop = Arc::new(AtomicBool::new(false));
+        let node_pkts = Arc::new(AtomicU64::new(0));
+        let node_bytes = Arc::new(AtomicU64::new(0));
+        let node_keys = Arc::new(AtomicU64::new(0));
+        let node_ebpf_st: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let node_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let node_stopped = Arc::new(AtomicBool::new(false));
+
+        let g_stop = Arc::clone(&global_stop);
+        let t_stop = Arc::clone(&node_stop);
+        let t_pkts = Arc::clone(&node_pkts);
+        let t_bytes = Arc::clone(&node_bytes);
+        let t_err = Arc::clone(&node_err);
+        let t_stopped = Arc::clone(&node_stopped);
+        let worker_label = label.clone();
+        let sub_cfg = cfg.clone();
+        let sub_probe = probe_cfg.clone();
+        let sub_auth = worker_auth.clone();
+
+        let thread_handle = std::thread::spawn(move || {
+            let transport = OpenSshCliTransport::new();
+            let session_tag = format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
+            let session = match start_remote_edge_probe_duplex(
+                &transport,
+                &sub_cfg,
+                &sub_probe,
+                &sub_auth,
+                &worker_label,
+                &session_tag,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    if let Ok(mut slot) = t_err.lock() {
+                        *slot = Some(err.to_string());
+                    }
+                    t_stopped.store(true, Ordering::Relaxed);
+                    return;
+                }
+            };
+
+            let stderr_tail = Arc::clone(&session.duplex.stderr_tail);
+            let stop_fn = session.duplex.stop_fn;
+            let (sender, rx) = spawn_probe_client(session.duplex.writer, session.duplex.reader);
+            if let Ok(mut map) = shared_senders.lock() {
+                map.insert(worker_label.clone(), sender.clone());
+            }
+
+            let mut prev_wire_bytes = 0u64;
+            while !g_stop.load(Ordering::Relaxed) && !t_stop.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(evt) => {
+                        let is_closed = matches!(evt, ProbeClientEvent::Closed);
+                        if let ProbeClientEvent::Stats(ref st) = evt {
+                            t_pkts.store(st.raw_packets_in, Ordering::Relaxed);
+                            if st.wire_bytes_out > prev_wire_bytes {
+                                t_bytes.fetch_add(
+                                    st.wire_bytes_out - prev_wire_bytes,
+                                    Ordering::Relaxed,
+                                );
+                                prev_wire_bytes = st.wire_bytes_out;
+                            }
+                        } else if let ProbeClientEvent::Error(ref msg) = evt
+                            && let Ok(mut slot) = t_err.lock()
+                        {
+                            *slot = Some(msg.clone());
+                        }
+                        if let Ok(mut q) = shared_events.lock() {
+                            q.push_back((worker_label.clone(), evt));
+                        }
+                        if is_closed {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+
+            sender.stop();
+            stop_fn();
+            if let Ok(mut map) = shared_senders.lock() {
+                map.remove(&worker_label);
+            }
+            if t_err.lock().ok().is_some_and(|e| e.is_none())
+                && !g_stop.load(Ordering::Relaxed)
+                && !t_stop.load(Ordering::Relaxed)
+                && let Ok(tail) = stderr_tail.lock()
+            {
+                let trimmed = tail.trim();
+                if !trimmed.is_empty()
+                    && let Ok(mut slot) = t_err.lock()
+                {
+                    *slot = Some(trimmed.to_string());
+                }
+            }
+            t_stopped.store(true, Ordering::Relaxed);
+        });
+
+        LiveNodeWorker {
+            label,
+            iface: iface_summary,
+            ebpf_enabled: false,
+            stop_flag: node_stop,
+            packets_count: node_pkts,
+            bytes_counter: node_bytes,
+            ebpf_keys_count: node_keys,
+            ebpf_status: node_ebpf_st,
+            error: node_err,
+            stopped: node_stopped,
+            rate_samples: VecDeque::new(),
+            bytes_per_sec: 0.0,
+            total_bytes: 0,
+            reconnect_remote: Some((cfg, worker_auth, false)),
+            reconnect_probe: Some(probe_cfg),
+            reconnect_local: None,
+            threads: vec![thread_handle],
         }
     }
 
@@ -6865,6 +7041,7 @@ impl WirefinApp {
             bytes_per_sec: 0.0,
             total_bytes: 0,
             reconnect_remote: Some((cfg, worker_auth, prefer_dumpcap)),
+            reconnect_probe: None,
             reconnect_local: None,
             threads,
         }
@@ -6883,6 +7060,7 @@ impl WirefinApp {
                             return false;
                         }
                         let keys_updated = app.drain_live_ebpf_keylogs();
+                        let probe_updated = app.drain_live_probe_events();
                         let pkts_updated = app.flush_captured_packets_live();
                         let rate_updated = app.update_live_capture_throughput();
 
@@ -6920,8 +7098,13 @@ impl WirefinApp {
                             .live_node_workers
                             .iter()
                             .any(|w| !w.stopped.load(Ordering::Relaxed));
-                        if pkts_updated || keys_updated || rate_updated || notice_updated {
-                            if pkts_updated || keys_updated {
+                        if pkts_updated
+                            || probe_updated
+                            || keys_updated
+                            || rate_updated
+                            || notice_updated
+                        {
+                            if pkts_updated || probe_updated || keys_updated {
                                 app.last_capture_flush = Instant::now();
                             }
                             cx.notify();
@@ -7038,8 +7221,24 @@ impl WirefinApp {
         self.live_node_workers.clear();
         self.loaded_raw_packets.clear();
         self.node_clock_offsets.clear();
+        if let Ok(mut q) = self.capture_probe_events.lock() {
+            q.clear();
+        }
+        if let Ok(mut m) = self.capture_probe_senders.lock() {
+            for (_, s) in m.drain() {
+                s.stop();
+            }
+        }
+        self.probe_flow_id_map.clear();
+        self.probe_reverse_map.clear();
+        self.probe_flow_chains.clear();
+        self.probe_hydrated_flows.clear();
+        self.probe_pending_fetches.clear();
+        self.probe_stats.clear();
+        self.next_probe_local_flow_id = 900_000;
 
         let any_ebpf = remotes.iter().any(|(_, cfg, _)| cfg.ebpf_tls.enabled);
+        let any_probe = remotes.iter().any(|(slot, _, _)| slot.probe_enabled);
         let total_channels = usize::from(include_local) + remotes.len();
         let mut channel_names: Vec<String> = Vec::with_capacity(total_channels);
         let mut workers: Vec<LiveNodeWorker> = Vec::with_capacity(total_channels);
@@ -7090,23 +7289,47 @@ impl WirefinApp {
                 .and_then(|p| p.capture_tool.as_deref())
                 .is_some_and(|tool| tool.contains("dumpcap"));
             channel_names.push(node_label.clone());
-            workers.push(Self::spawn_remote_node_worker(
-                node_label,
-                cfg,
-                worker_auth,
-                prefer_dumpcap,
-                Arc::clone(&self.capture_stop),
-                Arc::clone(&self.capture_packets),
-                Arc::clone(&self.capture_keylogs),
-            ));
+            if slot.probe_enabled {
+                let probe_cfg = RemoteEdgeProbeConfig {
+                    enabled: true,
+                    mode: slot.probe_mode.clone(),
+                    ring_mb: None,
+                    timeout_secs: slot.ebpf_timeout_secs.clamp(30, 3600),
+                    auto_inject: true,
+                    local_probe_override: None,
+                };
+                workers.push(Self::spawn_remote_probe_worker(
+                    node_label,
+                    cfg,
+                    probe_cfg,
+                    worker_auth,
+                    Arc::clone(&self.capture_stop),
+                    Arc::clone(&self.capture_probe_events),
+                    Arc::clone(&self.capture_probe_senders),
+                ));
+            } else {
+                workers.push(Self::spawn_remote_node_worker(
+                    node_label,
+                    cfg,
+                    worker_auth,
+                    prefer_dumpcap,
+                    Arc::clone(&self.capture_stop),
+                    Arc::clone(&self.capture_packets),
+                    Arc::clone(&self.capture_keylogs),
+                ));
+            }
         }
 
         let cap_label = if include_local {
-            if any_ebpf {
+            if any_probe {
+                format!("Local+Probe · {} ch", total_channels)
+            } else if any_ebpf {
                 format!("Local+SSH+eBPF · {} ch", total_channels)
             } else {
                 format!("Local+SSH · {} ch", total_channels)
             }
+        } else if any_probe {
+            format!("SSH+Probe · {} nodes", total_channels)
         } else if any_ebpf {
             format!("SSH+eBPF · {} nodes", total_channels)
         } else {
@@ -7173,6 +7396,11 @@ impl WirefinApp {
     }
 
     fn stop_single_node_worker(&mut self, label: &str, cx: &mut Context<Self>) {
+        if let Ok(mut senders) = self.capture_probe_senders.lock()
+            && let Some(s) = senders.remove(label)
+        {
+            s.stop();
+        }
         if let Some(worker) = self.live_node_workers.iter_mut().find(|w| w.label == label) {
             worker.stop_flag.store(true, Ordering::Relaxed);
             worker.stopped.store(true, Ordering::Relaxed);
@@ -7196,7 +7424,7 @@ impl WirefinApp {
         let Some(pos) = self.live_node_workers.iter().position(|w| w.label == label) else {
             return;
         };
-        let (re_remote, re_local, worker_label) = {
+        let (re_remote, re_probe, re_local, worker_label) = {
             let old = &mut self.live_node_workers[pos];
             old.stop_flag.store(true, Ordering::Relaxed);
             for h in old.threads.drain(..) {
@@ -7204,21 +7432,34 @@ impl WirefinApp {
             }
             (
                 old.reconnect_remote.clone(),
+                old.reconnect_probe.clone(),
                 old.reconnect_local.clone(),
                 old.label.clone(),
             )
         };
         self.capture_stop.store(false, Ordering::Relaxed);
         let new_worker = if let Some((cfg, auth, prefer_dumpcap)) = re_remote {
-            Some(Self::spawn_remote_node_worker(
-                worker_label.clone(),
-                cfg,
-                auth,
-                prefer_dumpcap,
-                Arc::clone(&self.capture_stop),
-                Arc::clone(&self.capture_packets),
-                Arc::clone(&self.capture_keylogs),
-            ))
+            if let Some(probe_cfg) = re_probe {
+                Some(Self::spawn_remote_probe_worker(
+                    worker_label.clone(),
+                    cfg,
+                    probe_cfg,
+                    auth,
+                    Arc::clone(&self.capture_stop),
+                    Arc::clone(&self.capture_probe_events),
+                    Arc::clone(&self.capture_probe_senders),
+                ))
+            } else {
+                Some(Self::spawn_remote_node_worker(
+                    worker_label.clone(),
+                    cfg,
+                    auth,
+                    prefer_dumpcap,
+                    Arc::clone(&self.capture_stop),
+                    Arc::clone(&self.capture_packets),
+                    Arc::clone(&self.capture_keylogs),
+                ))
+            }
         } else {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             {
@@ -7597,10 +7838,11 @@ impl WirefinApp {
                             return false;
                         }
                         let keys_updated = app.drain_live_ebpf_keylogs();
+                        let probe_updated = app.drain_live_probe_events();
                         let pkts_updated = app.flush_captured_packets_live();
                         let rate_updated = app.update_live_capture_throughput();
-                        if pkts_updated || keys_updated || rate_updated {
-                            if pkts_updated || keys_updated {
+                        if pkts_updated || probe_updated || keys_updated || rate_updated {
+                            if pkts_updated || probe_updated || keys_updated {
                                 app.last_capture_flush = Instant::now();
                             }
                             cx.notify();
@@ -7703,6 +7945,11 @@ impl WirefinApp {
         for w in &mut self.live_node_workers {
             w.stop_flag.store(true, Ordering::Relaxed);
         }
+        if let Ok(mut senders) = self.capture_probe_senders.lock() {
+            for (_, s) in senders.drain() {
+                s.stop();
+            }
+        }
         for w in &mut self.live_node_workers {
             for handle in w.threads.drain(..) {
                 let _ = handle.join();
@@ -7783,10 +8030,198 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn apply_analyzed_live_flows(&mut self, pkt_count: usize, flows: Vec<FlowChain>) {
+    fn drain_live_probe_events(&mut self) -> bool {
+        let events: Vec<(String, ProbeClientEvent)> = self
+            .capture_probe_events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut flow_list_dirty = false;
+        for (node, evt) in events {
+            match evt {
+                ProbeClientEvent::Hello(hello) => {
+                    app_log(
+                        LogLevel::Info,
+                        "probe.hello",
+                        &format!(
+                            "Edge probe connected: mode={:?} ring={}MB max_flows={} oom_adj={}",
+                            hello.effective_mode,
+                            hello.ring_cap_bytes / (1024 * 1024),
+                            hello.max_flows,
+                            hello.oom_adj_applied
+                        ),
+                        &[("node", &node)],
+                    );
+                    changed = true;
+                }
+                ProbeClientEvent::Batch(batch) => {
+                    for removed in batch.removed_flow_ids {
+                        if let Some(fid) = self.probe_flow_id_map.remove(&(node.clone(), removed)) {
+                            self.probe_reverse_map.remove(&fid);
+                            if !self.probe_hydrated_flows.contains(&fid) {
+                                self.probe_flow_chains.remove(&fid);
+                                flow_list_dirty = true;
+                            }
+                        }
+                    }
+                    for delta in batch.deltas {
+                        let key = (node.clone(), delta.flow_id);
+                        let local_id =
+                            *self
+                                .probe_flow_id_map
+                                .entry(key.clone())
+                                .or_insert_with(|| {
+                                    let id = FlowId(self.next_probe_local_flow_id);
+                                    self.next_probe_local_flow_id += 1;
+                                    id
+                                });
+                        self.probe_reverse_map.insert(local_id, key);
+                        if self.probe_hydrated_flows.contains(&local_id) {
+                            continue;
+                        }
+                        let chain = probe_delta_to_flow_chain(&delta, local_id, &node);
+                        self.probe_flow_chains.insert(local_id, chain);
+                        flow_list_dirty = true;
+                    }
+                    changed = true;
+                }
+                ProbeClientEvent::Stats(st) => {
+                    self.probe_stats.insert(node, st);
+                    changed = true;
+                }
+                ProbeClientEvent::FlowRaw(raw) => {
+                    if let Some(local_fid) = self.probe_pending_fetches.remove(&raw.req_id) {
+                        match raw.status {
+                            FlowRawStatus::Ok => {
+                                match gunzip_bytes(&raw.pcapng_gz, MAX_FRAME_BYTES)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|bytes| {
+                                        wirefin_analyzer::read_capture(&bytes)
+                                            .map_err(|e| e.to_string())
+                                    }) {
+                                    Ok(mut pkts) => {
+                                        for p in &mut pkts {
+                                            p.capture_node = Some(node.clone());
+                                        }
+                                        let mut analyzed = analyze_packets(&pkts);
+                                        if let Some(mut hydrated) = analyzed.pop() {
+                                            hydrated.id = local_fid;
+                                            self.probe_flow_chains.insert(local_fid, hydrated);
+                                            self.probe_hydrated_flows.insert(local_fid);
+                                            flow_list_dirty = true;
+                                            self.update_status = crate::tr_fmt!(
+                                                "已按需拉取 {} 帧原始报文",
+                                                "Fetched {} raw packets on demand",
+                                                raw.packet_count
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        self.update_status = crate::tr_fmt!(
+                                            "原始报文解码失败：{err}",
+                                            "Failed decoding fetched raw packets: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                            FlowRawStatus::Evicted => {
+                                self.update_status =
+                                    crate::i18n::tr("该流原始包已被远端环形缓冲淘汰").to_string();
+                            }
+                            FlowRawStatus::Disabled => {
+                                self.update_status =
+                                    crate::i18n::tr("当前 Probe 为纯事件模式，未保留原始包")
+                                        .to_string();
+                            }
+                            FlowRawStatus::NotFound => {
+                                self.update_status =
+                                    crate::i18n::tr("远端环形缓冲中未找到该流原始包").to_string();
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                ProbeClientEvent::Bye(bye) => {
+                    app_log(
+                        LogLevel::Info,
+                        "probe.bye",
+                        &format!("Edge probe stopped: {}", bye.reason),
+                        &[("node", &node)],
+                    );
+                }
+                ProbeClientEvent::Error(msg) => {
+                    app_log(
+                        LogLevel::Warn,
+                        "probe.error",
+                        &format!("Edge probe error: {msg}"),
+                        &[("node", &node)],
+                    );
+                    changed = true;
+                }
+                ProbeClientEvent::Closed => {
+                    changed = true;
+                }
+            }
+        }
+        if flow_list_dirty {
+            self.capture_rollback = None;
+            let mut merged: Vec<FlowChain> = self
+                .flows
+                .iter()
+                .filter(|f| !self.probe_flow_chains.contains_key(&f.id))
+                .cloned()
+                .collect();
+            merged.extend(self.probe_flow_chains.values().cloned());
+            merged.sort_by_key(|f| f.start_ns);
+            self.flows = merged;
+            self.invalidate_deep_flow_cache();
+            self.refresh_expert_counts();
+            self.sync_live_mcp_snapshot();
+        }
+        changed
+    }
+
+    fn fetch_probe_flow_raw(&mut self, local_flow_id: FlowId, cx: &mut Context<Self>) {
+        let Some((node, remote_fid)) = self.probe_reverse_map.get(&local_flow_id).cloned() else {
+            return;
+        };
+        let sender = self
+            .capture_probe_senders
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&node).cloned());
+        let Some(sender) = sender else {
+            self.update_status =
+                crate::i18n::tr("远端 Probe 连接已关闭，无法拉取原始包").to_string();
+            cx.notify();
+            return;
+        };
+        match sender.fetch_flow(remote_fid) {
+            Ok(req_id) => {
+                self.probe_pending_fetches.insert(req_id, local_flow_id);
+                self.update_status =
+                    crate::i18n::tr("正在从远端环形缓冲按需拉取原始包…").to_string();
+            }
+            Err(err) => {
+                self.update_status =
+                    crate::tr_fmt!("拉取原始包失败：{err}", "Fetch raw failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_analyzed_live_flows(&mut self, pkt_count: usize, mut flows: Vec<FlowChain>) {
         self.capture_rollback = None;
         let prev_flow = self.selection.selected_flow;
         let prev_pkt = self.selection.selected_packet;
+        if !self.probe_flow_chains.is_empty() {
+            flows.extend(self.probe_flow_chains.values().cloned());
+            flows.sort_by_key(|f| f.start_ns);
+        }
         self.flows = flows;
         self.invalidate_deep_flow_cache();
         self.refresh_expert_counts();
@@ -15339,6 +15774,36 @@ impl WirefinApp {
                                             cx.notify();
                                         }))
                                         .child(self.t("timeflow.hide_ack")),
+                                )
+                            })
+                            .when(is_probe_summary_flow(flow), |bar| {
+                                let fid = flow.id;
+                                let pending =
+                                    self.probe_pending_fetches.values().any(|&v| v == fid);
+                                bar.child(
+                                    div()
+                                        .id("btn-fetch-probe-raw")
+                                        .h(px(26.))
+                                        .px(px(7.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(tokens::RADIUS_MD)
+                                        .border_1()
+                                        .border_color(pal.primary_bd)
+                                        .bg(pal.primary_bg)
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.primary)
+                                        .hover(|s| s.border_color(pal.primary))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.fetch_probe_flow_raw(fid, cx);
+                                        }))
+                                        .child(if pending {
+                                            self.t("detail.fetching_raw")
+                                        } else {
+                                            self.t("detail.fetch_raw")
+                                        }),
                                 )
                             })
                             .child(
@@ -25427,6 +25892,136 @@ impl WirefinApp {
                                             ),
                                     )
                                 })
+                        })
+                        // Divider
+                        .child(div().w_full().h(px(1.)).bg(border))
+                        // Switch 5: Edge Probe (KB/s compressed flow deltas + on-demand raw pull)
+                        .child({
+                            let probe_tip = self.t("ssh.probe.tip");
+                            let probe_mode = self.ssh_probe_mode.clone();
+                            v_flex()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(wf_icon_colored(
+                                                    IconName::Gauge,
+                                                    tokens::ICON_XS,
+                                                    if self.ssh_probe_enabled {
+                                                        pal.primary
+                                                    } else {
+                                                        muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_COMPACT)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.fg)
+                                                        .child(self.t("ssh.toggle.probe")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("ssh-probe-tip")
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .p(tokens::SPACE_0_5)
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .text_color(pal.faint)
+                                                        .hover(|s| s.text_color(pal.primary))
+                                                        .tooltip(move |window, cx| {
+                                                            wf_help_tooltip(
+                                                                probe_tip, pal, window, cx,
+                                                            )
+                                                        })
+                                                        .child(wf_icon(
+                                                            IconName::CircleQuestionMark,
+                                                            tokens::ICON_XS,
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            mac_switch("ssh-sw-probe", self.ssh_probe_enabled, pal)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ssh_probe_enabled =
+                                                        !this.ssh_probe_enabled;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when(self.ssh_probe_enabled, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap(tokens::SPACE_2)
+                                            .items_center()
+                                            .justify_between()
+                                            .child(field_lbl(self.t("ssh.probe.mode")))
+                                            .child(
+                                                segmented_track(pal)
+                                                    .child(
+                                                        segmented_item(
+                                                            "ssh-probe-m-auto",
+                                                            self.t("ssh.probe.mode.auto"),
+                                                            probe_mode == "auto",
+                                                            pal,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.ssh_probe_mode =
+                                                                "auto".to_string();
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        segmented_item(
+                                                            "ssh-probe-m-anom",
+                                                            self.t("ssh.probe.mode.anomaly"),
+                                                            probe_mode == "anomaly",
+                                                            pal,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.ssh_probe_mode =
+                                                                "anomaly".to_string();
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        segmented_item(
+                                                            "ssh-probe-m-full",
+                                                            self.t("ssh.probe.mode.full"),
+                                                            probe_mode == "full",
+                                                            pal,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.ssh_probe_mode =
+                                                                "full".to_string();
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        segmented_item(
+                                                            "ssh-probe-m-ev",
+                                                            self.t("ssh.probe.mode.events_only"),
+                                                            probe_mode == "events_only",
+                                                            pal,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.ssh_probe_mode =
+                                                                "events_only".to_string();
+                                                            cx.notify();
+                                                        })),
+                                                    ),
+                                            ),
+                                    )
+                                })
                         }),
                 );
 
@@ -30044,10 +30639,26 @@ impl WirefinApp {
                             } else {
                                 self.t("status.traffic.tip_local")
                             };
-                            let tip_text = tip_tpl
+                            let mut tip_text = tip_tpl
                                 .replace("{rate}", &rate_str)
                                 .replace("{mbps}", &mbps_str)
                                 .replace("{total}", &total_str);
+                            if !self.probe_stats.is_empty() {
+                                let raw_total: u64 =
+                                    self.probe_stats.values().map(|s| s.raw_bytes_in).sum();
+                                let wire_total: u64 =
+                                    self.probe_stats.values().map(|s| s.wire_bytes_out).sum();
+                                let ratio = if wire_total > 0 {
+                                    raw_total as f64 / wire_total as f64
+                                } else {
+                                    1.0
+                                };
+                                tip_text.push_str(&format!(
+                                    "\nProbe: {} raw → {} wire ({ratio:.1}×)",
+                                    format_bytes(raw_total),
+                                    format_bytes(wire_total)
+                                ));
+                            }
                             row.child(
                                 h_flex()
                                     .id("status-live-traffic")

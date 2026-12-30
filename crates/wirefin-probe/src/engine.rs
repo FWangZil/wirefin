@@ -1,0 +1,572 @@
+//! Bounded-memory flow dissection engine for `wirefin-probe`.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+use wirefin_analyzer::{analyze_packets, write_pcapng};
+use wirefin_core::{AppProto, FlowChain, FlowKey, RawPacket, Severity, TransportProto};
+use wirefin_protocol::{
+    TxSeverity, dissect_lower_layers, dissect_protocol_streams, reassemble_flow_streams,
+};
+
+use crate::protocol::{
+    FlowRawFrame, FlowRawStatus, PROTOCOL_VERSION, ProbeEventBatch, ProbeFindingDto,
+    ProbeFlowDelta, ProbeHello, ProbeMode, ProbeStats, ProbeTraceDto, ProbeTxDto, gzip_bytes,
+};
+use crate::ring::PacketRingBuffer;
+
+const MAX_TX_SUMMARIES_PER_FLOW: usize = 8;
+const MAX_RING_MB: usize = 128;
+
+/// Reads Linux `MemAvailable` in MiB from `/proc/meminfo` using pure `std::fs`.
+pub fn read_linux_mem_available_mb() -> Option<u64> {
+    let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+/// Writes `1000` to `/proc/self/oom_score_adj` so the kernel kills the probe before host services.
+///
+/// Returns `false` on non-Linux hosts or if permission is denied.
+pub fn try_apply_oom_score_adj() -> bool {
+    std::fs::write("/proc/self/oom_score_adj", "1000").is_ok()
+}
+
+/// Resolves `(effective_mode, ring_cap_bytes, max_flows)` from requested mode and memory budget.
+pub fn resolve_effective_mode(
+    requested: ProbeMode,
+    mem_avail_mb: Option<u64>,
+    ring_mb_override: Option<usize>,
+) -> (ProbeMode, usize, usize) {
+    let mib = |n: usize| n.min(MAX_RING_MB).saturating_mul(1024 * 1024);
+    match requested {
+        ProbeMode::Auto => match mem_avail_mb {
+            Some(mb) if mb < 256 => (ProbeMode::EventsOnly, 0, 2048),
+            Some(mb) if mb < 1024 => {
+                let ring_bytes = mib(ring_mb_override.unwrap_or(16));
+                (ProbeMode::Anomaly, ring_bytes, 4096)
+            }
+            _ => {
+                let ring_bytes = mib(ring_mb_override.unwrap_or(32));
+                (ProbeMode::Full, ring_bytes, 8192)
+            }
+        },
+        ProbeMode::Full => (ProbeMode::Full, mib(ring_mb_override.unwrap_or(32)), 8192),
+        ProbeMode::Anomaly => (
+            ProbeMode::Anomaly,
+            mib(ring_mb_override.unwrap_or(16)),
+            4096,
+        ),
+        ProbeMode::EventsOnly => (ProbeMode::EventsOnly, 0, 2048),
+    }
+}
+
+/// Configuration for [`ProbeEngine`].
+#[derive(Debug, Clone)]
+pub struct ProbeConfig {
+    pub node: String,
+    pub mode: ProbeMode,
+    pub ring_mb: Option<usize>,
+    pub max_flows: Option<usize>,
+    pub flush_ms: u64,
+    pub stats_ms: u64,
+    pub max_window_packets: usize,
+    pub max_window_bytes: usize,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            node: "remote".to_string(),
+            mode: ProbeMode::Auto,
+            ring_mb: None,
+            max_flows: None,
+            flush_ms: 400,
+            stats_ms: 1000,
+            max_window_packets: 48,
+            max_window_bytes: 128 * 1024,
+        }
+    }
+}
+
+struct FlowEntry {
+    flow_id: u64,
+    key: FlowKey,
+    proto: TransportProto,
+    start_ns: u64,
+    end_ns: u64,
+    packet_count: u64,
+    byte_count: u64,
+    closed: bool,
+    dirty: bool,
+    last_update_seq: u64,
+    window: Vec<RawPacket>,
+    window_bytes: usize,
+    anomaly_committed: bool,
+}
+
+/// Streaming bounded-memory dissection engine powering `wirefin-probe`.
+pub struct ProbeEngine {
+    config: ProbeConfig,
+    effective_mode: ProbeMode,
+    mem_available_mb: Option<u64>,
+    max_flows: usize,
+    ring: PacketRingBuffer,
+    flows: HashMap<FlowKey, FlowEntry>,
+    next_flow_id: u64,
+    update_clock: u64,
+    batch_seq: u64,
+    pending_removed_flow_ids: VecDeque<u64>,
+    started_at: Instant,
+    raw_packets_in: u64,
+    raw_bytes_in: u64,
+    wire_bytes_out: u64,
+    dropped_packets: u64,
+    evicted_flows: u64,
+}
+
+impl ProbeEngine {
+    /// Creates a new engine, probing Linux `MemAvailable` automatically.
+    pub fn new(config: ProbeConfig) -> Self {
+        let mem_available_mb = read_linux_mem_available_mb();
+        Self::with_mem_available(config, mem_available_mb)
+    }
+
+    /// Creates a new engine with an explicit `mem_available_mb` override (useful for tests).
+    pub fn with_mem_available(config: ProbeConfig, mem_available_mb: Option<u64>) -> Self {
+        let (effective_mode, ring_cap_bytes, default_max_flows) =
+            resolve_effective_mode(config.mode, mem_available_mb, config.ring_mb);
+        let max_flows = config.max_flows.unwrap_or(default_max_flows).max(1);
+        Self {
+            config,
+            effective_mode,
+            mem_available_mb,
+            max_flows,
+            ring: PacketRingBuffer::new(ring_cap_bytes),
+            flows: HashMap::new(),
+            next_flow_id: 1,
+            update_clock: 1,
+            batch_seq: 0,
+            pending_removed_flow_ids: VecDeque::new(),
+            started_at: Instant::now(),
+            raw_packets_in: 0,
+            raw_bytes_in: 0,
+            wire_bytes_out: 0,
+            dropped_packets: 0,
+            evicted_flows: 0,
+        }
+    }
+
+    pub fn effective_mode(&self) -> ProbeMode {
+        self.effective_mode
+    }
+
+    pub fn max_flows(&self) -> usize {
+        self.max_flows
+    }
+
+    pub fn ring_cap_bytes(&self) -> usize {
+        self.ring.cap_bytes()
+    }
+
+    pub fn node(&self) -> &str {
+        &self.config.node
+    }
+
+    pub fn record_wire_bytes(&mut self, bytes: usize) {
+        self.wire_bytes_out = self.wire_bytes_out.saturating_add(bytes as u64);
+    }
+
+    pub fn record_dropped_packets(&mut self, count: u64) {
+        self.dropped_packets = self.dropped_packets.saturating_add(count);
+    }
+
+    /// Builds the initial [`ProbeHello`] message for this engine.
+    pub fn hello(&self, pid: u32, oom_adj_applied: bool, hostname: String) -> ProbeHello {
+        ProbeHello {
+            version: PROTOCOL_VERSION,
+            probe_version: env!("CARGO_PKG_VERSION").to_string(),
+            hostname,
+            node: self.config.node.clone(),
+            mem_available_mb: self.mem_available_mb,
+            ring_cap_bytes: self.ring.cap_bytes(),
+            max_flows: self.max_flows,
+            effective_mode: self.effective_mode,
+            pid,
+            oom_adj_applied,
+        }
+    }
+
+    /// Returns a snapshot of current telemetry counters.
+    pub fn stats(&self) -> ProbeStats {
+        ProbeStats {
+            raw_packets_in: self.raw_packets_in,
+            raw_bytes_in: self.raw_bytes_in,
+            wire_bytes_out: self.wire_bytes_out,
+            dropped_packets: self.dropped_packets,
+            evicted_flows: self.evicted_flows,
+            evicted_ring_packets: self.ring.evicted_packets(),
+            active_flows: self.flows.len(),
+            ring_used_bytes: self.ring.used_bytes(),
+            ring_cap_bytes: self.ring.cap_bytes(),
+            uptime_ms: self.started_at.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// Ingests a single raw packet into the bounded flow table and (if enabled) ring buffer.
+    pub fn ingest(&mut self, mut pkt: RawPacket) {
+        if pkt.capture_node.is_none() {
+            pkt.capture_node = Some(self.config.node.clone());
+        }
+        self.raw_packets_in = self.raw_packets_in.saturating_add(1);
+        self.raw_bytes_in = self.raw_bytes_in.saturating_add(pkt.data.len() as u64);
+
+        let Ok(lower) = dissect_lower_layers(&pkt.data, pkt.link_type, pkt.wire_len) else {
+            return;
+        };
+        let (Some(src), Some(dst), Some(proto)) = (lower.src, lower.dst, lower.transport) else {
+            return;
+        };
+        let key = FlowKey {
+            proto,
+            client: src,
+            server: dst,
+        }
+        .canonical();
+
+        let is_rst = lower.tcp_flags.is_some_and(|f| f.rst());
+        let is_fin = lower.tcp_flags.is_some_and(|f| f.fin());
+
+        if !self.flows.contains_key(&key) {
+            while self.flows.len() >= self.max_flows {
+                self.evict_lru_flow();
+            }
+            let flow_id = self.next_flow_id;
+            self.next_flow_id = self.next_flow_id.saturating_add(1);
+            let entry = FlowEntry {
+                flow_id,
+                key,
+                proto,
+                start_ns: pkt.timestamp_ns,
+                end_ns: pkt.timestamp_ns,
+                packet_count: 0,
+                byte_count: 0,
+                closed: false,
+                dirty: true,
+                last_update_seq: 0,
+                window: Vec::new(),
+                window_bytes: 0,
+                anomaly_committed: false,
+            };
+            self.flows.insert(key, entry);
+        }
+
+        let seq = self.update_clock;
+        self.update_clock = self.update_clock.saturating_add(1);
+
+        let (flow_id, should_commit_rst, already_committed) = {
+            let entry = self.flows.get_mut(&key).expect("flow just inserted");
+            if pkt.timestamp_ns < entry.start_ns || entry.packet_count == 0 {
+                entry.start_ns = pkt.timestamp_ns;
+            }
+            if pkt.timestamp_ns > entry.end_ns {
+                entry.end_ns = pkt.timestamp_ns;
+            }
+            entry.packet_count = entry.packet_count.saturating_add(1);
+            entry.byte_count = entry.byte_count.saturating_add(pkt.wire_len as u64);
+            if is_rst || is_fin {
+                entry.closed = true;
+            }
+            entry.dirty = true;
+            entry.last_update_seq = seq;
+
+            let pkt_len = pkt.data.len();
+            if entry.window.len() < self.config.max_window_packets
+                && entry.window_bytes.saturating_add(pkt_len) <= self.config.max_window_bytes
+            {
+                entry.window_bytes = entry.window_bytes.saturating_add(pkt_len);
+                entry.window.push(pkt.clone());
+            }
+
+            let commit_rst =
+                self.effective_mode == ProbeMode::Anomaly && !entry.anomaly_committed && is_rst;
+            if commit_rst {
+                entry.anomaly_committed = true;
+            }
+            (entry.flow_id, commit_rst, entry.anomaly_committed)
+        };
+
+        match self.effective_mode {
+            ProbeMode::Full => {
+                self.ring.push(flow_id, pkt);
+            }
+            ProbeMode::Anomaly => {
+                if should_commit_rst {
+                    if let Some(entry) = self.flows.get(&key) {
+                        for wp in &entry.window {
+                            self.ring.push(flow_id, wp.clone());
+                        }
+                    }
+                    // Also push current packet if it didn't fit in the window.
+                    self.ring.push(flow_id, pkt);
+                } else if already_committed {
+                    self.ring.push(flow_id, pkt);
+                }
+            }
+            ProbeMode::EventsOnly | ProbeMode::Auto => {}
+        }
+    }
+
+    /// Re-analyzes dirty flows on their bounded windows and emits an incremental batch.
+    pub fn flush_batch(&mut self) -> Option<ProbeEventBatch> {
+        let dirty_keys: Vec<FlowKey> = self
+            .flows
+            .iter()
+            .filter_map(|(k, e)| e.dirty.then_some(*k))
+            .collect();
+
+        if dirty_keys.is_empty() && self.pending_removed_flow_ids.is_empty() {
+            return None;
+        }
+
+        let mut deltas = Vec::with_capacity(dirty_keys.len());
+        for key in dirty_keys {
+            let Some(entry) = self.flows.get_mut(&key) else {
+                continue;
+            };
+            entry.dirty = false;
+
+            let chains = if entry.window.is_empty() {
+                Vec::new()
+            } else {
+                analyze_packets(&entry.window)
+            };
+
+            let (delta, is_anomaly) =
+                build_flow_delta(entry, chains.first(), self.ring.has_flow(entry.flow_id));
+
+            if self.effective_mode == ProbeMode::Anomaly && !entry.anomaly_committed && is_anomaly {
+                entry.anomaly_committed = true;
+                for wp in &entry.window {
+                    self.ring.push(entry.flow_id, wp.clone());
+                }
+            }
+
+            let mut delta = delta;
+            delta.has_raw = self.ring.has_flow(entry.flow_id);
+            deltas.push(delta);
+        }
+
+        deltas.sort_by_key(|d| d.flow_id);
+        let removed_flow_ids: Vec<u64> = self.pending_removed_flow_ids.drain(..).collect();
+
+        self.batch_seq = self.batch_seq.saturating_add(1);
+        Some(ProbeEventBatch {
+            seq: self.batch_seq,
+            node: self.config.node.clone(),
+            deltas,
+            removed_flow_ids,
+        })
+    }
+
+    /// Exports buffered raw packets for `flow_id` as a gzip-compressed `.pcapng` frame.
+    pub fn fetch_flow(&self, req_id: u64, flow_id: u64) -> FlowRawFrame {
+        let (status, packets) = self.ring.export_flow_packets(flow_id);
+        if status != FlowRawStatus::Ok || packets.is_empty() {
+            return FlowRawFrame {
+                req_id,
+                flow_id,
+                status,
+                packet_count: 0,
+                pcapng_gz: Vec::new(),
+            };
+        }
+        let pcapng = write_pcapng(&packets);
+        let pcapng_gz = gzip_bytes(&pcapng).unwrap_or_default();
+        FlowRawFrame {
+            req_id,
+            flow_id,
+            status: FlowRawStatus::Ok,
+            packet_count: packets.len() as u32,
+            pcapng_gz,
+        }
+    }
+
+    fn evict_lru_flow(&mut self) {
+        let oldest_key = self
+            .flows
+            .iter()
+            .min_by_key(|(_, e)| e.last_update_seq)
+            .map(|(k, _)| *k);
+        if let Some(key) = oldest_key
+            && let Some(evicted) = self.flows.remove(&key)
+        {
+            self.evicted_flows = self.evicted_flows.saturating_add(1);
+            self.pending_removed_flow_ids.push_back(evicted.flow_id);
+        }
+    }
+}
+
+fn severity_str(s: Severity) -> &'static str {
+    match s {
+        Severity::Error => "error",
+        Severity::Warn => "warn",
+        Severity::Ok => "ok",
+    }
+}
+
+fn tx_severity_str(s: TxSeverity) -> &'static str {
+    match s {
+        TxSeverity::Error => "error",
+        TxSeverity::Warn => "warn",
+        TxSeverity::Ok => "ok",
+    }
+}
+
+fn build_flow_delta(
+    entry: &FlowEntry,
+    chain_opt: Option<&FlowChain>,
+    has_raw: bool,
+) -> (ProbeFlowDelta, bool) {
+    let Some(chain) = chain_opt else {
+        let delta = ProbeFlowDelta {
+            flow_id: entry.flow_id,
+            proto: entry.proto.to_string(),
+            client_ip: entry.key.client.ip.to_string(),
+            client_port: entry.key.client.port,
+            server_ip: entry.key.server.ip.to_string(),
+            server_port: entry.key.server.port,
+            app_proto: entry.proto.to_string(),
+            service_name: entry.key.server.ip.to_string(),
+            title: format!("{} -> {}", entry.key.client, entry.key.server),
+            severity: "ok".to_string(),
+            flag_text: None,
+            start_ns: entry.start_ns,
+            end_ns: entry.end_ns,
+            packet_count: entry.packet_count,
+            byte_count: entry.byte_count,
+            retrans_count: 0,
+            traces: Vec::new(),
+            txs: Vec::new(),
+            findings: Vec::new(),
+            has_raw,
+            closed: entry.closed,
+        };
+        return (delta, false);
+    };
+
+    let sev = severity_str(chain.severity);
+    let target_addr = Some(chain.key.server.to_string());
+    let traces: Vec<ProbeTraceDto> = chain
+        .traces
+        .iter()
+        .map(|t| ProbeTraceDto {
+            format: t.format.code().to_string(),
+            trace_id: t.trace_id.clone(),
+            span_id: t.span_id.clone(),
+            parent_span_id: t.parent_span_id.clone(),
+            parent_service: t.parent_service.clone(),
+            parent_endpoint: t.parent_endpoint.clone(),
+            target_addr: target_addr.clone(),
+            sampled: t.sampled,
+        })
+        .collect();
+
+    let streams = reassemble_flow_streams(chain);
+    let retrans_count = streams
+        .outbound
+        .retransmit_count
+        .saturating_add(streams.inbound.retransmit_count) as u32;
+
+    let default_scheme = match chain.app_proto {
+        AppProto::Https | AppProto::Tls => "https",
+        _ => "http",
+    };
+    let hint_h2 = chain.app_proto == AppProto::Grpc || chain.key.server.port == 50051;
+    let stream_out =
+        dissect_protocol_streams(&streams.outbound, &streams.inbound, default_scheme, hint_h2);
+
+    let total_txs = stream_out.transactions.len();
+    let skip_txs = total_txs.saturating_sub(MAX_TX_SUMMARIES_PER_FLOW);
+    let txs: Vec<ProbeTxDto> = stream_out
+        .transactions
+        .iter()
+        .skip(skip_txs)
+        .map(|tx| ProbeTxDto {
+            index: tx.index,
+            protocol: tx.kind.label().to_string(),
+            method: tx.operation.clone(),
+            target: tx.target.clone(),
+            status: tx.status_text.clone(),
+            latency_ms: tx.duration_ns.map(|ns| ns as f64 / 1_000_000.0),
+            severity: tx_severity_str(tx.severity).to_string(),
+        })
+        .collect();
+
+    let mut findings = Vec::new();
+    for stage in &chain.stages {
+        if let Some(ref brk) = stage.break_event {
+            let last_pkt_no = stage.packets.last().map(|p| p.frame_no);
+            findings.push(ProbeFindingDto {
+                severity: "error".to_string(),
+                category: "break_event".to_string(),
+                message: brk.summary.clone(),
+                packet_no: last_pkt_no,
+            });
+        }
+    }
+    for tx in &stream_out.transactions {
+        if tx.severity != TxSeverity::Ok
+            && let Some(ref detail) = tx.error_detail
+        {
+            findings.push(ProbeFindingDto {
+                severity: tx_severity_str(tx.severity).to_string(),
+                category: tx.kind.label().to_string(),
+                message: detail.clone(),
+                packet_no: tx.first_packet().map(|p| p.0),
+            });
+        }
+    }
+    if retrans_count > 0 {
+        findings.push(ProbeFindingDto {
+            severity: "warn".to_string(),
+            category: "tcp_retrans".to_string(),
+            message: format!("{retrans_count} TCP retransmission(s)"),
+            packet_no: None,
+        });
+    }
+
+    let is_anomaly = matches!(chain.severity, Severity::Warn | Severity::Error)
+        || chain.flag_text.is_some()
+        || !findings.is_empty();
+
+    let delta = ProbeFlowDelta {
+        flow_id: entry.flow_id,
+        proto: chain.key.proto.to_string(),
+        client_ip: chain.key.client.ip.to_string(),
+        client_port: chain.key.client.port,
+        server_ip: chain.key.server.ip.to_string(),
+        server_port: chain.key.server.port,
+        app_proto: chain.app_proto.label().to_string(),
+        service_name: chain.service_name.clone(),
+        title: chain.title.clone(),
+        severity: sev.to_string(),
+        flag_text: chain.flag_text.clone(),
+        start_ns: entry.start_ns,
+        end_ns: entry.end_ns,
+        packet_count: entry.packet_count,
+        byte_count: entry.byte_count,
+        retrans_count,
+        traces,
+        txs,
+        findings,
+        has_raw,
+        closed: entry.closed,
+    };
+    (delta, is_anomaly)
+}
