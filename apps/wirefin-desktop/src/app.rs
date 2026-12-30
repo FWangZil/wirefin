@@ -48,11 +48,12 @@ use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
 const LIVE_DRAIN_BATCH_SIZE: usize = 4096;
 use wirefin_capture::{
     EbpfTlsStack, InterfaceInfo, OpenSshCliTransport, PermissionState, RemoteCaptureConfig,
-    RemoteEbpfConfig, RemoteEdgeProbeConfig, RemotePacketSource, RemotePrivilegeMode,
-    RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig, check_capture_permission,
-    default_interfaces, discover_local_ebpf_probe, discover_local_edge_probe,
-    install_remote_edge_probe, parse_remote_iface_list, probe_remote_host,
-    start_remote_edge_probe_duplex, uninstall_remote_edge_probe,
+    RemoteEbpfConfig, RemoteEdgeProbeCapability, RemoteEdgeProbeConfig, RemotePacketSource,
+    RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
+    check_capture_permission, default_interfaces, discover_local_ebpf_probe,
+    discover_local_edge_probe, install_remote_edge_probe, parse_remote_iface_list,
+    probe_remote_edge_support, probe_remote_host, start_remote_edge_probe_duplex,
+    uninstall_remote_edge_probe,
 };
 use wirefin_core::{
     AppProto, AuditRecord, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId,
@@ -1353,6 +1354,159 @@ struct LiveNodeWorker {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SwarmHostRuntime {
+    busy: bool,
+    checked: bool,
+    capability: Option<RemoteEdgeProbeCapability>,
+    notice: Option<(bool, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BpfSuggestion {
+    label: String,
+    desc: &'static str,
+    insert_text: String,
+    kind: &'static str,
+}
+
+struct BpfTemplateDef {
+    label_key: &'static str,
+    desc_key: &'static str,
+    expr: &'static str,
+}
+
+const BPF_TEMPLATES: &[BpfTemplateDef] = &[
+    BpfTemplateDef {
+        label_key: "bpf.tpl.ctrl",
+        desc_key: "bpf.tpl.ctrl_desc",
+        expr: "tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0",
+    },
+    BpfTemplateDef {
+        label_key: "bpf.tpl.small",
+        desc_key: "bpf.tpl.small_desc",
+        expr: "less 256",
+    },
+    BpfTemplateDef {
+        label_key: "bpf.tpl.http",
+        desc_key: "bpf.tpl.http_desc",
+        expr: "tcp port 80 or 443 or 8080 or 8443",
+    },
+    BpfTemplateDef {
+        label_key: "bpf.tpl.db",
+        desc_key: "bpf.tpl.db_desc",
+        expr: "tcp port 3306 or 5432 or 6379 or 9092",
+    },
+    BpfTemplateDef {
+        label_key: "bpf.tpl.dns",
+        desc_key: "bpf.tpl.dns_desc",
+        expr: "port 53",
+    },
+    BpfTemplateDef {
+        label_key: "bpf.tpl.no_mdns",
+        desc_key: "bpf.tpl.no_mdns_desc",
+        expr: "not port 5353",
+    },
+];
+
+const BPF_KEYWORDS: &[(&str, &str, &str, &str)] = &[
+    ("tcp", "bpf.kw.tcp", "tcp ", "proto"),
+    ("udp", "bpf.kw.udp", "udp ", "proto"),
+    ("icmp", "bpf.kw.icmp", "icmp", "proto"),
+    ("arp", "bpf.kw.arp", "arp", "proto"),
+    ("host", "bpf.kw.host", "host ", "field"),
+    ("src host", "bpf.kw.src_host", "src host ", "field"),
+    ("dst host", "bpf.kw.dst_host", "dst host ", "field"),
+    ("net", "bpf.kw.net", "net ", "field"),
+    ("port", "bpf.kw.port", "port ", "field"),
+    ("portrange", "bpf.kw.portrange", "portrange ", "field"),
+    ("less", "bpf.kw.less", "less ", "field"),
+    ("greater", "bpf.kw.greater", "greater ", "field"),
+    ("not", "bpf.kw.not", "not ", "logic"),
+    ("and", "bpf.kw.and", "and ", "logic"),
+    ("or", "bpf.kw.or", "or ", "logic"),
+];
+
+fn suggest_bpf_completions(input: &str, lang: UiLang) -> Vec<BpfSuggestion> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return ["tcp", "udp", "host", "port", "less", "not"]
+            .iter()
+            .filter_map(|kw| {
+                BPF_KEYWORDS
+                    .iter()
+                    .find(|(k, _, _, _)| k == kw)
+                    .map(|(k, desc_key, ins, kind)| BpfSuggestion {
+                        label: (*k).to_string(),
+                        desc: i18n::t(lang, desc_key),
+                        insert_text: (*ins).to_string(),
+                        kind,
+                    })
+            })
+            .collect();
+    }
+
+    let mut out = Vec::new();
+    let lower_full = trimmed.to_ascii_lowercase();
+    let ends_space = input.chars().last().is_some_and(|c| c.is_whitespace());
+    let (prefix, token_lower) = if ends_space {
+        (input, String::new())
+    } else if let Some(idx) = input.rfind(|c: char| c.is_whitespace() || c == '(') {
+        let split = idx + 1;
+        (&input[..split], input[split..].to_ascii_lowercase())
+    } else {
+        ("", lower_full.clone())
+    };
+
+    if token_lower.is_empty() {
+        for kw in ["and", "or", "port", "host", "not", "less"] {
+            if let Some((k, desc_key, ins, kind)) =
+                BPF_KEYWORDS.iter().find(|(k, _, _, _)| *k == kw)
+            {
+                out.push(BpfSuggestion {
+                    label: (*k).to_string(),
+                    desc: i18n::t(lang, desc_key),
+                    insert_text: format!("{prefix}{ins}"),
+                    kind,
+                });
+            }
+        }
+    } else {
+        for (k, desc_key, ins, kind) in BPF_KEYWORDS {
+            if k.starts_with(token_lower.as_str()) && *k != token_lower {
+                out.push(BpfSuggestion {
+                    label: (*k).to_string(),
+                    desc: i18n::t(lang, desc_key),
+                    insert_text: format!("{prefix}{ins}"),
+                    kind,
+                });
+            }
+        }
+    }
+
+    for tpl in BPF_TEMPLATES {
+        if tpl.expr.eq_ignore_ascii_case(trimmed) {
+            continue;
+        }
+        let lbl = i18n::t(lang, tpl.label_key);
+        let desc = i18n::t(lang, tpl.desc_key);
+        let matches = tpl.expr.to_ascii_lowercase().contains(&lower_full)
+            || lbl.to_ascii_lowercase().contains(&lower_full)
+            || desc.to_ascii_lowercase().contains(&lower_full);
+        if matches {
+            out.push(BpfSuggestion {
+                label: tpl.expr.to_string(),
+                desc: lbl,
+                insert_text: tpl.expr.to_string(),
+                kind: "template",
+            });
+        }
+    }
+
+    out.truncate(8);
+    out
+}
+
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
     pub(crate) search_input: Entity<InputState>,
@@ -1540,8 +1694,11 @@ pub(crate) struct WirefinApp {
     ssh_ebpf_auto_inject: bool,
     ssh_probe_enabled: bool,
     ssh_probe_mode: String,
-    ssh_probe_installing: bool,
-    ssh_probe_action_notice: Option<(bool, String)>,
+    bpf_sug_dismissed: bool,
+    bpf_sug_index: usize,
+    bpf_sug_navigated: bool,
+    swarm_host_states: HashMap<String, SwarmHostRuntime>,
+    swarm_global_notice: Option<(bool, String)>,
     active_ebpf_enabled: bool,
     active_ebpf_key_count: usize,
     active_ebpf_status: Option<String>,
@@ -1785,6 +1942,13 @@ impl WirefinApp {
             s.set_value("not port 5353", window, cx);
             s
         });
+        cx.observe(&bpf_filter_input, |this, _inp, cx| {
+            this.bpf_sug_dismissed = false;
+            this.bpf_sug_index = 0;
+            this.bpf_sug_navigated = false;
+            cx.notify();
+        })
+        .detach();
         let saved_tls_keylog = initial_settings
             .decryption
             .tls_keylog_path
@@ -2062,6 +2226,13 @@ impl WirefinApp {
         let ssh_bpf_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.field.bpf_ph"))
         });
+        cx.observe(&ssh_bpf_input, |this, _inp, cx| {
+            this.bpf_sug_dismissed = false;
+            this.bpf_sug_index = 0;
+            this.bpf_sug_navigated = false;
+            cx.notify();
+        })
+        .detach();
         let ssh_ebpf_target_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(i18n::t(ssh_lang, "ssh.ebpf.target_ph"))
         });
@@ -2346,8 +2517,11 @@ impl WirefinApp {
             ssh_ebpf_auto_inject: true,
             ssh_probe_enabled: false,
             ssh_probe_mode: "auto".to_string(),
-            ssh_probe_installing: false,
-            ssh_probe_action_notice: None,
+            bpf_sug_dismissed: false,
+            bpf_sug_index: 0,
+            bpf_sug_navigated: false,
+            swarm_host_states: HashMap::new(),
+            swarm_global_notice: None,
             active_ebpf_enabled: false,
             active_ebpf_key_count: 0,
             active_ebpf_status: None,
@@ -4518,12 +4692,126 @@ impl WirefinApp {
     /// Intercepts search-bar navigation keys (`Tab`, `Shift+Tab`, `Enter`, `Up`, `Down`,
     /// `Escape`, empty `Backspace`) BEFORE GPUI dispatches `Root::Tab` (`focus_next`) or
     /// `Input` actions, preventing focus from ever escaping unexpectedly to other controls.
+    fn handle_bpf_keystroke(
+        &mut self,
+        is_local: bool,
+        keystroke: &gpui_kit::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.alt {
+            return false;
+        }
+        let input_entity = if is_local {
+            self.bpf_filter_input.clone()
+        } else {
+            self.ssh_bpf_input.clone()
+        };
+        let raw_val = input_entity.read(cx).value().to_string();
+        let has_text = !raw_val.trim().is_empty();
+        let lang = self.app_settings.language.resolve();
+        let suggestions = if self.bpf_sug_dismissed {
+            Vec::new()
+        } else {
+            suggest_bpf_completions(&raw_val, lang)
+        };
+        let total_items = if has_text {
+            suggestions.len()
+        } else {
+            BPF_TEMPLATES.len() + suggestions.len()
+        };
+        match keystroke.key.as_str() {
+            "escape" => {
+                if !self.bpf_sug_dismissed {
+                    self.bpf_sug_dismissed = true;
+                    self.bpf_sug_navigated = false;
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            "down" => {
+                if !self.bpf_sug_dismissed && total_items > 0 {
+                    self.bpf_sug_index = (self.bpf_sug_index + 1) % total_items;
+                    self.bpf_sug_navigated = true;
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            "up" => {
+                if !self.bpf_sug_dismissed && total_items > 0 {
+                    self.bpf_sug_index = if self.bpf_sug_index == 0 {
+                        total_items - 1
+                    } else {
+                        self.bpf_sug_index - 1
+                    };
+                    self.bpf_sug_navigated = true;
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            "tab" | "enter" => {
+                let is_tab = keystroke.key.as_str() == "tab";
+                if !self.bpf_sug_dismissed
+                    && total_items > 0
+                    && (self.bpf_sug_navigated || (is_tab && has_text))
+                {
+                    let pick = self.bpf_sug_index.min(total_items - 1);
+                    let (next_val, is_template) = if !has_text {
+                        if pick < BPF_TEMPLATES.len() {
+                            (BPF_TEMPLATES[pick].expr.to_string(), true)
+                        } else {
+                            let s = &suggestions[pick - BPF_TEMPLATES.len()];
+                            (s.insert_text.clone(), s.kind == "template")
+                        }
+                    } else {
+                        let s = &suggestions[pick];
+                        (s.insert_text.clone(), s.kind == "template")
+                    };
+                    if is_local {
+                        self.bpf_filter = next_val.clone();
+                    }
+                    input_entity.update(cx, |inp, cx| {
+                        inp.set_value(next_val, window, cx);
+                    });
+                    self.bpf_sug_index = 0;
+                    self.bpf_sug_navigated = false;
+                    self.bpf_sug_dismissed = is_template;
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn handle_search_keystroke(
         &mut self,
         keystroke: &gpui_kit::Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.iface_picker_open {
+            if self
+                .ssh_bpf_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                return self.handle_bpf_keystroke(false, keystroke, window, cx);
+            }
+            if self
+                .bpf_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                return self.handle_bpf_keystroke(true, keystroke, window, cx);
+            }
+        }
         if !self
             .search_input
             .read(cx)
@@ -5880,7 +6168,7 @@ impl WirefinApp {
         self.ssh_last_jump_host_value = slot.jump_host.clone();
         self.ssh_probing = self.ssh_probing_slot_ids.contains(&slot_id);
         self.ssh_save_notice = None;
-        self.ssh_probe_action_notice = None;
+        self.bpf_sug_dismissed = true;
         self.ssh_probe_result = slot.probe_result;
         self.ssh_probe_error = slot.probe_error;
 
@@ -6266,7 +6554,6 @@ impl WirefinApp {
 
     fn invalidate_ssh_probe_state(&mut self) {
         self.ssh_probe_generation = self.ssh_probe_generation.wrapping_add(1);
-        self.ssh_probe_action_notice = None;
         if let Some(active_id) = self.active_capture_slot {
             self.ssh_probing_slot_ids.remove(&active_id);
             let next_gen = self
@@ -6404,6 +6691,14 @@ impl WirefinApp {
                                             app.node_clock_offsets
                                                 .insert(k, off_ms.saturating_mul(1_000_000));
                                         }
+                                    }
+                                    let saved_lbl = app
+                                        .remote_slots
+                                        .iter()
+                                        .find(|s| s.id == slot_id)
+                                        .and_then(|s| s.saved_label.clone());
+                                    if let Some(ref lbl) = saved_lbl {
+                                        app.record_swarm_probe_cap(lbl, probe.edge_probe.clone());
                                     }
                                     if let Some(slot) =
                                         app.remote_slots.iter_mut().find(|s| s.id == slot_id)
@@ -6545,6 +6840,13 @@ impl WirefinApp {
                                             ("status", "ok"),
                                         ],
                                     );
+                                    let probe_edge_cap = probe.edge_probe.clone();
+                                    let existing_saved_lbl = slot_id.and_then(|id| {
+                                        app.remote_slots
+                                            .iter()
+                                            .find(|s| s.id == id)
+                                            .and_then(|s| s.saved_label.clone())
+                                    });
                                     if let Some(id) = slot_id
                                         && let Some(slot) =
                                             app.remote_slots.iter_mut().find(|s| s.id == id)
@@ -6563,6 +6865,10 @@ impl WirefinApp {
                                     if save_on_success && let Some(id) = slot_id {
                                         match app.persist_remote_slot_to_disk(id) {
                                             Ok(saved_lbl) => {
+                                                app.record_swarm_probe_cap(
+                                                    &saved_lbl,
+                                                    probe_edge_cap,
+                                                );
                                                 let msg = crate::tr_fmt!(
                                                     "已测试并加密保存 {saved_lbl}",
                                                     "Tested and saved {saved_lbl} (encrypted)"
@@ -6579,6 +6885,9 @@ impl WirefinApp {
                                             }
                                         }
                                     } else if let Some(id) = slot_id {
+                                        if let Some(ref lbl) = existing_saved_lbl {
+                                            app.record_swarm_probe_cap(lbl, probe_edge_cap);
+                                        }
                                         app.persist_slot_verification_status(id, true);
                                     }
                                 }
@@ -8198,27 +8507,179 @@ impl WirefinApp {
         changed
     }
 
-    fn trigger_install_remote_edge_probe(&mut self, cx: &mut Context<Self>) {
-        if self.ssh_probe_installing {
+    fn record_swarm_probe_cap(&mut self, host_label: &str, cap: RemoteEdgeProbeCapability) {
+        let entry = self
+            .swarm_host_states
+            .entry(host_label.to_string())
+            .or_default();
+        entry.checked = true;
+        entry.capability = Some(cap);
+    }
+
+    fn effective_swarm_cap(&self, host_label: &str) -> Option<&RemoteEdgeProbeCapability> {
+        if let Some(cap) = self
+            .swarm_host_states
+            .get(host_label)
+            .and_then(|s| s.capability.as_ref())
+        {
+            return Some(cap);
+        }
+        self.remote_slots
+            .iter()
+            .find(|s| s.saved_label.as_deref() == Some(host_label))
+            .and_then(|s| s.probe_result.as_ref())
+            .map(|p| &p.edge_probe)
+    }
+
+    fn resolve_saved_ssh_spec(
+        &self,
+        host_label: &str,
+    ) -> Result<(SshTargetConfig, SshRuntimeAuth, RemotePrivilegeMode), String> {
+        if let Some(slot) = self
+            .remote_slots
+            .iter()
+            .find(|s| s.saved_label.as_deref() == Some(host_label))
+        {
+            let (cfg, auth) = slot.build_capture_spec()?;
+            return Ok((cfg.target, auth, cfg.privilege_mode));
+        }
+        let saved = self
+            .app_settings
+            .saved_ssh_hosts
+            .iter()
+            .find(|h| h.label == host_label)
+            .ok_or_else(|| format!("Saved SSH host '{host_label}' not found"))?;
+        let vault = load_all_ssh_creds();
+        let temp_slot = RemoteCaptureSlot::from_saved(0, saved, vault.get(&saved.label));
+        let (cfg, auth) = temp_slot.build_capture_spec()?;
+        Ok((cfg.target, auth, cfg.privilege_mode))
+    }
+
+    fn sync_swarm_probe_to_slots(&mut self, host_label: &str, cap: &RemoteEdgeProbeCapability) {
+        let mut active_updated = false;
+        for slot in &mut self.remote_slots {
+            if slot.saved_label.as_deref() == Some(host_label) {
+                if let Some(ref mut pr) = slot.probe_result {
+                    pr.edge_probe = cap.clone();
+                }
+                if self.active_capture_slot == Some(slot.id) {
+                    active_updated = true;
+                }
+            }
+        }
+        if active_updated && let Some(ref mut pr) = self.ssh_probe_result {
+            pr.edge_probe = cap.clone();
+        }
+    }
+
+    fn swarm_check_host(&mut self, host_label: String, cx: &mut Context<Self>) {
+        if self
+            .swarm_host_states
+            .get(&host_label)
+            .is_some_and(|s| s.busy)
+        {
             return;
         }
-        self.sync_active_remote_slot_from_inputs(cx);
-        let Some(slot_id) = self.active_capture_slot else {
-            return;
-        };
-        let Some(slot) = self.remote_slots.iter().find(|s| s.id == slot_id).cloned() else {
-            return;
-        };
-        let (cfg, auth) = match slot.build_capture_spec() {
-            Ok(pair) => pair,
+        let (target, auth, _) = match self.resolve_saved_ssh_spec(&host_label) {
+            Ok(spec) => spec,
             Err(err) => {
-                self.ssh_probe_action_notice = Some((false, err));
+                let entry = self.swarm_host_states.entry(host_label).or_default();
+                entry.notice = Some((false, err));
                 cx.notify();
                 return;
             }
         };
-        let host_label = cfg.target.effective_label();
-        let priv_mode = cfg.privilege_mode;
+        {
+            let entry = self
+                .swarm_host_states
+                .entry(host_label.clone())
+                .or_default();
+            entry.busy = true;
+            entry.notice = None;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let transport = OpenSshCliTransport::new();
+                let res = probe_remote_edge_support(&transport, &target, &auth);
+                let _ = tx.send(res);
+            });
+            let res = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err(wirefin_core::CoreError::Capture(
+                            "swarm probe check worker exited unexpectedly".to_string(),
+                        ));
+                    }
+                }
+            };
+            let _ = this.update(cx, |app, cx| {
+                let mut synced_cap = None;
+                {
+                    let entry = app.swarm_host_states.entry(host_label.clone()).or_default();
+                    entry.busy = false;
+                    match res {
+                        Ok(cap) => {
+                            entry.checked = true;
+                            entry.capability = Some(cap.clone());
+                            entry.notice = None;
+                            synced_cap = Some(cap);
+                        }
+                        Err(err) => {
+                            let (summary, _) = format_ssh_error_display(
+                                &err.to_string(),
+                                app.app_settings.language.resolve(),
+                            );
+                            entry.notice = Some((false, summary));
+                        }
+                    }
+                }
+                if let Some(cap) = synced_cap {
+                    app.sync_swarm_probe_to_slots(&host_label, &cap);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn swarm_check_all_hosts(&mut self, cx: &mut Context<Self>) {
+        let labels: Vec<String> = self
+            .app_settings
+            .saved_ssh_hosts
+            .iter()
+            .map(|h| h.label.clone())
+            .collect();
+        for label in labels {
+            self.swarm_check_host(label, cx);
+        }
+    }
+
+    fn swarm_install_host(&mut self, host_label: String, cx: &mut Context<Self>) {
+        if self
+            .swarm_host_states
+            .get(&host_label)
+            .is_some_and(|s| s.busy)
+        {
+            return;
+        }
+        let (target, auth, priv_mode) = match self.resolve_saved_ssh_spec(&host_label) {
+            Ok(spec) => spec,
+            Err(err) => {
+                let entry = self.swarm_host_states.entry(host_label).or_default();
+                entry.notice = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
         let session_tag = format!(
             "{}-{}",
             std::process::id(),
@@ -8227,14 +8688,19 @@ impl WirefinApp {
                 .map(|d| d.as_millis())
                 .unwrap_or(0)
         );
-        self.ssh_probe_installing = true;
-        self.ssh_probe_action_notice = Some((
-            true,
-            crate::i18n::tr("正在通过 SSH 安装 wirefin-probe…").to_string(),
-        ));
+        {
+            let entry = self
+                .swarm_host_states
+                .entry(host_label.clone())
+                .or_default();
+            entry.busy = true;
+            entry.notice = Some((
+                true,
+                crate::i18n::tr("正在通过 SSH 安装 wirefin-probe…").to_string(),
+            ));
+        }
         cx.notify();
 
-        let target = cfg.target;
         cx.spawn(async move |this, cx| {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -8265,7 +8731,7 @@ impl WirefinApp {
                 }
             };
             let _ = this.update(cx, |app, cx| {
-                app.ssh_probe_installing = false;
+                let mut synced_cap = None;
                 match res {
                     Ok((path, ver)) => {
                         audit_event(
@@ -8274,22 +8740,26 @@ impl WirefinApp {
                             &format!("Installed wirefin-probe ({ver}) to {path} on {host_label}"),
                             &[("host", &host_label), ("path", &path), ("version", &ver)],
                         );
-                        if let Some(s) = app.remote_slots.iter_mut().find(|s| s.id == slot_id)
-                            && let Some(ref mut pr) = s.probe_result
-                        {
-                            pr.edge_probe.remote_probe_path = Some(path.clone());
-                            pr.edge_probe.remote_probe_version = Some(ver.clone());
-                        }
-                        if app.active_capture_slot == Some(slot_id)
-                            && let Some(ref mut pr) = app.ssh_probe_result
-                        {
-                            pr.edge_probe.remote_probe_path = Some(path.clone());
-                            pr.edge_probe.remote_probe_version = Some(ver.clone());
-                        }
-                        app.ssh_probe_action_notice = Some((
+                        let entry = app.swarm_host_states.entry(host_label.clone()).or_default();
+                        entry.busy = false;
+                        entry.checked = true;
+                        let mut cap =
+                            entry
+                                .capability
+                                .clone()
+                                .unwrap_or_else(|| RemoteEdgeProbeCapability {
+                                    is_linux: true,
+                                    ..Default::default()
+                                });
+                        cap.is_linux = true;
+                        cap.remote_probe_path = Some(path.clone());
+                        cap.remote_probe_version = Some(ver.clone());
+                        entry.capability = Some(cap.clone());
+                        entry.notice = Some((
                             true,
                             crate::tr_fmt!("已安装 {ver} 至 {path}", "Installed {ver} to {path}"),
                         ));
+                        synced_cap = Some(cap);
                     }
                     Err(err) => {
                         audit_event(
@@ -8298,8 +8768,13 @@ impl WirefinApp {
                             &format!("Failed installing wirefin-probe on {host_label}: {err}"),
                             &[("host", &host_label)],
                         );
-                        app.ssh_probe_action_notice = Some((false, err.to_string()));
+                        let entry = app.swarm_host_states.entry(host_label.clone()).or_default();
+                        entry.busy = false;
+                        entry.notice = Some((false, err.to_string()));
                     }
+                }
+                if let Some(cap) = synced_cap {
+                    app.sync_swarm_probe_to_slots(&host_label, &cap);
                 }
                 cx.notify();
             });
@@ -8307,39 +8782,61 @@ impl WirefinApp {
         .detach();
     }
 
-    fn trigger_uninstall_remote_edge_probe(&mut self, cx: &mut Context<Self>) {
-        if self.ssh_probe_installing {
+    fn swarm_upgrade_all_installed(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<String> = self
+            .app_settings
+            .saved_ssh_hosts
+            .iter()
+            .filter_map(|h| {
+                let cap = self.effective_swarm_cap(&h.label)?;
+                if cap.is_linux
+                    && cap.remote_probe_path.is_some()
+                    && discover_local_edge_probe(&cap.arch, None).is_some()
+                {
+                    Some(h.label.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for label in targets {
+            self.swarm_install_host(label, cx);
+        }
+    }
+
+    fn swarm_uninstall_host(&mut self, host_label: String, cx: &mut Context<Self>) {
+        if self
+            .swarm_host_states
+            .get(&host_label)
+            .is_some_and(|s| s.busy)
+        {
             return;
         }
-        self.sync_active_remote_slot_from_inputs(cx);
-        let Some(slot_id) = self.active_capture_slot else {
-            return;
-        };
-        let Some(slot) = self.remote_slots.iter().find(|s| s.id == slot_id).cloned() else {
-            return;
-        };
-        let (cfg, auth) = match slot.build_capture_spec() {
-            Ok(pair) => pair,
+        let (target, auth, priv_mode) = match self.resolve_saved_ssh_spec(&host_label) {
+            Ok(spec) => spec,
             Err(err) => {
-                self.ssh_probe_action_notice = Some((false, err));
+                let entry = self.swarm_host_states.entry(host_label).or_default();
+                entry.notice = Some((false, err));
                 cx.notify();
                 return;
             }
         };
-        let host_label = cfg.target.effective_label();
-        let priv_mode = cfg.privilege_mode;
-        let installed_path = slot
-            .probe_result
-            .as_ref()
-            .and_then(|pr| pr.edge_probe.remote_probe_path.clone());
-        self.ssh_probe_installing = true;
-        self.ssh_probe_action_notice = Some((
-            true,
-            crate::i18n::tr("正在从远端卸载 wirefin-probe…").to_string(),
-        ));
+        let installed_path = self
+            .effective_swarm_cap(&host_label)
+            .and_then(|c| c.remote_probe_path.clone());
+        {
+            let entry = self
+                .swarm_host_states
+                .entry(host_label.clone())
+                .or_default();
+            entry.busy = true;
+            entry.notice = Some((
+                true,
+                crate::i18n::tr("正在从远端卸载 wirefin-probe…").to_string(),
+            ));
+        }
         cx.notify();
 
-        let target = cfg.target;
         cx.spawn(async move |this, cx| {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -8369,28 +8866,24 @@ impl WirefinApp {
                 }
             };
             let _ = this.update(cx, |app, cx| {
-                app.ssh_probe_installing = false;
+                let mut synced_cap = None;
                 match res {
                     Ok(()) => {
                         audit_event(
                             "probe.uninstall",
                             LogLevel::Info,
-                            &format!("Uninstalled /usr/local/bin/wirefin-probe on {host_label}"),
+                            &format!("Uninstalled wirefin-probe on {host_label}"),
                             &[("host", &host_label)],
                         );
-                        if let Some(s) = app.remote_slots.iter_mut().find(|s| s.id == slot_id)
-                            && let Some(ref mut pr) = s.probe_result
-                        {
-                            pr.edge_probe.remote_probe_path = None;
-                            pr.edge_probe.remote_probe_version = None;
+                        let entry = app.swarm_host_states.entry(host_label.clone()).or_default();
+                        entry.busy = false;
+                        entry.checked = true;
+                        if let Some(ref mut cap) = entry.capability {
+                            cap.remote_probe_path = None;
+                            cap.remote_probe_version = None;
+                            synced_cap = Some(cap.clone());
                         }
-                        if app.active_capture_slot == Some(slot_id)
-                            && let Some(ref mut pr) = app.ssh_probe_result
-                        {
-                            pr.edge_probe.remote_probe_path = None;
-                            pr.edge_probe.remote_probe_version = None;
-                        }
-                        app.ssh_probe_action_notice = Some((
+                        entry.notice = Some((
                             true,
                             crate::i18n::tr("已卸载远端 wirefin-probe").to_string(),
                         ));
@@ -8402,8 +8895,13 @@ impl WirefinApp {
                             &format!("Failed uninstalling wirefin-probe on {host_label}: {err}"),
                             &[("host", &host_label)],
                         );
-                        app.ssh_probe_action_notice = Some((false, err.to_string()));
+                        let entry = app.swarm_host_states.entry(host_label.clone()).or_default();
+                        entry.busy = false;
+                        entry.notice = Some((false, err.to_string()));
                     }
+                }
+                if let Some(cap) = synced_cap {
+                    app.sync_swarm_probe_to_slots(&host_label, &cap);
                 }
                 cx.notify();
             });
@@ -12625,6 +13123,845 @@ impl WirefinApp {
                             ),
                     ),
             )
+    }
+
+    fn render_bpf_input_with_popover(
+        &self,
+        id_prefix: &'static str,
+        input_entity: &Entity<InputState>,
+        is_local: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let lang = self.app_settings.language.resolve();
+        let focused = input_entity.read(cx).focus_handle(cx).is_focused(window);
+        let raw_val = input_entity.read(cx).value().to_string();
+        let has_text = !raw_val.trim().is_empty();
+        let suggestions = if focused && !self.bpf_sug_dismissed {
+            suggest_bpf_completions(&raw_val, lang)
+        } else {
+            Vec::new()
+        };
+        let show_empty = focused && !has_text && !self.bpf_sug_dismissed;
+        let show_typing = focused && has_text && !self.bpf_sug_dismissed && !suggestions.is_empty();
+        let show_popover = show_empty || show_typing;
+        let total_items = if show_empty {
+            BPF_TEMPLATES.len() + suggestions.len()
+        } else {
+            suggestions.len()
+        };
+        let selected_idx = if total_items == 0 {
+            0
+        } else {
+            self.bpf_sug_index.min(total_items - 1)
+        };
+
+        let mut popover_body = v_flex().w_full().gap(px(2.));
+        if show_popover {
+            if show_empty {
+                popover_body = popover_body.child(
+                    h_flex()
+                        .px(tokens::MENU_ITEM_PX)
+                        .pt(tokens::SPACE_0_5)
+                        .gap(tokens::SPACE_1)
+                        .items_center()
+                        .child(wf_icon_colored(
+                            IconName::Sparkles,
+                            tokens::ICON_XS,
+                            pal.faint,
+                        ))
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_MICRO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.faint)
+                                .child(self.t("filter.templates")),
+                        ),
+                );
+                for (ti, tpl) in BPF_TEMPLATES.iter().enumerate() {
+                    let expr_val = tpl.expr.to_string();
+                    let label_text = self.t(tpl.label_key);
+                    let desc_text = self.t(tpl.desc_key);
+                    let is_active = self.bpf_sug_navigated && selected_idx == ti;
+                    let input_clone = input_entity.clone();
+                    popover_body = popover_body.child(
+                        h_flex()
+                            .id((SharedString::from(format!("{id_prefix}-tpl")), ti))
+                            .h(tokens::MENU_ITEM_H)
+                            .px(tokens::MENU_ITEM_PX)
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .justify_between()
+                            .rounded(tokens::RADIUS_MD)
+                            .bg(if is_active {
+                                pal.primary
+                            } else {
+                                pal.transparent
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if is_local {
+                                        this.bpf_filter = expr_val.clone();
+                                    }
+                                    input_clone.update(cx, |inp, cx| {
+                                        inp.set_value(expr_val.clone(), window, cx);
+                                    });
+                                    this.bpf_sug_dismissed = true;
+                                    this.bpf_sug_navigated = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_active {
+                                                pal.primary_fg
+                                            } else {
+                                                pal.fg
+                                            })
+                                            .child(label_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(if is_active {
+                                                pal.primary_fg
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .child(desc_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(170.))
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(if is_active { pal.primary_fg } else { pal.faint })
+                                    .child(tpl.expr),
+                            ),
+                    );
+                }
+                if !suggestions.is_empty() {
+                    popover_body = popover_body.child(
+                        h_flex()
+                            .px(tokens::MENU_ITEM_PX)
+                            .pt(tokens::SPACE_1)
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.faint)
+                            .child(self.t("bpf.popover.keywords")),
+                    );
+                }
+            } else {
+                let input_clear = input_entity.clone();
+                popover_body = popover_body.child(
+                    h_flex()
+                        .px(tokens::MENU_ITEM_PX)
+                        .pt(tokens::SPACE_0_5)
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_MICRO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.faint)
+                                .child(self.t("bpf.popover.suggestions")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-clear")))
+                                .px(tokens::SPACE_1)
+                                .rounded(tokens::RADIUS_XS)
+                                .cursor_pointer()
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.muted)
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if is_local {
+                                            this.bpf_filter.clear();
+                                        }
+                                        input_clear.update(cx, |inp, cx| {
+                                            inp.set_value(String::new(), window, cx);
+                                        });
+                                        this.bpf_sug_dismissed = false;
+                                        this.bpf_sug_index = 0;
+                                        this.bpf_sug_navigated = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(self.t("bpf.popover.clear")),
+                        ),
+                );
+            }
+
+            let base_idx = if show_empty { BPF_TEMPLATES.len() } else { 0 };
+            for (idx, sug) in suggestions.iter().enumerate() {
+                let insert = sug.insert_text.clone();
+                let is_tpl = sug.kind == "template";
+                let label = sug.label.clone();
+                let desc = sug.desc;
+                let is_active = self.bpf_sug_navigated && selected_idx == base_idx + idx;
+                let kind_color = match sug.kind {
+                    "template" => pal.green,
+                    "proto" => pal.brand,
+                    "field" => pal.primary,
+                    _ => pal.amber,
+                };
+                let kind_tag = match sug.kind {
+                    "template" => "PRESET",
+                    "proto" => "PROTO",
+                    "field" => "FIELD",
+                    _ => "LOGIC",
+                };
+                let input_clone = input_entity.clone();
+                popover_body = popover_body.child(
+                    h_flex()
+                        .id((SharedString::from(format!("{id_prefix}-sug")), idx))
+                        .h(tokens::MENU_ITEM_H)
+                        .px(tokens::MENU_ITEM_PX)
+                        .gap(tokens::SPACE_2)
+                        .items_center()
+                        .justify_between()
+                        .rounded(tokens::RADIUS_MD)
+                        .bg(if is_active {
+                            pal.primary
+                        } else {
+                            pal.transparent
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.primary).text_color(pal.primary_fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if is_local {
+                                    this.bpf_filter = insert.clone();
+                                }
+                                input_clone.update(cx, |inp, cx| {
+                                    inp.set_value(insert.clone(), window, cx);
+                                });
+                                this.bpf_sug_index = 0;
+                                this.bpf_sug_navigated = false;
+                                this.bpf_sug_dismissed = is_tpl;
+                                let handle = input_clone.read(cx).focus_handle(cx);
+                                handle.focus(window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(220.))
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_active {
+                                            pal.primary_fg
+                                        } else {
+                                            kind_color
+                                        })
+                                        .child(SharedString::from(label)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(if is_active {
+                                            pal.primary_fg
+                                        } else {
+                                            pal.muted
+                                        })
+                                        .child(desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(if is_active { pal.primary_fg } else { pal.faint })
+                                .child(kind_tag),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .relative()
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    if this.bpf_sug_dismissed {
+                        this.bpf_sug_dismissed = false;
+                        this.bpf_sug_navigated = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(wf_input(input_entity))
+            .when(show_popover, |el| {
+                el.child(
+                    deferred(
+                        v_flex()
+                            .id(SharedString::from(format!("{id_prefix}-popover")))
+                            .occlude()
+                            .absolute()
+                            .top_full()
+                            .left_0()
+                            .right_0()
+                            .mt(tokens::MENU_OFFSET)
+                            .p(tokens::MENU_PADDING)
+                            .gap(tokens::SPACE_1)
+                            .rounded(tokens::RADIUS_POPOVER)
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .bg(pal.surface)
+                            .shadow_md()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h_auto()
+                                    .max_h(px(230.))
+                                    .overflow_y_scrollbar()
+                                    .id(SharedString::from(format!("{id_prefix}-popover-list")))
+                                    .child(popover_body),
+                            )
+                            .child(
+                                h_flex()
+                                    .px(tokens::MENU_ITEM_PX)
+                                    .pt(tokens::SPACE_1)
+                                    .pb(tokens::SPACE_0_5)
+                                    .border_t_1()
+                                    .border_color(pal.border)
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(pal.faint)
+                                    .child(self.t("bpf.popover.hint")),
+                            ),
+                    )
+                    .with_priority(60),
+                )
+            })
+    }
+
+    fn render_swarm_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let has_x86 = discover_local_edge_probe("x86_64", None).is_some();
+        let has_arm = discover_local_edge_probe("aarch64", None).is_some();
+        let any_busy = self.swarm_host_states.values().any(|s| s.busy);
+        let upgradeable_count = self
+            .app_settings
+            .saved_ssh_hosts
+            .iter()
+            .filter(|h| {
+                self.effective_swarm_cap(&h.label).is_some_and(|cap| {
+                    cap.is_linux
+                        && cap.remote_probe_path.is_some()
+                        && discover_local_edge_probe(&cap.arch, None).is_some()
+                })
+            })
+            .count();
+
+        let mut host_card = v_flex()
+            .w_full()
+            .rounded(tokens::RADIUS_LG)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.surface);
+
+        if self.app_settings.saved_ssh_hosts.is_empty() {
+            host_card = host_card.child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_6()
+                    .gap(tokens::SPACE_2)
+                    .items_center()
+                    .justify_center()
+                    .child(wf_icon_colored(IconName::Gauge, tokens::ICON_SM, pal.faint))
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.muted)
+                            .child(self.t("swarm.empty")),
+                    ),
+            );
+        } else {
+            for (idx, saved) in self.app_settings.saved_ssh_hosts.iter().enumerate() {
+                let label = saved.label.clone();
+                let state = self.swarm_host_states.get(&label);
+                let busy = state.is_some_and(|s| s.busy);
+                let notice = state.and_then(|s| s.notice.clone());
+                let cap = self.effective_swarm_cap(&label).cloned();
+                let is_installed = cap
+                    .as_ref()
+                    .and_then(|c| c.remote_probe_path.as_ref())
+                    .is_some();
+                let is_linux = cap.as_ref().is_none_or(|c| c.is_linux);
+                let arch = cap
+                    .as_ref()
+                    .map(|c| c.arch.clone())
+                    .filter(|a| !a.is_empty());
+                let has_local_for_arch = cap.as_ref().is_some_and(|c| {
+                    c.is_linux && discover_local_edge_probe(&c.arch, None).is_some()
+                });
+                let has_newer = cap
+                    .as_ref()
+                    .and_then(|c| c.remote_probe_version.as_deref())
+                    .is_some_and(|v| !v.contains(pkg_ver));
+
+                let (dot_col, badge_txt, bfg, bbg, bbd) = if busy {
+                    (
+                        pal.blue,
+                        self.t("swarm.status.busy"),
+                        pal.blue,
+                        pal.blue_bg,
+                        pal.blue_bd,
+                    )
+                } else if is_installed && has_newer && has_local_for_arch {
+                    (
+                        pal.primary,
+                        self.t("swarm.status.upgradable"),
+                        pal.primary,
+                        pal.primary_bg,
+                        pal.primary_bd,
+                    )
+                } else if is_installed {
+                    (
+                        pal.green,
+                        self.t("swarm.status.installed"),
+                        pal.green,
+                        pal.green_bg,
+                        pal.green_bd,
+                    )
+                } else if cap.is_some() && !is_linux {
+                    (
+                        pal.muted,
+                        self.t("swarm.status.non_linux"),
+                        pal.muted,
+                        pal.shell,
+                        pal.border,
+                    )
+                } else if cap.is_some() {
+                    (
+                        pal.amber,
+                        self.t("swarm.status.not_installed"),
+                        pal.amber,
+                        pal.amber_bg,
+                        pal.amber_bd,
+                    )
+                } else {
+                    (
+                        pal.faint,
+                        self.t("swarm.status.unchecked"),
+                        pal.muted,
+                        pal.shell,
+                        pal.border,
+                    )
+                };
+
+                let detail_line: Option<(bool, String)> = if let Some((ok, msg)) = notice {
+                    Some((ok, msg))
+                } else if let Some(ref c) = cap {
+                    if let Some(ref path) = c.remote_probe_path {
+                        let ver = c.remote_probe_version.as_deref().unwrap_or("wirefin-probe");
+                        Some((true, format!("{ver} · {path}")))
+                    } else if c.is_linux && !has_local_for_arch && !c.arch.is_empty() {
+                        Some((
+                            false,
+                            self.t("swarm.detail.missing_local")
+                                .replace("{arch}", &c.arch),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let label_check = label.clone();
+                let label_install = label.clone();
+                let label_uninstall = label.clone();
+
+                let mut actions = h_flex()
+                    .flex_shrink_0()
+                    .gap(tokens::SPACE_1_5)
+                    .items_center();
+                actions = actions.child(pill_badge(badge_txt.to_string(), bfg, bbg, bbd));
+
+                actions = actions.child(
+                    div()
+                        .id(("swarm-check-btn", idx))
+                        .px(tokens::SPACE_2)
+                        .py(tokens::SPACE_1)
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.shell)
+                        .text_size(tokens::FONT_MICRO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.fg)
+                        .whitespace_nowrap()
+                        .when(!busy, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.swarm_check_host(label_check.clone(), cx);
+                                }))
+                        })
+                        .child(self.t("swarm.btn.check")),
+                );
+
+                if has_local_for_arch {
+                    let act_lbl = if is_installed {
+                        self.t("swarm.btn.upgrade")
+                    } else {
+                        self.t("swarm.btn.install")
+                    };
+                    actions = actions.child(
+                        div()
+                            .id(("swarm-install-btn", idx))
+                            .px(tokens::SPACE_2)
+                            .py(tokens::SPACE_1)
+                            .rounded(tokens::RADIUS_SM)
+                            .border_1()
+                            .border_color(pal.primary_bd)
+                            .bg(pal.primary_bg)
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.primary)
+                            .whitespace_nowrap()
+                            .when(!busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.border_color(pal.primary))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.swarm_install_host(label_install.clone(), cx);
+                                    }))
+                            })
+                            .child(act_lbl),
+                    );
+                }
+
+                if is_installed {
+                    actions = actions.child(
+                        div()
+                            .id(("swarm-uninstall-btn", idx))
+                            .px(tokens::SPACE_2)
+                            .py(tokens::SPACE_1)
+                            .rounded(tokens::RADIUS_SM)
+                            .border_1()
+                            .border_color(pal.red_bd)
+                            .bg(pal.red_bg)
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.red)
+                            .whitespace_nowrap()
+                            .when(!busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.border_color(pal.red))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.swarm_uninstall_host(label_uninstall.clone(), cx);
+                                    }))
+                            })
+                            .child(self.t("swarm.btn.uninstall")),
+                    );
+                }
+
+                host_card = host_card.child(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .gap(tokens::SPACE_3)
+                        .items_center()
+                        .justify_between()
+                        .when(idx > 0, |el| el.border_t_1().border_color(pal.border))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_0_5)
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap(tokens::SPACE_2)
+                                        .items_center()
+                                        .child(status_dot(dot_col))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.fg)
+                                                .child(SharedString::from(label.clone())),
+                                        )
+                                        .when_some(arch, |el, a| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(pal.faint)
+                                                    .child(SharedString::from(a)),
+                                            )
+                                        }),
+                                )
+                                .when_some(detail_line, |el, (ok, msg)| {
+                                    el.child(
+                                        div()
+                                            .pl(tokens::SPACE_4)
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(if ok { pal.muted } else { pal.amber })
+                                            .whitespace_normal()
+                                            .child(SharedString::from(msg)),
+                                    )
+                                }),
+                        )
+                        .child(actions),
+                );
+            }
+        }
+
+        let manual_cmd = "install -d ~/.local/bin && curl -fSL https://github.com/wirefin-app/wirefin/releases/latest/download/wirefin-probe-linux-$(uname -m) -o ~/.local/bin/wirefin-probe && chmod 755 ~/.local/bin/wirefin-probe";
+
+        v_flex()
+            .w_full()
+            .gap(tokens::SPACE_4)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(tokens::SPACE_3)
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_PAGE_TITLE)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.fg)
+                            .child(self.t("swarm.title")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .when(!self.app_settings.saved_ssh_hosts.is_empty(), |el| {
+                                el.child(
+                                    Button::new("swarm-check-all")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label(self.t("swarm.btn.check_all"))
+                                        .disabled(any_busy)
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.swarm_check_all_hosts(cx);
+                                        })),
+                                )
+                            })
+                            .when(upgradeable_count > 0, |el| {
+                                el.child(
+                                    Button::new("swarm-upgrade-all")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Download)
+                                        .label(self.t("swarm.btn.upgrade_all"))
+                                        .disabled(any_busy)
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.swarm_upgrade_all_installed(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            // Bundled local probe availability bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap(tokens::SPACE_3)
+                    .items_center()
+                    .justify_between()
+                    .rounded(tokens::RADIUS_LG)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .child(wf_icon_colored(
+                                IconName::Gauge,
+                                tokens::ICON_SM,
+                                pal.primary,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.fg)
+                                    .child(self.t("swarm.local_bundle")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(pal.muted)
+                                    .child(SharedString::from(format!("v{pkg_ver}"))),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .child(pill_badge(
+                                format!(
+                                    "x86_64 · {}",
+                                    if has_x86 {
+                                        self.t("swarm.bundle.ready")
+                                    } else {
+                                        self.t("swarm.bundle.missing")
+                                    }
+                                ),
+                                if has_x86 { pal.green } else { pal.muted },
+                                if has_x86 { pal.green_bg } else { pal.shell },
+                                if has_x86 { pal.green_bd } else { pal.border },
+                            ))
+                            .child(pill_badge(
+                                format!(
+                                    "aarch64 · {}",
+                                    if has_arm {
+                                        self.t("swarm.bundle.ready")
+                                    } else {
+                                        self.t("swarm.bundle.missing")
+                                    }
+                                ),
+                                if has_arm { pal.green } else { pal.muted },
+                                if has_arm { pal.green_bg } else { pal.shell },
+                                if has_arm { pal.green_bd } else { pal.border },
+                            )),
+                    ),
+            )
+            // Managed SSH hosts section
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(tokens::SPACE_2)
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(SharedString::from(self.t("swarm.hosts_section").replace(
+                                "{count}",
+                                &self.app_settings.saved_ssh_hosts.len().to_string(),
+                            ))),
+                    )
+                    .child(host_card),
+            )
+            // Compact offline manual install snippet row
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap(tokens::SPACE_3)
+                    .items_center()
+                    .justify_between()
+                    .rounded(tokens::RADIUS_LG)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .child(wf_icon_colored(
+                                IconName::Terminal,
+                                tokens::ICON_SM,
+                                pal.muted,
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.fg)
+                                    .child(self.t("swarm.manual.title")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono)
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(pal.faint)
+                                    .child("~/.local/bin/wirefin-probe"),
+                            ),
+                    )
+                    .child(
+                        Button::new("swarm-copy-manual")
+                            .outline()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label(self.t("swarm.btn.copy_cmd"))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                copy_text_to_clipboard(manual_cmd, cx);
+                                this.swarm_global_notice =
+                                    Some((true, this.t("swarm.manual.copied").to_string()));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(self.swarm_global_notice.clone(), |el, (ok, msg)| {
+                el.child(
+                    div()
+                        .text_size(tokens::FONT_CAPTION)
+                        .text_color(if ok { pal.green } else { pal.red })
+                        .child(SharedString::from(msg)),
+                )
+            })
     }
 
     fn render_shortcuts_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -23194,6 +24531,9 @@ impl WirefinApp {
             "mcp" => {
                 content = content.child(self.render_mcp_page(cx));
             }
+            "swarm" => {
+                content = content.child(self.render_swarm_page(cx));
+            }
             "shortcuts" => {
                 content = content.child(self.render_shortcuts_page(cx));
             }
@@ -24371,6 +25711,13 @@ impl WirefinApp {
                                         self.settings_tab == "mcp",
                                         cx,
                                     ))
+                                    .child(nav_item(
+                                        "swarm",
+                                        IconName::Gauge,
+                                        self.t("settings.tab.swarm"),
+                                        self.settings_tab == "swarm",
+                                        cx,
+                                    ))
                                     .child({
                                         let sec_active = self.settings_tab == "security";
                                         h_flex()
@@ -24502,7 +25849,7 @@ impl WirefinApp {
             )
     }
 
-    fn render_iface_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_iface_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let border = pal.border;
@@ -25491,74 +26838,19 @@ impl WirefinApp {
                             ),
                         ),
                 )
-                // Row 3: Remote BPF filter + compact low-bandwidth presets
-                .child({
-                    let current_bpf = self.ssh_bpf_input.read(cx).value().trim().to_string();
-                    let presets: [(&'static str, &'static str, &'static str); 4] = [
-                        (
-                            "ssh-bpf-ctrl",
-                            self.t("ssh.bpf_preset.ctrl"),
-                            "tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0",
-                        ),
-                        ("ssh-bpf-small", self.t("ssh.bpf_preset.small"), "less 256"),
-                        (
-                            "ssh-bpf-http",
-                            self.t("ssh.bpf_preset.http"),
-                            "tcp port 80 or 443 or 8080 or 8443",
-                        ),
-                        (
-                            "ssh-bpf-db",
-                            self.t("ssh.bpf_preset.db"),
-                            "tcp port 3306 or 5432 or 6379 or 9092",
-                        ),
-                    ];
-                    let mut preset_row = h_flex().gap(tokens::SPACE_1).items_center();
-                    for (id, label, expr) in presets {
-                        let active = current_bpf == expr;
-                        let expr_owned = expr.to_string();
-                        preset_row = preset_row.child(
-                            div()
-                                .id(id)
-                                .px(tokens::SPACE_1_5)
-                                .py(tokens::SPACE_0_5)
-                                .rounded(tokens::RADIUS_SM)
-                                .border_1()
-                                .border_color(if active { pal.primary_bd } else { pal.border })
-                                .bg(if active { pal.primary_bg } else { pal.shell })
-                                .text_size(tokens::FONT_MICRO)
-                                .text_color(if active { pal.primary } else { pal.muted })
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .hover(|s| s.border_color(pal.primary_bd).text_color(pal.primary))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let next = if this.ssh_bpf_input.read(cx).value().trim()
-                                        == expr_owned.as_str()
-                                    {
-                                        String::new()
-                                    } else {
-                                        expr_owned.clone()
-                                    };
-                                    this.ssh_bpf_input.update(cx, |inp, cx| {
-                                        inp.set_value(next, window, cx);
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(label),
-                        );
-                    }
+                // Row 3: Remote BPF filter (focus-popover autocomplete matching workspace display filter)
+                .child(
                     v_flex()
                         .gap_1()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
-                                .gap(tokens::SPACE_2)
-                                .child(field_lbl(self.t("ssh.field.bpf")))
-                                .child(preset_row),
-                        )
-                        .child(wf_input(&self.ssh_bpf_input))
-                })
+                        .child(field_lbl(self.t("ssh.field.bpf")))
+                        .child(self.render_bpf_input_with_popover(
+                            "ssh-bpf",
+                            &self.ssh_bpf_input,
+                            false,
+                            window,
+                            cx,
+                        )),
+                )
                 // Row 4: Apple Settings-style collapsible switches (Private Key / Passwords / Jump Host / eBPF)
                 .child(
                     v_flex()
@@ -26121,14 +27413,15 @@ impl WirefinApp {
                         })
                         // Divider
                         .child(div().w_full().h(px(1.)).bg(border))
-                        // Switch 5: Edge Probe (KB/s compressed flow deltas + on-demand raw pull)
+                        // Switch 5: Swarm Mode (Edge Probe) — slim toggle + ring mode only;
+                        // probe fleet install/upgrade/uninstall lives in Settings → Swarm Mode.
                         .child({
                             let probe_tip = self.t("ssh.probe.tip");
                             let probe_mode = self.ssh_probe_mode.clone();
-                            let busy = self.ssh_probe_installing;
-                            let probe_action_notice = self.ssh_probe_action_notice.clone();
-                            let edge_cap =
-                                self.ssh_probe_result.as_ref().map(|r| r.edge_probe.clone());
+                            let non_linux = self
+                                .ssh_probe_result
+                                .as_ref()
+                                .is_some_and(|r| !r.edge_probe.is_linux);
                             v_flex()
                                 .px_3()
                                 .py_2()
@@ -26189,73 +27482,6 @@ impl WirefinApp {
                                         ),
                                 )
                                 .when(self.ssh_probe_enabled, |el| {
-                                    let (status_ok, status_text, can_install, is_installed) =
-                                        match edge_cap.as_ref() {
-                                            None => (
-                                                false,
-                                                self.t("ssh.probe.status.unprobed").to_string(),
-                                                false,
-                                                false,
-                                            ),
-                                            Some(cap) if !cap.is_linux => (
-                                                false,
-                                                self.t("ssh.probe.status.non_linux").to_string(),
-                                                false,
-                                                false,
-                                            ),
-                                            Some(cap) => {
-                                                let has_local =
-                                                    discover_local_edge_probe(&cap.arch, None)
-                                                        .is_some();
-                                                if let Some(ref path) = cap.remote_probe_path {
-                                                    let ver = cap
-                                                        .remote_probe_version
-                                                        .as_deref()
-                                                        .unwrap_or(path.as_str());
-                                                    (
-                                                        true,
-                                                        self.t("ssh.probe.status.installed")
-                                                            .replace("{ver}", ver),
-                                                        has_local,
-                                                        true,
-                                                    )
-                                                } else if cap.shm_writable && has_local {
-                                                    (
-                                                        true,
-                                                        self.t("ssh.probe.status.ready_shm")
-                                                            .replace("{arch}", &cap.arch),
-                                                        true,
-                                                        false,
-                                                    )
-                                                } else if !cap.shm_writable && has_local {
-                                                    (
-                                                        false,
-                                                        self.t("ssh.probe.status.shm_ro")
-                                                            .to_string(),
-                                                        true,
-                                                        false,
-                                                    )
-                                                } else {
-                                                    (
-                                                        false,
-                                                        self.t("ssh.probe.status.missing")
-                                                            .replace("{arch}", &cap.arch),
-                                                        false,
-                                                        false,
-                                                    )
-                                                }
-                                            }
-                                        };
-                                    let (sfg, sbg, sbd, sicon) = if status_ok {
-                                        (pal.green, pal.green_bg, pal.green_bd, IconName::Check)
-                                    } else {
-                                        (
-                                            pal.amber,
-                                            pal.amber_bg,
-                                            pal.amber_bd,
-                                            IconName::CircleAlert,
-                                        )
-                                    };
                                     el.child(
                                         h_flex()
                                             .gap(tokens::SPACE_2)
@@ -26318,133 +27544,12 @@ impl WirefinApp {
                                                     ),
                                             ),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(tokens::SPACE_2)
-                                            .px(tokens::SPACE_2)
-                                            .py(tokens::SPACE_1)
-                                            .rounded(tokens::RADIUS_SM)
-                                            .border_1()
-                                            .border_color(sbd)
-                                            .bg(sbg)
-                                            .child(
-                                                h_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .items_center()
-                                                    .gap(tokens::SPACE_1_5)
-                                                    .child(wf_icon_colored(
-                                                        sicon,
-                                                        tokens::ICON_XS,
-                                                        sfg,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .whitespace_normal()
-                                                            .text_size(tokens::FONT_CAPTION)
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(sfg)
-                                                            .child(SharedString::from(status_text)),
-                                                    ),
-                                            )
-                                            .when(can_install || is_installed, |row| {
-                                                let mut acts = h_flex()
-                                                    .flex_shrink_0()
-                                                    .gap(tokens::SPACE_1)
-                                                    .items_center();
-                                                if can_install {
-                                                    let lbl = if busy {
-                                                        self.t("ssh.probe.btn.busy")
-                                                    } else if is_installed {
-                                                        self.t("ssh.probe.btn.upgrade")
-                                                    } else {
-                                                        self.t("ssh.probe.btn.install")
-                                                    };
-                                                    acts = acts.child(
-                                                        div()
-                                                            .id("ssh-probe-install-btn")
-                                                            .px(tokens::SPACE_2)
-                                                            .py(tokens::SPACE_0_5)
-                                                            .rounded(tokens::RADIUS_SM)
-                                                            .border_1()
-                                                            .border_color(pal.primary_bd)
-                                                            .bg(pal.primary_bg)
-                                                            .text_size(tokens::FONT_MICRO)
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(pal.primary)
-                                                            .whitespace_nowrap()
-                                                            .when(!busy, |b| {
-                                                                b.cursor_pointer()
-                                                                    .hover(|s| {
-                                                                        s.border_color(pal.primary)
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.trigger_install_remote_edge_probe(cx);
-                                                                        },
-                                                                    ))
-                                                            })
-                                                            .child(lbl),
-                                                    );
-                                                }
-                                                if is_installed {
-                                                    acts = acts.child(
-                                                        div()
-                                                            .id("ssh-probe-uninstall-btn")
-                                                            .px(tokens::SPACE_2)
-                                                            .py(tokens::SPACE_0_5)
-                                                            .rounded(tokens::RADIUS_SM)
-                                                            .border_1()
-                                                            .border_color(pal.red_bd)
-                                                            .bg(pal.red_bg)
-                                                            .text_size(tokens::FONT_MICRO)
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(pal.red)
-                                                            .whitespace_nowrap()
-                                                            .when(!busy, |b| {
-                                                                b.cursor_pointer()
-                                                                    .hover(|s| {
-                                                                        s.border_color(pal.red)
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, _, cx| {
-                                                                            this.trigger_uninstall_remote_edge_probe(cx);
-                                                                        },
-                                                                    ))
-                                                            })
-                                                            .child(self.t(
-                                                                "ssh.probe.btn.uninstall",
-                                                            )),
-                                                    );
-                                                }
-                                                row.child(acts)
-                                            }),
-                                    )
-                                    .when_some(probe_action_notice, |col, (ok_flag, msg)| {
-                                        let (nfg, nbg, nbd) = if ok_flag {
-                                            (pal.blue, pal.blue_bg, pal.blue_bd)
-                                        } else {
-                                            (pal.red, pal.red_bg, pal.red_bd)
-                                        };
+                                    .when(non_linux, |col| {
                                         col.child(
                                             div()
-                                                .w_full()
-                                                .px(tokens::SPACE_2)
-                                                .py(tokens::SPACE_1)
-                                                .rounded(tokens::RADIUS_SM)
-                                                .border_1()
-                                                .border_color(nbd)
-                                                .bg(nbg)
                                                 .text_size(tokens::FONT_MICRO)
-                                                .text_color(nfg)
-                                                .whitespace_normal()
-                                                .child(SharedString::from(msg)),
+                                                .text_color(pal.amber)
+                                                .child(self.t("ssh.probe.status.non_linux")),
                                         )
                                     })
                                 })
@@ -26648,6 +27753,14 @@ impl WirefinApp {
                                         if ebpf_ok { pal.green } else { pal.amber },
                                         if ebpf_ok { pal.green_bg } else { pal.amber_bg },
                                         if ebpf_ok { pal.green_bd } else { pal.amber_bd },
+                                    ))
+                                })
+                                .when(probe.edge_probe.remote_probe_path.is_some(), |el| {
+                                    el.child(pill_badge(
+                                        "Probe".to_string(),
+                                        pal.green,
+                                        pal.green_bg,
+                                        pal.green_bd,
                                     ))
                                 }),
                         ),
@@ -26965,45 +28078,13 @@ impl WirefinApp {
                                 "BPF 捕获过滤器（libpcap 语法，开始抓包时生效）",
                             )),
                     )
-                    .child(wf_input(&self.bpf_filter_input))
-                    .child(
-                        h_flex().gap_1().flex_wrap().children(
-                            [
-                                (crate::i18n::tr("默认"), "not port 5353"),
-                                ("HTTP/S", "tcp port 80 or tcp port 443"),
-                                (crate::i18n::tr("仅 TCP"), "tcp"),
-                                (crate::i18n::tr("仅 DNS"), "port 53"),
-                                ("SIP", "port 5060 or port 5061"),
-                                (crate::i18n::tr("清空"), ""),
-                            ]
-                            .into_iter()
-                            .map(|(lbl, expr)| {
-                                div()
-                                    .id(SharedString::from(format!("bpf-preset-{lbl}")))
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(tokens::RADIUS_SM)
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_size(tokens::FONT_MICRO)
-                                    .text_color(muted)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.bpf_filter = expr.to_string();
-                                            this.bpf_filter_input.update(cx, |inp, cx| {
-                                                inp.set_value(expr, window, cx);
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(lbl)
-                            }),
-                        ),
-                    ),
+                    .child(self.render_bpf_input_with_popover(
+                        "local-bpf",
+                        &self.bpf_filter_input,
+                        true,
+                        window,
+                        cx,
+                    )),
             )
             .child(local_iface_list);
 
@@ -32327,7 +33408,7 @@ impl Render for WirefinApp {
                 this.child(self.render_menu_overlay(menu_id, window, cx))
             })
             .when(self.iface_picker_open, |this| {
-                this.child(self.render_iface_picker(cx))
+                this.child(self.render_iface_picker(window, cx))
             })
             .when(self.settings_open, |this| {
                 this.child(self.render_settings(cx))
@@ -33530,5 +34611,21 @@ mod tests {
             .is_none()
         );
         assert!(classify_field_anomaly("DNS", "Status", "DNS Timeout", Direction::Error).is_some());
+    }
+
+    #[test]
+    fn bpf_suggestions_match_templates_and_keywords() {
+        let starter = suggest_bpf_completions("", UiLang::ZhCn);
+        assert!(starter.iter().any(|s| s.label == "tcp"));
+        assert!(starter.iter().any(|s| s.label == "port"));
+
+        let kw = suggest_bpf_completions("tcp and p", UiLang::EnUs);
+        assert!(kw.iter().any(|s| s.insert_text == "tcp and port "));
+
+        let tpl = suggest_bpf_completions("3306", UiLang::ZhCn);
+        assert!(
+            tpl.iter()
+                .any(|s| s.kind == "template" && s.insert_text.contains("3306"))
+        );
     }
 }
