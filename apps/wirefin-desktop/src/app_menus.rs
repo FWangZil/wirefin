@@ -42,6 +42,7 @@ actions!(
         OpenTcpTrend,
         OpenTlsKeylog,
         OpenMcpSettings,
+        OpenSwarmSettings,
         OpenSettings,
         OpenShortcuts,
         OpenCheckUpdate,
@@ -168,6 +169,10 @@ pub fn bind_app_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-m", OpenMcpSettings, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-p", OpenSwarmSettings, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-p", OpenSwarmSettings, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-/", OpenShortcuts, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-/", OpenShortcuts, Some(ROOT_CONTEXT)),
@@ -290,6 +295,7 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
         )
         .checked(state.has_sslkeylog),
         MenuItem::action(t("menu.tools.mcp"), OpenMcpSettings),
+        MenuItem::action(t("menu.tools.swarm"), OpenSwarmSettings),
     ]);
 
     let help_menu = Menu::new(t("menu.help")).items([
@@ -373,5 +379,14 @@ mod tests {
                 ("Export Filtered Flows (.pcapng)…", true),
             ]
         );
+
+        let tools = &menus[3];
+        let swarm_item = tools.items.iter().find_map(|item| match item {
+            MenuItem::Action { name, disabled, .. } if name.as_ref() == "Swarm Mode…" => {
+                Some(*disabled)
+            }
+            _ => None,
+        });
+        assert_eq!(swarm_item, Some(false));
     }
 }

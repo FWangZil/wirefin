@@ -34,6 +34,7 @@
   "menu.tools.tlcp_key": "Flow Decryption Key (TLCP)…",
   "menu.tools.tlcp_key_loaded": "Flow Decryption Key (TLCP) ✓",
   "menu.tools.mcp": "MCP Server…",
+  "menu.tools.swarm": "Swarm Mode…",
   "menu.help.shortcuts": "Keyboard Shortcuts",
   "menu.help.check_update": "Check for Updates…",
   "menu.help.about": "About Wirefin",

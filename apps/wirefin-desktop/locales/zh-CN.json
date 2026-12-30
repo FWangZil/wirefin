@@ -34,6 +34,7 @@
   "menu.tools.tlcp_key": "配置此流解密密钥 (TLCP)…",
   "menu.tools.tlcp_key_loaded": "此流解密密钥 (TLCP) ✓",
   "menu.tools.mcp": "MCP 服务配置…",
+  "menu.tools.swarm": "蜂群模式管理…",
   "menu.help.shortcuts": "快捷键一览",
   "menu.help.check_update": "检查更新…",
   "menu.help.about": "关于 Wirefin",

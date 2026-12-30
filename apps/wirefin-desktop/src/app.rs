@@ -80,9 +80,9 @@ use crate::app_menus::{
     AppMenuState, AppendCaptureFile, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
     ExportFilteredFlows, FocusSearch, OpenAbout, OpenCaptureFile, OpenCheckUpdate, OpenExpertInfo,
     OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenRemoteSshCapture, OpenSettings,
-    OpenShortcuts, OpenStats, OpenTcpTrend, OpenTlsKeylog, OpenTopology, OpenTraceWaterfall,
-    ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages, ToggleLiveCapture,
-    TogglePinSelected, ToggleTheme, sync_app_menus,
+    OpenShortcuts, OpenStats, OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog, OpenTopology,
+    OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages,
+    ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::brand::{brand_icon, brand_lockup};
 use crate::display_filter::{
@@ -10401,6 +10401,16 @@ impl WirefinApp {
         self.open_settings(window, cx);
     }
 
+    fn on_open_swarm_settings(
+        &mut self,
+        _: &OpenSwarmSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_tab = "swarm";
+        self.open_settings(window, cx);
+    }
+
     fn on_open_shortcuts(
         &mut self,
         _: &OpenShortcuts,
@@ -14076,9 +14086,9 @@ impl WirefinApp {
         );
 
         #[cfg(target_os = "macos")]
-        let (k_append, k_topo) = ("⌘⇧O", "⌘⇧N");
+        let (k_append, k_topo, k_swarm) = ("⌘⇧O", "⌘⇧N", "⌘⇧P");
         #[cfg(not(target_os = "macos"))]
-        let (k_append, k_topo) = ("Ctrl+Shift+O", "Ctrl+Shift+N");
+        let (k_append, k_topo, k_swarm) = ("Ctrl+Shift+O", "Ctrl+Shift+N", "Ctrl+Shift+P");
 
         let group_card = |title: &'static str, rows: Vec<(&'static str, &'static str)>| {
             let mut card = v_flex()
@@ -14148,6 +14158,7 @@ impl WirefinApp {
                     (k_trend, crate::i18n::tr("TCP 趋势图")),
                     (k_keys, crate::i18n::tr("导入解密密钥 (TLS / TLCP)")),
                     (k_mcp, crate::i18n::tr("MCP 服务设置")),
+                    (k_swarm, crate::i18n::tr("蜂群模式管理")),
                 ],
             ))
             .child(group_card(
@@ -33495,6 +33506,7 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_open_remote_ssh_capture))
             .on_action(cx.listener(Self::on_open_tls_keylog))
             .on_action(cx.listener(Self::on_open_mcp_settings))
+            .on_action(cx.listener(Self::on_open_swarm_settings))
             .on_action(cx.listener(Self::on_open_shortcuts))
             .on_action(cx.listener(Self::on_open_check_update))
             .on_action(cx.listener(Self::on_open_about))
