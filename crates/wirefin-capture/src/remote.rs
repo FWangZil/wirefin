@@ -459,7 +459,7 @@ pub fn build_remote_probe_command() -> String {
         "WF_MS=$(date +%s%3N 2>/dev/null); case \"$WF_MS\" in *[!0-9]*|\"\") WF_MS=\"$(date +%s 2>/dev/null)000\" ;; esac; printf 'WF_EPOCH_MS:%s\\n' \"$WF_MS\"",
         "printf 'WF_OS:%s %s\\n' \"$(uname -s 2>/dev/null)\" \"$(uname -r 2>/dev/null)\"",
         "printf 'WF_ARCH:%s\\n' \"$(uname -m 2>/dev/null)\"",
-        "if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'WF_SHM:yes\\n'; else printf 'WF_SHM:no\\n'; fi",
+        "if [ -d /dev/shm ] && [ -w /dev/shm ]; then if grep -qsE '^[^ ]+ /dev/shm [^ ]+ ([^ ]*,)?noexec(,| |$)' /proc/mounts 2>/dev/null; then printf 'WF_SHM:noexec\\n'; else printf 'WF_SHM:yes\\n'; fi; else printf 'WF_SHM:no\\n'; fi",
         "WF_EP=$(command -v wirefin-probe 2>/dev/null || true); [ -z \"$WF_EP\" ] && [ -x /usr/local/bin/wirefin-probe ] && WF_EP=/usr/local/bin/wirefin-probe; [ -z \"$WF_EP\" ] && [ -n \"$HOME\" ] && [ -x \"$HOME/.local/bin/wirefin-probe\" ] && WF_EP=\"$HOME/.local/bin/wirefin-probe\"; printf 'WF_EDGE_PROBE:%s\\n' \"$WF_EP\"; if [ -n \"$WF_EP\" ]; then WF_EPV=$(\"$WF_EP\" --version 2>/dev/null | head -n 1 || true); printf 'WF_EDGE_PROBE_VER:%s\\n' \"$WF_EPV\"; fi",
         #[cfg(feature = "ebpf-remote")]
         "printf 'WF_KERNEL:%s\\n' \"$(uname -r 2>/dev/null)\"",
@@ -488,6 +488,7 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
     let mut os_hint = String::new();
     let mut arch = String::new();
     let mut shm_writable = false;
+    let mut shm_executable = false;
     let mut remote_edge_probe: Option<String> = None;
     let mut remote_edge_probe_ver: Option<String> = None;
     #[cfg(feature = "ebpf-remote")]
@@ -558,7 +559,17 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
         } else if let Some(val) = trimmed.strip_prefix("WF_ARCH:") {
             arch = val.trim().to_string();
         } else if let Some(val) = trimmed.strip_prefix("WF_SHM:") {
-            shm_writable = val.trim().eq_ignore_ascii_case("yes");
+            let v = val.trim();
+            if v.eq_ignore_ascii_case("yes") {
+                shm_writable = true;
+                shm_executable = true;
+            } else if v.eq_ignore_ascii_case("noexec") {
+                shm_writable = true;
+                shm_executable = false;
+            } else {
+                shm_writable = false;
+                shm_executable = false;
+            }
         } else if let Some(val) = trimmed.strip_prefix("WF_EDGE_PROBE:") {
             let v = val.trim();
             remote_edge_probe = (!v.is_empty()).then(|| v.to_string());
@@ -787,6 +798,7 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
         remote_probe_path: remote_edge_probe,
         remote_probe_version: remote_edge_probe_ver,
         shm_writable,
+        shm_executable,
     };
 
     #[cfg(feature = "ebpf-remote")]

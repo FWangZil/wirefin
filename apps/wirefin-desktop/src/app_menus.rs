@@ -25,6 +25,7 @@ actions!(
         ExportCurrentFlow,
         ExportFilteredFlows,
         ToggleLiveCapture,
+        ResumeLastCapture,
         OpenInterfacePicker,
         OpenRemoteSshCapture,
         ToggleTheme,
@@ -100,6 +101,10 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-r", ResumeLastCapture, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-r", ResumeLastCapture, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -191,6 +196,7 @@ pub fn bind_app_keys(cx: &mut App) {
 pub struct AppMenuState {
     pub lang: UiLang,
     pub capture_running: bool,
+    pub has_last_capture: bool,
     pub has_flows: bool,
     pub has_filtered_flows: bool,
     pub has_selected_flow: bool,
@@ -204,6 +210,7 @@ impl AppMenuState {
         Self {
             lang,
             capture_running: false,
+            has_last_capture: false,
             has_flows: false,
             has_filtered_flows: false,
             has_selected_flow: false,
@@ -249,6 +256,8 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
             },
             ToggleLiveCapture,
         ),
+        MenuItem::action(t("menu.capture.resume"), ResumeLastCapture)
+            .disabled(state.capture_running || !state.has_last_capture),
         MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
         MenuItem::action(t("menu.file.remote_ssh"), OpenRemoteSshCapture),
         MenuItem::separator(),
@@ -388,5 +397,29 @@ mod tests {
             _ => None,
         });
         assert_eq!(swarm_item, Some(false));
+    }
+
+    #[test]
+    fn resume_last_capture_menu_tracks_running_and_history_state() {
+        let resume_disabled = |state: AppMenuState| {
+            let menus = build_shared_menus(state, false);
+            menus[1].items.iter().find_map(|item| match item {
+                MenuItem::Action { name, disabled, .. }
+                    if name.as_ref() == "Resume Last Capture" =>
+                {
+                    Some(*disabled)
+                }
+                _ => None,
+            })
+        };
+
+        let mut st = AppMenuState::initial(UiLang::EnUs);
+        assert_eq!(resume_disabled(st), Some(true));
+
+        st.has_last_capture = true;
+        assert_eq!(resume_disabled(st), Some(false));
+
+        st.capture_running = true;
+        assert_eq!(resume_disabled(st), Some(true));
     }
 }

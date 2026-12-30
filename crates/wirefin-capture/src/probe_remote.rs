@@ -88,6 +88,8 @@ pub struct RemoteEdgeProbeCapability {
     pub remote_probe_path: Option<String>,
     pub remote_probe_version: Option<String>,
     pub shm_writable: bool,
+    /// `true` when `/dev/shm` is writable and not mounted `noexec`.
+    pub shm_executable: bool,
 }
 
 /// Active launched edge-probe SSH duplex session.
@@ -185,7 +187,9 @@ if [ -z \"$WF_PB\" ] && [ -x /usr/local/bin/wirefin-probe ]; then WF_PB=/usr/loc
 if [ -z \"$WF_PB\" ] && [ -n \"$HOME\" ] && [ -x \"$HOME/.local/bin/wirefin-probe\" ]; then WF_PB=\"$HOME/.local/bin/wirefin-probe\"; fi; \
 printf 'PROBE=%s\\n' \"$WF_PB\"; \
 if [ -n \"$WF_PB\" ]; then printf 'VER=%s\\n' \"$(\"$WF_PB\" --version 2>/dev/null | head -n 1 || true)\"; fi; \
-if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'SHM=1\\n'; else printf 'SHM=0\\n'; fi";
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then \
+if grep -qsE '^[^ ]+ /dev/shm [^ ]+ ([^ ]*,)?noexec(,| |$)' /proc/mounts 2>/dev/null; then printf 'SHM=noexec\\n'; else printf 'SHM=1\\n'; fi; \
+else printf 'SHM=0\\n'; fi";
     let (code, stdout, stderr) = transport.exec_once(target, auth, cmd, Duration::from_secs(10))?;
     if code != 0 {
         return Err(CoreError::Capture(format!(
@@ -214,7 +218,20 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'SHM=1\\n'; else printf 'SHM=
                 cap.remote_probe_version = Some(trimmed.to_string());
             }
         } else if let Some(val) = line.strip_prefix("SHM=") {
-            cap.shm_writable = val.trim() == "1";
+            match val.trim() {
+                "1" => {
+                    cap.shm_writable = true;
+                    cap.shm_executable = true;
+                }
+                "noexec" => {
+                    cap.shm_writable = true;
+                    cap.shm_executable = false;
+                }
+                _ => {
+                    cap.shm_writable = false;
+                    cap.shm_executable = false;
+                }
+            }
         }
     }
     Ok(cap)
@@ -888,6 +905,29 @@ pub fn start_remote_edge_probe_duplex(
     node_label: &str,
     session_tag: &str,
 ) -> Result<LaunchedEdgeProbeSession, CoreError> {
+    start_remote_edge_probe_duplex_with_stage(
+        transport,
+        config,
+        probe_cfg,
+        auth,
+        node_label,
+        session_tag,
+        &mut |_| {},
+    )
+}
+
+/// Same as [`start_remote_edge_probe_duplex`], notifying `on_stage` at each startup milestone
+/// (`"probe:checking"`, `"probe:uploading"`, `"probe:starting"`).
+pub fn start_remote_edge_probe_duplex_with_stage(
+    transport: &dyn RemoteExecTransport,
+    config: &RemoteCaptureConfig,
+    probe_cfg: &RemoteEdgeProbeConfig,
+    auth: &SshRuntimeAuth,
+    node_label: &str,
+    session_tag: &str,
+    on_stage: &mut dyn FnMut(&str),
+) -> Result<LaunchedEdgeProbeSession, CoreError> {
+    on_stage("probe:checking");
     let cap = probe_remote_edge_support(transport, &config.target, auth)?;
     if !cap.is_linux {
         return Err(CoreError::Capture(
@@ -905,7 +945,12 @@ pub fn start_remote_edge_probe_duplex(
         }
         if !cap.shm_writable {
             return Err(CoreError::Capture(
-                "remote wirefin-probe not found and /dev/shm is not writable".to_string(),
+                "remote wirefin-probe not found and /dev/shm is not writable; install via Tools -> Swarm Mode (Cmd/Ctrl+Shift+P)".to_string(),
+            ));
+        }
+        if !cap.shm_executable {
+            return Err(CoreError::Capture(
+                "remote /dev/shm is mounted noexec (cannot run temporary probe); install wirefin-probe via Tools -> Swarm Mode (Cmd/Ctrl+Shift+P)".to_string(),
             ));
         }
         let local_bin =
@@ -916,11 +961,13 @@ pub fn start_remote_edge_probe_duplex(
                         cap.arch
                     ))
                 })?;
+        on_stage("probe:uploading");
         let uploaded =
             upload_edge_probe_to_shm(transport, &config.target, auth, &local_bin, session_tag)?;
         (uploaded, true)
     };
 
+    on_stage("probe:starting");
     let has_sudo_pw = auth.sudo_password.is_some();
     let cmd = build_remote_edge_probe_command(
         config,
@@ -1172,5 +1219,72 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn probe_noexec_shm_fails_fast_with_actionable_error() {
+        struct NoexecShmTransport;
+
+        impl RemoteExecTransport for NoexecShmTransport {
+            fn exec_once(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                _remote_command: &str,
+                _timeout: Duration,
+            ) -> Result<(i32, String, String), CoreError> {
+                Ok((
+                    0,
+                    "OS=Linux\nARCH=x86_64\nPROBE=\nSHM=noexec\n".to_string(),
+                    String::new(),
+                ))
+            }
+
+            fn spawn_capture_stream(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                _remote_command: &str,
+                _initial_stdin: Option<String>,
+            ) -> Result<crate::remote::RemoteCaptureStream, CoreError> {
+                Err(CoreError::Capture("unused".into()))
+            }
+        }
+
+        let target = SshTargetConfig {
+            host: "10.0.0.99".into(),
+            ..Default::default()
+        };
+        let auth = SshRuntimeAuth::default();
+        let cap = probe_remote_edge_support(&NoexecShmTransport, &target, &auth).unwrap();
+        assert!(cap.is_linux);
+        assert!(cap.shm_writable);
+        assert!(!cap.shm_executable);
+
+        let cfg = RemoteCaptureConfig {
+            target,
+            iface: "any".into(),
+            ..Default::default()
+        };
+        let pcfg = RemoteEdgeProbeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut stages = Vec::new();
+        let err = start_remote_edge_probe_duplex_with_stage(
+            &NoexecShmTransport,
+            &cfg,
+            &pcfg,
+            &auth,
+            "node-1",
+            "sess-1",
+            &mut |s| stages.push(s.to_string()),
+        )
+        .err()
+        .expect("should fail fast when /dev/shm is mounted noexec");
+        assert_eq!(stages, vec!["probe:checking"]);
+        let msg = err.to_string();
+        assert!(msg.contains("noexec"), "unexpected error: {msg}");
+        assert!(msg.contains("Swarm Mode"), "unexpected error: {msg}");
     }
 }

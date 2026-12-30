@@ -25,6 +25,7 @@
   "需要 BPF/Npcap 权限才能实时抓包": "BPF/Npcap permission is required for live capture",
   "当前平台暂未接入实时抓包后端": "Live capture backend is not available on this platform",
   "实时抓包已停止（0 个报文）": "Live capture stopped (0 packets)",
+  "恢复上次通道抓包": "Resume Last Capture",
   "当前会话没有可导出的报文": "No packets to export in the current flow",
   "当前筛选结果为空，无法导出": "Filtered result is empty; nothing to export",
   "当前筛选结果没有可导出的报文": "No packets to export in the filtered result",

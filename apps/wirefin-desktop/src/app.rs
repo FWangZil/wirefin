@@ -52,7 +52,7 @@ use wirefin_capture::{
     RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
     check_capture_permission, default_interfaces, discover_local_ebpf_probe,
     discover_local_edge_probe, install_remote_edge_probe, parse_remote_iface_list,
-    probe_remote_edge_support, probe_remote_host, start_remote_edge_probe_duplex,
+    probe_remote_edge_support, probe_remote_host, start_remote_edge_probe_duplex_with_stage,
     uninstall_remote_edge_probe,
 };
 use wirefin_core::{
@@ -81,8 +81,8 @@ use crate::app_menus::{
     ExportFilteredFlows, FocusSearch, OpenAbout, OpenCaptureFile, OpenCheckUpdate, OpenExpertInfo,
     OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenRemoteSshCapture, OpenSettings,
     OpenShortcuts, OpenStats, OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog, OpenTopology,
-    OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages,
-    ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
+    OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ResumeLastCapture, ToggleAi, ToggleAiFloating,
+    ToggleAllStages, ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::brand::{brand_icon, brand_lockup};
 use crate::display_filter::{
@@ -1354,6 +1354,21 @@ struct LiveNodeWorker {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Clone)]
+enum LastCaptureResume {
+    Local {
+        iface: String,
+        bpf: String,
+    },
+    RemoteSingle {
+        override_iface: Option<String>,
+    },
+    MultiChannel {
+        local_ifaces: Vec<String>,
+        remotes: Vec<(RemoteCaptureSlot, RemoteCaptureConfig, SshRuntimeAuth)>,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 struct SwarmHostRuntime {
     busy: bool,
@@ -1593,6 +1608,7 @@ pub(crate) struct WirefinApp {
     bg_analyze_last_start: Instant,
     capture_thread: Option<std::thread::JoinHandle<()>>,
     live_node_workers: Vec<LiveNodeWorker>,
+    last_capture_resume: Option<LastCaptureResume>,
     capture_nodes_popover_open: bool,
     loaded_raw_packets: Vec<RawPacket>,
     primary_capture_node_hint: Option<String>,
@@ -2424,6 +2440,7 @@ impl WirefinApp {
             bg_analyze_last_start: Instant::now() - Duration::from_secs(10),
             capture_thread: None,
             live_node_workers: Vec::new(),
+            last_capture_resume: None,
             capture_nodes_popover_open: false,
             loaded_raw_packets: Vec::new(),
             primary_capture_node_hint: None,
@@ -2869,7 +2886,17 @@ impl WirefinApp {
         }
         let epoch = self.decrypt_cache_epoch;
         let flow_count = self.flows.len();
-        let pkt_count: usize = self.flows.iter().map(|f| f.packet_count()).sum();
+        let pkt_count: usize = self
+            .flows
+            .iter()
+            .map(|f| f.packet_count())
+            .sum::<usize>()
+            .saturating_add(
+                self.probe_stats
+                    .values()
+                    .map(|s| s.raw_packets_in as usize)
+                    .sum::<usize>(),
+            );
         let mut extra_txs: Option<HashMap<FlowId, Vec<ProtocolTransaction>>> = None;
 
         if let Some(tid) = self.trace_waterfall_id.clone() {
@@ -5223,6 +5250,7 @@ impl WirefinApp {
         self.node_clock_offsets.clear();
         self.capture_nodes_popover_open = false;
         self.live_node_workers.clear();
+        self.clear_probe_session_state();
         if self.flow_group_mode == "node" {
             self.flow_group_mode = "flat";
         }
@@ -5337,6 +5365,10 @@ impl WirefinApp {
         self.active_capture_label = None;
         self.pending_drop_path = None;
         self.live_node_workers.clear();
+        if let Ok(mut buf) = self.capture_packets.lock() {
+            buf.clear();
+        }
+        self.clear_probe_session_state();
         self.capture_nodes_popover_open = false;
         self.node_clock_offsets.clear();
         self.reset_capture_traffic_metrics();
@@ -5630,6 +5662,8 @@ impl WirefinApp {
             if let Ok(mut buf) = self.capture_packets.lock() {
                 buf.clear();
             }
+            self.live_node_workers.clear();
+            self.clear_probe_session_state();
             if let Ok(mut err) = self.capture_error.lock() {
                 *err = None;
             }
@@ -5723,6 +5757,10 @@ impl WirefinApp {
             self.refresh_expert_counts();
             self.invalidate_deep_flow_cache();
             self.capture_thread = Some(handle);
+            self.last_capture_resume = Some(LastCaptureResume::Local {
+                iface: self.selected_iface.clone(),
+                bpf: self.bpf_filter.clone(),
+            });
             self.capture_running = true;
             self.last_capture_flush = Instant::now();
             self.last_captured_len = 0;
@@ -7082,6 +7120,7 @@ impl WirefinApp {
         let t_stop = Arc::clone(&node_stop);
         let t_pkts = Arc::clone(&node_pkts);
         let t_bytes = Arc::clone(&node_bytes);
+        let t_stage = Arc::clone(&node_ebpf_st);
         let t_err = Arc::clone(&node_err);
         let t_stopped = Arc::clone(&node_stopped);
         let worker_label = label.clone();
@@ -7099,16 +7138,34 @@ impl WirefinApp {
                     .map(|d| d.as_millis())
                     .unwrap_or(0)
             );
-            let session = match start_remote_edge_probe_duplex(
+            let mut on_stage = |stage: &str| {
+                if let Ok(mut st) = t_stage.lock() {
+                    *st = Some(stage.to_string());
+                }
+                app_log(
+                    LogLevel::Info,
+                    "probe.stage",
+                    &format!("Edge probe startup stage: {stage}"),
+                    &[("node", &worker_label), ("stage", stage)],
+                );
+            };
+            let session = match start_remote_edge_probe_duplex_with_stage(
                 &transport,
                 &sub_cfg,
                 &sub_probe,
                 &sub_auth,
                 &worker_label,
                 &session_tag,
+                &mut on_stage,
             ) {
                 Ok(s) => s,
                 Err(err) => {
+                    app_log(
+                        LogLevel::Warn,
+                        "probe.start.error",
+                        &format!("Edge probe failed to start: {err}"),
+                        &[("node", &worker_label)],
+                    );
                     if let Ok(mut slot) = t_err.lock() {
                         *slot = Some(err.to_string());
                     }
@@ -7129,19 +7186,35 @@ impl WirefinApp {
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(evt) => {
                         let is_closed = matches!(evt, ProbeClientEvent::Closed);
-                        if let ProbeClientEvent::Stats(ref st) = evt {
-                            t_pkts.store(st.raw_packets_in, Ordering::Relaxed);
-                            if st.wire_bytes_out > prev_wire_bytes {
-                                t_bytes.fetch_add(
-                                    st.wire_bytes_out - prev_wire_bytes,
-                                    Ordering::Relaxed,
-                                );
-                                prev_wire_bytes = st.wire_bytes_out;
+                        match evt {
+                            ProbeClientEvent::Hello(_) => {
+                                if let Ok(mut st) = t_stage.lock() {
+                                    *st = Some("probe:ready".to_string());
+                                }
                             }
-                        } else if let ProbeClientEvent::Error(ref msg) = evt
-                            && let Ok(mut slot) = t_err.lock()
-                        {
-                            *slot = Some(msg.clone());
+                            ProbeClientEvent::Batch(ref batch) => {
+                                let delta_pkts: u64 =
+                                    batch.deltas.iter().map(|d| d.packet_count).sum();
+                                if delta_pkts > 0 {
+                                    t_pkts.fetch_max(delta_pkts, Ordering::Relaxed);
+                                }
+                            }
+                            ProbeClientEvent::Stats(ref st) => {
+                                t_pkts.store(st.raw_packets_in, Ordering::Relaxed);
+                                if st.wire_bytes_out > prev_wire_bytes {
+                                    t_bytes.fetch_add(
+                                        st.wire_bytes_out - prev_wire_bytes,
+                                        Ordering::Relaxed,
+                                    );
+                                    prev_wire_bytes = st.wire_bytes_out;
+                                }
+                            }
+                            ProbeClientEvent::Error(ref msg) => {
+                                if let Ok(mut slot) = t_err.lock() {
+                                    *slot = Some(msg.clone());
+                                }
+                            }
+                            _ => {}
                         }
                         if let Ok(mut q) = shared_events.lock() {
                             q.push_back((worker_label.clone(), evt));
@@ -7160,16 +7233,22 @@ impl WirefinApp {
             if let Ok(mut map) = shared_senders.lock() {
                 map.remove(&worker_label);
             }
-            if t_err.lock().ok().is_some_and(|e| e.is_none())
-                && !g_stop.load(Ordering::Relaxed)
-                && !t_stop.load(Ordering::Relaxed)
-                && let Ok(tail) = stderr_tail.lock()
-            {
+            if let Ok(tail) = stderr_tail.lock() {
                 let trimmed = tail.trim();
-                if !trimmed.is_empty()
-                    && let Ok(mut slot) = t_err.lock()
-                {
-                    *slot = Some(trimmed.to_string());
+                if !trimmed.is_empty() {
+                    app_log(
+                        LogLevel::Warn,
+                        "probe.stderr",
+                        &format!("Edge probe stderr: {trimmed}"),
+                        &[("node", &worker_label)],
+                    );
+                    if t_err.lock().ok().is_some_and(|e| e.is_none())
+                        && !g_stop.load(Ordering::Relaxed)
+                        && !t_stop.load(Ordering::Relaxed)
+                        && let Ok(mut slot) = t_err.lock()
+                    {
+                        *slot = Some(trimmed.to_string());
+                    }
                 }
             }
             t_stopped.store(true, Ordering::Relaxed);
@@ -7543,21 +7622,12 @@ impl WirefinApp {
         self.live_node_workers.clear();
         self.loaded_raw_packets.clear();
         self.node_clock_offsets.clear();
-        if let Ok(mut q) = self.capture_probe_events.lock() {
-            q.clear();
-        }
-        if let Ok(mut m) = self.capture_probe_senders.lock() {
-            for (_, s) in m.drain() {
-                s.stop();
-            }
-        }
-        self.probe_flow_id_map.clear();
-        self.probe_reverse_map.clear();
-        self.probe_flow_chains.clear();
-        self.probe_hydrated_flows.clear();
-        self.probe_pending_fetches.clear();
-        self.probe_stats.clear();
-        self.next_probe_local_flow_id = 900_000;
+        self.clear_probe_session_state();
+
+        self.last_capture_resume = Some(LastCaptureResume::MultiChannel {
+            local_ifaces: local_ifaces.clone(),
+            remotes: remotes.clone(),
+        });
 
         let any_ebpf = remotes.iter().any(|(_, cfg, _)| cfg.ebpf_tls.enabled);
         let any_probe = remotes.iter().any(|(slot, _, _)| slot.probe_enabled);
@@ -7852,6 +7922,7 @@ impl WirefinApp {
             }
         };
         let iface = override_iface
+            .clone()
             .unwrap_or_else(|| self.ssh_iface_input.read(cx).value().trim().to_string());
         if iface.is_empty() {
             self.ssh_probe_error =
@@ -7862,6 +7933,7 @@ impl WirefinApp {
         if self.capture_running {
             self.stop_live_capture(cx);
         }
+        self.last_capture_resume = Some(LastCaptureResume::RemoteSingle { override_iface });
         let bpf_filter = self.ssh_bpf_input.read(cx).value().trim().to_string();
         let auth = self.build_ssh_runtime_auth_from_inputs(cx);
         let label = target.effective_label();
@@ -7955,6 +8027,8 @@ impl WirefinApp {
         if let Ok(mut buf) = self.capture_packets.lock() {
             buf.clear();
         }
+        self.live_node_workers.clear();
+        self.clear_probe_session_state();
         if let Ok(mut kl) = self.capture_keylogs.lock() {
             kl.clear();
         }
@@ -8295,6 +8369,7 @@ impl WirefinApp {
             return;
         }
         let _ = self.drain_live_ebpf_keylogs();
+        let _ = self.drain_live_probe_events();
         self.flush_captured_packets();
         self.finalize_capture_traffic_metrics();
         if self.active_ebpf_enabled {
@@ -8313,12 +8388,7 @@ impl WirefinApp {
             self.active_ebpf_enabled = false;
             self.active_ebpf_status = None;
         }
-        let pkt_n = self
-            .capture_packets
-            .lock()
-            .map(|b| b.len())
-            .unwrap_or(0)
-            .to_string();
+        let pkt_n = self.total_live_captured_packets().to_string();
         let is_ssh = self
             .active_capture_label
             .as_deref()
@@ -8504,7 +8574,76 @@ impl WirefinApp {
             self.refresh_expert_counts();
             self.sync_live_mcp_snapshot();
         }
+        if changed && self.capture_running && !self.live_node_workers.is_empty() {
+            let ch_count = self.live_node_workers.len();
+            let raw_pkts = self.total_live_captured_packets();
+            let flow_n = self.flows.len();
+            self.source_label = if raw_pkts > 0 || flow_n > 0 {
+                crate::tr_fmt!(
+                    "多通道实时抓包 · {ch_count} 个通道 ({flow_n} flows · {raw_pkts} pkts)",
+                    "Multi-channel live capture · {ch_count} channels ({flow_n} flows · {raw_pkts} pkts)"
+                )
+            } else {
+                crate::tr_fmt!(
+                    "多通道实时抓包 · {ch_count} 个通道 (Probe 已连接)",
+                    "Multi-channel live capture · {ch_count} channels (Probe connected)"
+                )
+            };
+        }
         changed
+    }
+
+    fn clear_probe_session_state(&mut self) {
+        if let Ok(mut q) = self.capture_probe_events.lock() {
+            q.clear();
+        }
+        if let Ok(mut m) = self.capture_probe_senders.lock() {
+            for (_, s) in m.drain() {
+                s.stop();
+            }
+        }
+        self.probe_flow_id_map.clear();
+        self.probe_reverse_map.clear();
+        self.probe_flow_chains.clear();
+        self.probe_hydrated_flows.clear();
+        self.probe_pending_fetches.clear();
+        self.probe_stats.clear();
+        self.next_probe_local_flow_id = 900_000;
+    }
+
+    fn is_probe_flow_fetchable(&self, local_flow_id: FlowId) -> bool {
+        let Some((node, _)) = self.probe_reverse_map.get(&local_flow_id) else {
+            return false;
+        };
+        self.capture_probe_senders
+            .lock()
+            .ok()
+            .is_some_and(|m| m.contains_key(node))
+    }
+
+    fn resume_last_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capture_running {
+            return;
+        }
+        let Some(spec) = self.last_capture_resume.clone() else {
+            return;
+        };
+        match spec {
+            LastCaptureResume::Local { iface, bpf } => {
+                self.selected_iface = iface;
+                self.bpf_filter = bpf;
+                self.start_live_capture(cx);
+            }
+            LastCaptureResume::RemoteSingle { override_iface } => {
+                self.start_remote_ssh_capture(override_iface, cx);
+            }
+            LastCaptureResume::MultiChannel {
+                local_ifaces,
+                remotes,
+            } => {
+                self.start_multi_channel_capture(local_ifaces, remotes, cx);
+            }
+        }
     }
 
     fn record_swarm_probe_cap(&mut self, host_label: &str, cap: RemoteEdgeProbeCapability) {
@@ -8950,13 +9089,14 @@ impl WirefinApp {
         self.invalidate_deep_flow_cache();
         self.refresh_expert_counts();
         self.last_captured_len = pkt_count;
+        let display_pkts = self.total_live_captured_packets().max(pkt_count as u64);
         let iface_disp = self
             .active_capture_label
             .clone()
             .unwrap_or_else(|| self.selected_iface_display());
         self.source_label = crate::tr_fmt!(
-            "实时抓包 · {} ({pkt_count} pkts)",
-            "Live capture · {} ({pkt_count} pkts)",
+            "实时抓包 · {} ({display_pkts} pkts)",
+            "Live capture · {} ({display_pkts} pkts)",
             iface_disp
         );
         self.sync_live_mcp_snapshot();
@@ -8970,8 +9110,8 @@ impl WirefinApp {
             self.selection.selected_flow = self.flows.first().map(|f| f.id);
         }
         self.update_status = crate::tr_fmt!(
-            "已分析 {} 条实时会话（{pkt_count} pkts）",
-            "Analyzed {} live flows ({pkt_count} pkts)",
+            "已分析 {} 条实时会话（{display_pkts} pkts）",
+            "Analyzed {} live flows ({display_pkts} pkts)",
             self.flows.len()
         );
     }
@@ -8983,7 +9123,21 @@ impl WirefinApp {
             .map(|buf| buf.clone())
             .unwrap_or_default();
         if snapshot.is_empty() {
-            self.update_status = crate::i18n::tr("实时抓包已停止（0 个报文）").to_string();
+            let probe_pkts = self.total_live_captured_packets();
+            if !self.probe_flow_chains.is_empty() || probe_pkts > 0 {
+                let flow_n = self.flows.len();
+                let ch_n = self.live_node_workers.len().max(1);
+                self.source_label = crate::tr_fmt!(
+                    "蜂群抓包 · {ch_n} 个通道 ({flow_n} flows · {probe_pkts} pkts)",
+                    "Swarm capture · {ch_n} channels ({flow_n} flows · {probe_pkts} pkts)"
+                );
+                self.update_status = crate::tr_fmt!(
+                    "已停止抓包（{flow_n} 条会话 · {probe_pkts} pkts）",
+                    "Capture stopped ({flow_n} flows · {probe_pkts} pkts)"
+                );
+            } else {
+                self.update_status = crate::i18n::tr("实时抓包已停止（0 个报文）").to_string();
+            }
             return;
         }
         let pkt_count = snapshot.len();
@@ -9153,11 +9307,45 @@ impl WirefinApp {
         self.selected_iface.clone()
     }
 
+    fn total_live_captured_packets(&self) -> u64 {
+        let raw_buf = self
+            .capture_packets
+            .lock()
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
+        let worker_sum: u64 = self
+            .live_node_workers
+            .iter()
+            .map(|w| w.packets_count.load(Ordering::Relaxed))
+            .sum();
+        let probe_sum: u64 = self.probe_stats.values().map(|s| s.raw_packets_in).sum();
+        if self.live_node_workers.is_empty() {
+            raw_buf.max(probe_sum)
+        } else {
+            worker_sum.max(raw_buf.saturating_add(probe_sum))
+        }
+    }
+
     fn capture_status_text(&self) -> String {
         let prefix = self.t("status.capture_prefix");
         let iface_disp = self.selected_iface_display();
         if self.capture_running {
-            let count = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
+            let count = self.total_live_captured_packets();
+            let probe_stage = if count == 0 {
+                self.live_node_workers.iter().find_map(|w| {
+                    w.ebpf_status
+                        .lock()
+                        .ok()
+                        .and_then(|st| match st.as_deref() {
+                            Some("probe:checking") => Some(self.t("status.probe.checking")),
+                            Some("probe:uploading") => Some(self.t("status.probe.uploading")),
+                            Some("probe:starting") => Some(self.t("status.probe.starting")),
+                            _ => None,
+                        })
+                })
+            } else {
+                None
+            };
             if self.live_node_workers.len() >= 2 {
                 let total_nodes = self.live_node_workers.len();
                 let active_nodes = self
@@ -9170,6 +9358,13 @@ impl WirefinApp {
                 } else {
                     String::new()
                 };
+                if let Some(stage_txt) = probe_stage {
+                    return format!(
+                        "{}{} ({active_nodes}/{total_nodes} · {stage_txt})",
+                        prefix,
+                        self.t("status.multi_node_running")
+                    );
+                }
                 return format!(
                     "{}{} ({active_nodes}/{total_nodes} · {count} pkts{ebpf_suffix})",
                     prefix,
@@ -9180,6 +9375,9 @@ impl WirefinApp {
                 .active_capture_label
                 .as_deref()
                 .unwrap_or(iface_disp.as_str());
+            if let Some(stage_txt) = probe_stage {
+                return format!("{prefix}{active_disp} {stage_txt}");
+            }
             if self.active_ebpf_enabled && count == 0 && self.active_ebpf_status.is_none() {
                 return format!("{prefix}{active_disp} {}", crate::i18n::tr("注入 eBPF 中…"));
             }
@@ -9205,6 +9403,10 @@ impl WirefinApp {
                 "{prefix}{active_disp} {} ({count} pkts{ebpf_suffix})",
                 self.t("status.capture_running")
             )
+        } else if self.last_capture_resume.is_some()
+            && let Some(last_disp) = self.active_capture_label.as_deref()
+        {
+            format!("{prefix}{last_disp} {}", self.t("status.capture_stopped"))
         } else if self.capture_perm.is_ready() {
             format!("{prefix}{iface_disp} {}", self.t("status.capture_ready"))
         } else {
@@ -9226,6 +9428,7 @@ impl WirefinApp {
         AppMenuState {
             lang: self.lang(),
             capture_running: self.capture_running,
+            has_last_capture: self.last_capture_resume.is_some(),
             has_flows: !self.flows.is_empty(),
             has_filtered_flows,
             has_selected_flow: self.current_flow().is_some_and(|f| f.packet_count() > 0),
@@ -10201,6 +10404,15 @@ impl WirefinApp {
         cx: &mut Context<Self>,
     ) {
         self.open_capture_modal_remote(window, cx);
+    }
+
+    fn on_resume_last_capture(
+        &mut self,
+        _: &ResumeLastCapture,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.resume_last_capture(cx);
     }
 
     fn on_toggle_all_stages(
@@ -14086,9 +14298,10 @@ impl WirefinApp {
         );
 
         #[cfg(target_os = "macos")]
-        let (k_append, k_topo, k_swarm) = ("⌘⇧O", "⌘⇧N", "⌘⇧P");
+        let (k_append, k_topo, k_swarm, k_resume) = ("⌘⇧O", "⌘⇧N", "⌘⇧P", "⌘⌥R");
         #[cfg(not(target_os = "macos"))]
-        let (k_append, k_topo, k_swarm) = ("Ctrl+Shift+O", "Ctrl+Shift+N", "Ctrl+Shift+P");
+        let (k_append, k_topo, k_swarm, k_resume) =
+            ("Ctrl+Shift+O", "Ctrl+Shift+N", "Ctrl+Shift+P", "Ctrl+Alt+R");
 
         let group_card = |title: &'static str, rows: Vec<(&'static str, &'static str)>| {
             let mut card = v_flex()
@@ -14129,6 +14342,7 @@ impl WirefinApp {
                     (k_open, crate::i18n::tr("打开抓包文件 (.pcap / .pcapng)")),
                     (k_append, crate::i18n::tr("追加合并抓包文件为新节点")),
                     (k_cap, crate::i18n::tr("开始 / 停止实时抓包")),
+                    (k_resume, crate::i18n::tr("恢复上次通道抓包")),
                     (k_iface, crate::i18n::tr("选择网卡与 BPF 过滤")),
                     (k_ssh_cap, crate::i18n::tr("远程 SSH 抓包")),
                     (k_exp_flow, crate::i18n::tr("导出当前会话 (.pcapng)")),
@@ -17354,6 +17568,8 @@ impl WirefinApp {
                                 let fid = flow.id;
                                 let pending =
                                     self.probe_pending_fetches.values().any(|&v| v == fid);
+                                let probe_live = self.is_probe_flow_fetchable(fid);
+                                let offline_tip = self.t("detail.fetch_raw_offline_tip");
                                 bar.child(
                                     div()
                                         .id("btn-fetch-probe-raw")
@@ -17363,16 +17579,37 @@ impl WirefinApp {
                                         .items_center()
                                         .rounded(tokens::RADIUS_MD)
                                         .border_1()
-                                        .border_color(pal.primary_bd)
-                                        .bg(pal.primary_bg)
-                                        .cursor_pointer()
+                                        .border_color(if probe_live {
+                                            pal.primary_bd
+                                        } else {
+                                            pal.border
+                                        })
+                                        .bg(if probe_live {
+                                            pal.primary_bg
+                                        } else {
+                                            pal.shell
+                                        })
                                         .text_size(tokens::FONT_COMPACT)
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.primary)
-                                        .hover(|s| s.border_color(pal.primary))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.fetch_probe_flow_raw(fid, cx);
-                                        }))
+                                        .text_color(if probe_live {
+                                            pal.primary
+                                        } else {
+                                            pal.muted
+                                        })
+                                        .when(probe_live, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.border_color(pal.primary))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        this.fetch_probe_flow_raw(fid, cx);
+                                                    },
+                                                ))
+                                        })
+                                        .when(!probe_live, |el| {
+                                            el.tooltip(move |window, cx| {
+                                                wf_help_tooltip(offline_tip, pal, window, cx)
+                                            })
+                                        })
                                         .child(if pending {
                                             self.t("detail.fetching_raw")
                                         } else {
@@ -31991,7 +32228,8 @@ impl WirefinApp {
         let mono = cx.theme().mono_font_family.clone();
         let ok = pal.green;
         let flow_count = self.flows.len();
-        let pkt_count: usize = self.flows.iter().map(|f| f.packet_count()).sum();
+        let flow_pkt_sum: u64 = self.flows.iter().map(|f| f.packet_count() as u64).sum();
+        let pkt_count: u64 = flow_pkt_sum.max(self.total_live_captured_packets());
 
         h_flex()
             .h(tokens::STATUS_BAR_H)
@@ -32094,6 +32332,63 @@ impl WirefinApp {
                                     .child(SharedString::from(self.capture_status_text())),
                             )
                     })
+                    .when(self.capture_running, |row| {
+                        row.child(
+                            h_flex()
+                                .id("status-stop-capture-btn")
+                                .h(px(18.))
+                                .px(tokens::SPACE_1_5)
+                                .gap(tokens::SPACE_1)
+                                .items_center()
+                                .rounded(tokens::RADIUS_SM)
+                                .border_1()
+                                .border_color(pal.red_bd)
+                                .bg(pal.red_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(pal.red))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.stop_live_capture(cx);
+                                }))
+                                .child(wf_icon_colored(IconName::Square, px(8.), pal.red))
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.red)
+                                        .child(self.t("status.btn.stop")),
+                                ),
+                        )
+                    })
+                    .when(
+                        !self.capture_running && self.last_capture_resume.is_some(),
+                        |row| {
+                            row.child(
+                                h_flex()
+                                    .id("status-resume-capture-btn")
+                                    .h(px(18.))
+                                    .px(tokens::SPACE_1_5)
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .rounded(tokens::RADIUS_SM)
+                                    .border_1()
+                                    .border_color(pal.green_bd)
+                                    .bg(pal.green_bg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(pal.green))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.resume_last_capture(cx);
+                                    }))
+                                    .child(wf_icon_colored(IconName::Play, px(9.), pal.green))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_MICRO)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.green)
+                                            .child(self.t("status.btn.resume")),
+                                    ),
+                            )
+                        },
+                    )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         div()
@@ -33512,6 +33807,10 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_open_about))
             // Conditionally registered actions so macOS NSMenu validateMenuItem:
             // automatically grays out menu items that have no meaning in current state.
+            .when(
+                !menu_state.capture_running && menu_state.has_last_capture,
+                |el| el.on_action(cx.listener(Self::on_resume_last_capture)),
+            )
             .when(menu_state.workspace_active(), |el| {
                 el.on_action(cx.listener(Self::on_toggle_ai))
                     .on_action(cx.listener(Self::on_toggle_ai_floating))
