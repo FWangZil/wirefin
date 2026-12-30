@@ -21,6 +21,8 @@ use wirefin_probe::{
 };
 
 const PACKET_CHANNEL_CAP: usize = 4096;
+const READER_BUF_BYTES: usize = 64 * 1024;
+const BURST_DRAIN_LIMIT: usize = 1024;
 
 struct CliArgs {
     input: String,
@@ -78,7 +80,7 @@ fn print_help() {
          \t--mode <mode>            auto | full | anomaly | events_only [default: auto]\n\
          \t--ring-mb <N>            Ring buffer cap in MiB (max 128)\n\
          \t--max-flows <N>          Maximum concurrent tracked flows\n\
-         \t--flush-ms <N>           Event batch flush interval in ms (50..=5000) [default: 400]\n\
+         \t--flush-ms <N>           Event batch flush interval in ms (50..=5000) [default: 500]\n\
          \t--stats-ms <N>           Stats frame interval in ms (200..=10000) [default: 1000]\n\
          \t--timeout-secs <N>       Maximum runtime in seconds (10..=3600) [default: 300]\n\
          \t--no-control             Do not read WFP1 control commands from stdin\n\
@@ -96,7 +98,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         mode: ProbeMode::Auto,
         ring_mb: None,
         max_flows: None,
-        flush_ms: 400,
+        flush_ms: 500,
         stats_ms: 1000,
         timeout_secs: 300,
         no_control: false,
@@ -205,8 +207,8 @@ fn spawn_packet_reader(input_path: String, node: String) -> mpsc::Receiver<Input
 
         if input_path == "-" {
             let stdin = io::stdin();
-            let reader = BufReader::new(stdin.lock());
-            stream_packets(reader, node, &send_pkt, &tx);
+            let reader = BufReader::with_capacity(READER_BUF_BYTES, stdin.lock());
+            stream_packets(reader, &send_pkt, &tx);
             return;
         }
 
@@ -244,8 +246,8 @@ fn spawn_packet_reader(input_path: String, node: String) -> mpsc::Receiver<Input
 
         match File::open(&input_path) {
             Ok(file) => {
-                let reader = BufReader::new(file);
-                stream_packets(reader, node, &send_pkt, &tx);
+                let reader = BufReader::with_capacity(READER_BUF_BYTES, file);
+                stream_packets(reader, &send_pkt, &tx);
             }
             Err(err) => {
                 let _ = tx.send(InputEvent::Error(format!(
@@ -259,11 +261,12 @@ fn spawn_packet_reader(input_path: String, node: String) -> mpsc::Receiver<Input
 
 fn stream_packets<R: Read>(
     reader: R,
-    node: String,
     send_pkt: &impl Fn(RawPacket) -> bool,
     tx: &mpsc::SyncSender<InputEvent>,
 ) {
-    let mut decoder = StreamingPcapReader::new(reader, 1, None).with_capture_node(Some(node));
+    // Leave capture_node unset on the hot streaming path; ProbeEngine stamps it lazily on
+    // window analysis and on-demand fetch_flow exports to avoid a per-packet String allocation.
+    let mut decoder = StreamingPcapReader::new(reader, 1, None);
     loop {
         match decoder.next_packet() {
             Ok(Some(pkt)) => {
@@ -456,13 +459,18 @@ fn main() {
             break;
         }
 
-        // Drain incoming packets with a short timeout to keep timers responsive.
+        // Drain incoming packets with a bounded timeout to keep timers & control responsive
+        // while minimizing idle wakeups.
         if !input_eof {
-            match pkt_rx.recv_timeout(Duration::from_millis(25)) {
+            let now = Instant::now();
+            let until_flush = flush_interval.saturating_sub(now.duration_since(last_flush));
+            let until_stats = stats_interval.saturating_sub(now.duration_since(last_stats));
+            let wait = until_flush.min(until_stats).min(Duration::from_millis(50));
+            match pkt_rx.recv_timeout(wait) {
                 Ok(InputEvent::Packet(pkt)) => {
                     engine.ingest(pkt);
                     // Drain any already-queued packets in a tight burst.
-                    for _ in 0..256 {
+                    for _ in 0..BURST_DRAIN_LIMIT {
                         match pkt_rx.try_recv() {
                             Ok(InputEvent::Packet(p)) => engine.ingest(p),
                             Ok(InputEvent::Dropped) => engine.record_dropped_packets(1),

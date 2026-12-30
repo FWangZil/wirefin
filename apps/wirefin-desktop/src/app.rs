@@ -78,10 +78,10 @@ use wirefin_protocol::{
 
 use crate::app_menus::{
     AppMenuState, AppendCaptureFile, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
-    ExportFilteredFlows, FocusSearch, OpenAbout, OpenCaptureFile, OpenCheckUpdate, OpenExpertInfo,
-    OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenRemoteSshCapture, OpenSettings,
-    OpenShortcuts, OpenStats, OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog, OpenTopology,
-    OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ResumeLastCapture, ToggleAi, ToggleAiFloating,
+    ExportFilteredFlows, FocusSearch, NewCapture, OpenAbout, OpenCaptureFile, OpenCheckUpdate,
+    OpenExpertInfo, OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenRemoteSshCapture,
+    OpenSettings, OpenShortcuts, OpenStats, OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog,
+    OpenTopology, OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating,
     ToggleAllStages, ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::brand::{brand_icon, brand_lockup};
@@ -10375,16 +10375,20 @@ impl WirefinApp {
         self.export_filtered_pcapng(cx);
     }
 
+    fn on_new_capture(&mut self, _: &NewCapture, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_capture_modal_local(window, cx);
+    }
+
     fn on_toggle_live_capture(
         &mut self,
         _: &ToggleLiveCapture,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.capture_running {
             self.stop_live_capture(cx);
-        } else {
-            self.open_capture_modal_local(window, cx);
+        } else if self.last_capture_resume.is_some() {
+            self.resume_last_capture(cx);
         }
     }
 
@@ -10404,15 +10408,6 @@ impl WirefinApp {
         cx: &mut Context<Self>,
     ) {
         self.open_capture_modal_remote(window, cx);
-    }
-
-    fn on_resume_last_capture(
-        &mut self,
-        _: &ResumeLastCapture,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.resume_last_capture(cx);
     }
 
     fn on_toggle_all_stages(
@@ -14298,10 +14293,10 @@ impl WirefinApp {
         );
 
         #[cfg(target_os = "macos")]
-        let (k_append, k_topo, k_swarm, k_resume) = ("⌘⇧O", "⌘⇧N", "⌘⇧P", "⌘⌥R");
+        let (k_append, k_topo, k_swarm, k_new_cap) = ("⌘⇧O", "⌘⇧N", "⌘⇧P", "⌘N");
         #[cfg(not(target_os = "macos"))]
-        let (k_append, k_topo, k_swarm, k_resume) =
-            ("Ctrl+Shift+O", "Ctrl+Shift+N", "Ctrl+Shift+P", "Ctrl+Alt+R");
+        let (k_append, k_topo, k_swarm, k_new_cap) =
+            ("Ctrl+Shift+O", "Ctrl+Shift+N", "Ctrl+Shift+P", "Ctrl+N");
 
         let group_card = |title: &'static str, rows: Vec<(&'static str, &'static str)>| {
             let mut card = v_flex()
@@ -14341,8 +14336,8 @@ impl WirefinApp {
                 vec![
                     (k_open, crate::i18n::tr("打开抓包文件 (.pcap / .pcapng)")),
                     (k_append, crate::i18n::tr("追加合并抓包文件为新节点")),
-                    (k_cap, crate::i18n::tr("开始 / 停止实时抓包")),
-                    (k_resume, crate::i18n::tr("恢复上次通道抓包")),
+                    (k_new_cap, crate::i18n::tr("新建抓包")),
+                    (k_cap, crate::i18n::tr("恢复 / 停止抓包")),
                     (k_iface, crate::i18n::tr("选择网卡与 BPF 过滤")),
                     (k_ssh_cap, crate::i18n::tr("远程 SSH 抓包")),
                     (k_exp_flow, crate::i18n::tr("导出当前会话 (.pcapng)")),
@@ -32332,63 +32327,6 @@ impl WirefinApp {
                                     .child(SharedString::from(self.capture_status_text())),
                             )
                     })
-                    .when(self.capture_running, |row| {
-                        row.child(
-                            h_flex()
-                                .id("status-stop-capture-btn")
-                                .h(px(18.))
-                                .px(tokens::SPACE_1_5)
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .rounded(tokens::RADIUS_SM)
-                                .border_1()
-                                .border_color(pal.red_bd)
-                                .bg(pal.red_bg)
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(pal.red))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.stop_live_capture(cx);
-                                }))
-                                .child(wf_icon_colored(IconName::Square, px(8.), pal.red))
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_MICRO)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.red)
-                                        .child(self.t("status.btn.stop")),
-                                ),
-                        )
-                    })
-                    .when(
-                        !self.capture_running && self.last_capture_resume.is_some(),
-                        |row| {
-                            row.child(
-                                h_flex()
-                                    .id("status-resume-capture-btn")
-                                    .h(px(18.))
-                                    .px(tokens::SPACE_1_5)
-                                    .gap(tokens::SPACE_1)
-                                    .items_center()
-                                    .rounded(tokens::RADIUS_SM)
-                                    .border_1()
-                                    .border_color(pal.green_bd)
-                                    .bg(pal.green_bg)
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(pal.green))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.resume_last_capture(cx);
-                                    }))
-                                    .child(wf_icon_colored(IconName::Play, px(9.), pal.green))
-                                    .child(
-                                        div()
-                                            .text_size(tokens::FONT_MICRO)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.green)
-                                            .child(self.t("status.btn.resume")),
-                                    ),
-                            )
-                        },
-                    )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         div()
@@ -33796,7 +33734,7 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_open_capture_file))
-            .on_action(cx.listener(Self::on_toggle_live_capture))
+            .on_action(cx.listener(Self::on_new_capture))
             .on_action(cx.listener(Self::on_open_interface_picker))
             .on_action(cx.listener(Self::on_open_remote_ssh_capture))
             .on_action(cx.listener(Self::on_open_tls_keylog))
@@ -33808,8 +33746,8 @@ impl Render for WirefinApp {
             // Conditionally registered actions so macOS NSMenu validateMenuItem:
             // automatically grays out menu items that have no meaning in current state.
             .when(
-                !menu_state.capture_running && menu_state.has_last_capture,
-                |el| el.on_action(cx.listener(Self::on_resume_last_capture)),
+                menu_state.capture_running || menu_state.has_last_capture,
+                |el| el.on_action(cx.listener(Self::on_toggle_live_capture)),
             )
             .when(menu_state.workspace_active(), |el| {
                 el.on_action(cx.listener(Self::on_toggle_ai))

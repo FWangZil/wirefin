@@ -1,5 +1,6 @@
 //! Strictly byte-bounded FIFO packet ring buffer indexed by `flow_id`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use wirefin_core::RawPacket;
@@ -12,21 +13,23 @@ const PACKET_OVERHEAD_BYTES: usize = 128;
 /// Maximum number of flow IDs retained in the evicted-history set.
 const MAX_SEEN_FLOW_HISTORY: usize = 16_384;
 
-#[derive(Debug, Clone, Copy)]
 struct RingSlot {
     seq: u64,
     flow_id: u64,
     approx_bytes: usize,
+    packet: RawPacket,
 }
 
 /// Byte-bounded FIFO ring buffer storing raw packets for on-demand `fetch_flow` exports.
+///
+/// Packets are stored inline in a contiguous monotonic `VecDeque<RingSlot>`, enabling O(1)
+/// direct indexing by `seq - base_seq` without a secondary `HashMap<u64, RawPacket>`.
 pub struct PacketRingBuffer {
     cap_bytes: usize,
     used_bytes: usize,
     next_seq: u64,
     evicted_packets: u64,
     slots: VecDeque<RingSlot>,
-    packets: HashMap<u64, RawPacket>,
     by_flow: HashMap<u64, VecDeque<u64>>,
     seen_flows: HashSet<u64>,
     seen_order: VecDeque<u64>,
@@ -41,7 +44,6 @@ impl PacketRingBuffer {
             next_seq: 1,
             evicted_packets: 0,
             slots: VecDeque::new(),
-            packets: HashMap::new(),
             by_flow: HashMap::new(),
             seen_flows: HashSet::new(),
             seen_order: VecDeque::new(),
@@ -61,7 +63,7 @@ impl PacketRingBuffer {
     }
 
     pub fn packet_count(&self) -> usize {
-        self.packets.len()
+        self.slots.len()
     }
 
     /// Returns `true` if at least one packet for `flow_id` is currently buffered.
@@ -93,10 +95,17 @@ impl PacketRingBuffer {
             seq,
             flow_id,
             approx_bytes,
+            packet,
         });
-        self.packets.insert(seq, packet);
-        self.by_flow.entry(flow_id).or_default().push_back(seq);
-        self.record_seen_flow(flow_id);
+        match self.by_flow.entry(flow_id) {
+            Entry::Occupied(mut e) => e.get_mut().push_back(seq),
+            Entry::Vacant(v) => {
+                let mut q = VecDeque::with_capacity(4);
+                q.push_back(seq);
+                v.insert(q);
+                self.record_seen_flow(flow_id);
+            }
+        }
         self.used_bytes = self.used_bytes.saturating_add(approx_bytes);
         true
     }
@@ -108,11 +117,17 @@ impl PacketRingBuffer {
         }
         if let Some(seqs) = self.by_flow.get(&flow_id)
             && !seqs.is_empty()
+            && let Some(base_seq) = self.slots.front().map(|s| s.seq)
         {
             let mut out = Vec::with_capacity(seqs.len());
-            for seq in seqs {
-                if let Some(pkt) = self.packets.get(seq) {
-                    out.push(pkt.clone());
+            for &seq in seqs {
+                if let Some(idx) = seq
+                    .checked_sub(base_seq)
+                    .and_then(|d| usize::try_from(d).ok())
+                    && let Some(slot) = self.slots.get(idx)
+                    && slot.seq == seq
+                {
+                    out.push(slot.packet.clone());
                 }
             }
             if !out.is_empty() {
@@ -131,7 +146,6 @@ impl PacketRingBuffer {
             return false;
         };
         self.used_bytes = self.used_bytes.saturating_sub(slot.approx_bytes);
-        self.packets.remove(&slot.seq);
         self.evicted_packets = self.evicted_packets.saturating_add(1);
 
         if let Some(flow_seqs) = self.by_flow.get_mut(&slot.flow_id) {
@@ -151,10 +165,10 @@ impl PacketRingBuffer {
         if self.seen_flows.insert(flow_id) {
             self.seen_order.push_back(flow_id);
             while self.seen_order.len() > MAX_SEEN_FLOW_HISTORY {
-                if let Some(old) = self.seen_order.pop_front() {
-                    if !self.by_flow.contains_key(&old) {
-                        self.seen_flows.remove(&old);
-                    }
+                if let Some(old) = self.seen_order.pop_front()
+                    && !self.by_flow.contains_key(&old)
+                {
+                    self.seen_flows.remove(&old);
                 }
             }
         }

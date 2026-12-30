@@ -38,7 +38,7 @@ pub use kafka::{
     dissect_kafka_streams, kafka_api_name, kafka_error_name, looks_like_kafka,
     looks_like_kafka_packet,
 };
-pub use l2_l4::{LowerLayers, TcpFlags, dissect_lower_layers};
+pub use l2_l4::{FastFlowTuple, LowerLayers, TcpFlags, dissect_lower_layers, extract_flow_tuple};
 pub use l7::{
     DissectContext, DnsDissector, Http1Dissector, L7Meta, L7Output, ProtocolDissector,
     TlsDissector, dissect_builtin_l7, looks_like_ssh_banner,

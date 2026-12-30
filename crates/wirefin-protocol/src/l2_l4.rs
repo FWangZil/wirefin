@@ -398,6 +398,344 @@ fn compute_udp_checksum(src_ip: IpAddr, dst_ip: IpAddr, udp_slice: &[u8]) -> u16
     if res == 0 { 0xffff } else { res }
 }
 
+/// Zero-allocation fast header tuple extracted for streaming flow classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastFlowTuple {
+    pub src: Endpoint,
+    pub dst: Endpoint,
+    pub transport: TransportProto,
+    pub tcp_flags: Option<TcpFlags>,
+    pub tcp_seq: Option<u32>,
+    pub tcp_payload_len: u32,
+}
+
+/// Fast, zero-allocation L2-L4 header extractor matching [`dissect_lower_layers`] semantics
+/// for flow-key classification and lightweight TCP state tracking.
+pub fn extract_flow_tuple(data: &[u8], link_type: LinkType) -> Option<FastFlowTuple> {
+    let strip_vlans = |mut offset: usize, mut et: u16| -> Option<(usize, u16)> {
+        let mut depth = 0usize;
+        while matches!(et, 0x8100 | 0x88A8) && depth < 4 {
+            if data.len() < offset + 4 {
+                return None;
+            }
+            et = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+            offset += 4;
+            depth += 1;
+        }
+        Some((offset, et))
+    };
+
+    let (l3_offset, ether_type) = match link_type {
+        LinkType::Ethernet => {
+            if data.len() < 14 {
+                return None;
+            }
+            let et = u16::from_be_bytes([data[12], data[13]]);
+            strip_vlans(14, et)?
+        }
+        LinkType::LinuxSll => {
+            if data.len() < 16 {
+                return None;
+            }
+            let et = u16::from_be_bytes([data[14], data[15]]);
+            strip_vlans(16, et)?
+        }
+        LinkType::LinuxSll2 => {
+            if data.len() < 20 {
+                return None;
+            }
+            let et = u16::from_be_bytes([data[0], data[1]]);
+            strip_vlans(20, et)?
+        }
+        LinkType::NullLoopback => {
+            if data.len() < 4 {
+                return None;
+            }
+            let af_le = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            let af_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            let et = if af_le == 2 || af_be == 2 {
+                0x0800
+            } else if matches!(af_le, 10 | 23 | 24 | 28 | 30)
+                || matches!(af_be, 10 | 23 | 24 | 28 | 30)
+            {
+                0x86DD
+            } else {
+                return None;
+            };
+            (4, et)
+        }
+        LinkType::Loop => {
+            if data.len() < 4 {
+                return None;
+            }
+            let af_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            let et = match af_be {
+                2 => 0x0800,
+                24 | 28 | 30 => 0x86DD,
+                _ => return None,
+            };
+            (4, et)
+        }
+        LinkType::RawIp => {
+            let ver = data.first()? >> 4;
+            let et = match ver {
+                4 => 0x0800,
+                6 => 0x86DD,
+                _ => return None,
+            };
+            (0, et)
+        }
+        LinkType::Unknown(_) => return None,
+    };
+
+    let eth_mac_endpoints = || -> Option<(Endpoint, Endpoint)> {
+        if link_type == LinkType::Ethernet && data.len() >= 14 {
+            let mut dst_m = [0u8; 6];
+            let mut src_m = [0u8; 6];
+            dst_m.copy_from_slice(&data[0..6]);
+            src_m.copy_from_slice(&data[6..12]);
+            Some((mac_to_endpoint(src_m), mac_to_endpoint(dst_m)))
+        } else {
+            None
+        }
+    };
+
+    let (src_ip, dst_ip, proto_num, l4_offset, l3_end) = match ether_type {
+        0x0800 => {
+            if data.len() < l3_offset + 20 {
+                return None;
+            }
+            let ihl = ((data[l3_offset] & 0x0f) as usize) * 4;
+            if ihl < 20 || data.len() < l3_offset + ihl {
+                return None;
+            }
+            let total_len = u16::from_be_bytes([data[l3_offset + 2], data[l3_offset + 3]]) as usize;
+            let proto = data[l3_offset + 9];
+            let src = IpAddr::V4(Ipv4Addr::new(
+                data[l3_offset + 12],
+                data[l3_offset + 13],
+                data[l3_offset + 14],
+                data[l3_offset + 15],
+            ));
+            let dst = IpAddr::V4(Ipv4Addr::new(
+                data[l3_offset + 16],
+                data[l3_offset + 17],
+                data[l3_offset + 18],
+                data[l3_offset + 19],
+            ));
+            let l3_end = if total_len >= ihl {
+                (l3_offset + total_len).min(data.len())
+            } else {
+                data.len()
+            };
+            (src, dst, proto, l3_offset + ihl, l3_end)
+        }
+        0x86DD => {
+            if data.len() < l3_offset + 40 {
+                return None;
+            }
+            let payload_len =
+                u16::from_be_bytes([data[l3_offset + 4], data[l3_offset + 5]]) as usize;
+            let mut cur_proto = data[l3_offset + 6];
+            let mut src_bytes = [0u8; 16];
+            let mut dst_bytes = [0u8; 16];
+            src_bytes.copy_from_slice(&data[l3_offset + 8..l3_offset + 24]);
+            dst_bytes.copy_from_slice(&data[l3_offset + 24..l3_offset + 40]);
+            let src = IpAddr::V6(Ipv6Addr::from(src_bytes));
+            let dst = IpAddr::V6(Ipv6Addr::from(dst_bytes));
+            let l3_end = if payload_len == 0 && data.len() > l3_offset + 40 {
+                data.len()
+            } else {
+                (l3_offset + 40 + payload_len).min(data.len())
+            };
+            let mut cur_off = l3_offset + 40;
+            let mut ext_count = 0usize;
+            while matches!(cur_proto, 0 | 43 | 44 | 60) && ext_count < 8 && cur_off < l3_end {
+                if cur_proto == 44 {
+                    if cur_off + 8 > l3_end {
+                        break;
+                    }
+                    cur_proto = data[cur_off];
+                    cur_off += 8;
+                } else {
+                    if cur_off + 2 > l3_end {
+                        break;
+                    }
+                    let next_p = data[cur_off];
+                    let ext_len = (data[cur_off + 1] as usize + 1) * 8;
+                    if cur_off + ext_len > l3_end {
+                        break;
+                    }
+                    cur_proto = next_p;
+                    cur_off += ext_len;
+                }
+                ext_count += 1;
+            }
+            (src, dst, cur_proto, cur_off, l3_end)
+        }
+        0x0806 => {
+            if data.len() >= l3_offset + 28 && data[l3_offset + 4] == 6 && data[l3_offset + 5] == 4
+            {
+                let sip = Ipv4Addr::new(
+                    data[l3_offset + 14],
+                    data[l3_offset + 15],
+                    data[l3_offset + 16],
+                    data[l3_offset + 17],
+                );
+                let tip = Ipv4Addr::new(
+                    data[l3_offset + 24],
+                    data[l3_offset + 25],
+                    data[l3_offset + 26],
+                    data[l3_offset + 27],
+                );
+                return Some(FastFlowTuple {
+                    src: Endpoint {
+                        ip: IpAddr::V4(sip),
+                        port: 0,
+                    },
+                    dst: Endpoint {
+                        ip: IpAddr::V4(tip),
+                        port: 0,
+                    },
+                    transport: TransportProto::Arp,
+                    tcp_flags: None,
+                    tcp_seq: None,
+                    tcp_payload_len: 0,
+                });
+            }
+            return None;
+        }
+        0x88CC => {
+            let (src, dst) = eth_mac_endpoints()?;
+            return Some(FastFlowTuple {
+                src,
+                dst,
+                transport: TransportProto::L2(0x88CC),
+                tcp_flags: None,
+                tcp_seq: None,
+                tcp_payload_len: 0,
+            });
+        }
+        len if len <= 0x05DC => {
+            if data.len() >= l3_offset + 3 {
+                let llc = &data[l3_offset..l3_offset + 3];
+                if llc == [0xfe, 0xfe, 0x03]
+                    && data.len() > l3_offset + 3
+                    && matches!(data[l3_offset + 3], 0x81 | 0x82 | 0x83)
+                {
+                    let (src, dst) = eth_mac_endpoints()?;
+                    return Some(FastFlowTuple {
+                        src,
+                        dst,
+                        transport: TransportProto::Isis,
+                        tcp_flags: None,
+                        tcp_seq: None,
+                        tcp_payload_len: 0,
+                    });
+                } else if llc == [0x42, 0x42, 0x03] {
+                    let (src, dst) = eth_mac_endpoints()?;
+                    return Some(FastFlowTuple {
+                        src,
+                        dst,
+                        transport: TransportProto::L2(0x0042),
+                        tcp_flags: None,
+                        tcp_seq: None,
+                        tcp_payload_len: 0,
+                    });
+                }
+            }
+            return None;
+        }
+        _ => return None,
+    };
+
+    let l3_end = l3_end.min(data.len());
+    match proto_num {
+        6 => {
+            if l3_end < l4_offset + 20 || data.len() < l4_offset + 20 {
+                return None;
+            }
+            let hdr_len = ((data[l4_offset + 12] >> 4) as usize) * 4;
+            if hdr_len < 20 || l4_offset + hdr_len > l3_end {
+                return None;
+            }
+            let sport = u16::from_be_bytes([data[l4_offset], data[l4_offset + 1]]);
+            let dport = u16::from_be_bytes([data[l4_offset + 2], data[l4_offset + 3]]);
+            let seq = u32::from_be_bytes([
+                data[l4_offset + 4],
+                data[l4_offset + 5],
+                data[l4_offset + 6],
+                data[l4_offset + 7],
+            ]);
+            let flags = TcpFlags(data[l4_offset + 13]);
+            let payload_len = l3_end.saturating_sub(l4_offset + hdr_len) as u32;
+            Some(FastFlowTuple {
+                src: Endpoint {
+                    ip: src_ip,
+                    port: sport,
+                },
+                dst: Endpoint {
+                    ip: dst_ip,
+                    port: dport,
+                },
+                transport: TransportProto::Tcp,
+                tcp_flags: Some(flags),
+                tcp_seq: Some(seq),
+                tcp_payload_len: payload_len,
+            })
+        }
+        17 => {
+            if l3_end < l4_offset + 8 || data.len() < l4_offset + 8 {
+                return None;
+            }
+            let sport = u16::from_be_bytes([data[l4_offset], data[l4_offset + 1]]);
+            let dport = u16::from_be_bytes([data[l4_offset + 2], data[l4_offset + 3]]);
+            Some(FastFlowTuple {
+                src: Endpoint {
+                    ip: src_ip,
+                    port: sport,
+                },
+                dst: Endpoint {
+                    ip: dst_ip,
+                    port: dport,
+                },
+                transport: TransportProto::Udp,
+                tcp_flags: None,
+                tcp_seq: None,
+                tcp_payload_len: 0,
+            })
+        }
+        1 | 58 => Some(FastFlowTuple {
+            src: Endpoint {
+                ip: src_ip,
+                port: 0,
+            },
+            dst: Endpoint {
+                ip: dst_ip,
+                port: 0,
+            },
+            transport: TransportProto::Icmp,
+            tcp_flags: None,
+            tcp_seq: None,
+            tcp_payload_len: 0,
+        }),
+        other => Some(FastFlowTuple {
+            src: Endpoint {
+                ip: src_ip,
+                port: 0,
+            },
+            dst: Endpoint {
+                ip: dst_ip,
+                port: 0,
+            },
+            transport: TransportProto::Other(other),
+            tcp_flags: None,
+            tcp_seq: None,
+            tcp_payload_len: 0,
+        }),
+    }
+}
+
 pub fn dissect_lower_layers(
     data: &[u8],
     link_type: LinkType,
@@ -2548,5 +2886,66 @@ mod tests {
                 && f.value
                     .contains("TCP 192.168.1.10:54321 -> 93.184.216.34:443")
         }));
+    }
+
+    #[test]
+    fn extract_flow_tuple_matches_dissect_lower_layers_across_link_and_proto_types() {
+        // 1. Linux SLL + IPv4 TCP with payload
+        let mut sll_tcp = vec![0u8; 16 + 20 + 20 + 11];
+        sll_tcp[14..16].copy_from_slice(&0x0800u16.to_be_bytes());
+        sll_tcp[16] = 0x45;
+        sll_tcp[18..20].copy_from_slice(&51u16.to_be_bytes());
+        sll_tcp[25] = 6;
+        sll_tcp[28..32].copy_from_slice(&[192, 40, 0, 219]);
+        sll_tcp[32..36].copy_from_slice(&[192, 40, 0, 215]);
+        sll_tcp[36..38].copy_from_slice(&40636u16.to_be_bytes());
+        sll_tcp[38..40].copy_from_slice(&6379u16.to_be_bytes());
+        sll_tcp[40..44].copy_from_slice(&123456u32.to_be_bytes());
+        sll_tcp[48] = 0x50;
+        sll_tcp[49] = TcpFlags::PSH | TcpFlags::ACK;
+        let full =
+            dissect_lower_layers(&sll_tcp, LinkType::LinuxSll, sll_tcp.len() as u32).unwrap();
+        let fast = extract_flow_tuple(&sll_tcp, LinkType::LinuxSll).unwrap();
+        assert_eq!(Some(fast.src), full.src);
+        assert_eq!(Some(fast.dst), full.dst);
+        assert_eq!(Some(fast.transport), full.transport);
+        assert_eq!(fast.tcp_flags, full.tcp_flags);
+        assert_eq!(fast.tcp_seq, full.tcp_seq);
+        assert_eq!(fast.tcp_payload_len, 11);
+
+        // 2. Ethernet + 802.1Q VLAN + IPv6 + Hop-by-Hop ext hdr + UDP
+        let mut vlan_v6_udp = vec![0u8; 14 + 4 + 40 + 8 + 8 + 4];
+        vlan_v6_udp[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        vlan_v6_udp[16..18].copy_from_slice(&0x86DDu16.to_be_bytes());
+        vlan_v6_udp[18] = 0x60;
+        vlan_v6_udp[22..24].copy_from_slice(&20u16.to_be_bytes()); // ext(8) + udp(12)
+        vlan_v6_udp[24] = 0; // Hop-by-Hop
+        vlan_v6_udp[26 + 15] = 1;
+        vlan_v6_udp[42 + 15] = 2;
+        vlan_v6_udp[58] = 17; // Next = UDP
+        vlan_v6_udp[59] = 0; // 8 bytes
+        vlan_v6_udp[66..68].copy_from_slice(&53000u16.to_be_bytes());
+        vlan_v6_udp[68..70].copy_from_slice(&53u16.to_be_bytes());
+        vlan_v6_udp[70..72].copy_from_slice(&12u16.to_be_bytes());
+        let full_v6 =
+            dissect_lower_layers(&vlan_v6_udp, LinkType::Ethernet, vlan_v6_udp.len() as u32)
+                .unwrap();
+        let fast_v6 = extract_flow_tuple(&vlan_v6_udp, LinkType::Ethernet).unwrap();
+        assert_eq!(Some(fast_v6.src), full_v6.src);
+        assert_eq!(Some(fast_v6.dst), full_v6.dst);
+        assert_eq!(Some(fast_v6.transport), full_v6.transport);
+
+        // 3. Ethernet ARP
+        let mut arp = vec![0u8; 14 + 28];
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        arp[18] = 6;
+        arp[19] = 4;
+        arp[28..32].copy_from_slice(&[10, 0, 0, 1]);
+        arp[38..42].copy_from_slice(&[10, 0, 0, 2]);
+        let full_arp = dissect_lower_layers(&arp, LinkType::Ethernet, arp.len() as u32).unwrap();
+        let fast_arp = extract_flow_tuple(&arp, LinkType::Ethernet).unwrap();
+        assert_eq!(Some(fast_arp.src), full_arp.src);
+        assert_eq!(Some(fast_arp.dst), full_arp.dst);
+        assert_eq!(Some(fast_arp.transport), full_arp.transport);
     }
 }

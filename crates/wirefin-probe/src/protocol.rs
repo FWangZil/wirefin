@@ -281,7 +281,10 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> 
 
 /// Compresses `input` with gzip (`Compression::fast()`).
 pub fn gzip_bytes(input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut encoder = GzEncoder::new(
+        Vec::with_capacity((input.len() / 4).max(256)),
+        Compression::fast(),
+    );
     encoder.write_all(input)?;
     encoder.finish()
 }

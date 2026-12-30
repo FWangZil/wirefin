@@ -234,5 +234,302 @@ mod tests {
         let pcapng_bytes = gunzip_bytes(&raw_frame.pcapng_gz, MAX_FRAME_BYTES).unwrap();
         let decoded_pkts = read_capture(&pcapng_bytes).expect("valid pcapng");
         assert_eq!(decoded_pkts.len(), raw_frame.packet_count as usize);
+        assert!(decoded_pkts.iter().all(|p| p.capture_node.is_some()));
+    }
+
+    fn build_tcp_ipv4_sll_packet(
+        id: u64,
+        ts_ns: u64,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> RawPacket {
+        let total_ip_len = 20 + 20 + payload.len();
+        let mut buf = vec![0u8; 16 + total_ip_len];
+        buf[14..16].copy_from_slice(&0x0800u16.to_be_bytes());
+        buf[16] = 0x45;
+        buf[18..20].copy_from_slice(&(total_ip_len as u16).to_be_bytes());
+        buf[24] = 64;
+        buf[25] = 6;
+        buf[28..32].copy_from_slice(&src_ip);
+        buf[32..36].copy_from_slice(&dst_ip);
+        buf[36..38].copy_from_slice(&sport.to_be_bytes());
+        buf[38..40].copy_from_slice(&dport.to_be_bytes());
+        buf[40..44].copy_from_slice(&seq.to_be_bytes());
+        buf[44..48].copy_from_slice(&ack.to_be_bytes());
+        buf[48] = 0x50;
+        buf[49] = flags;
+        buf[50..52].copy_from_slice(&65535u16.to_be_bytes());
+        buf[56..].copy_from_slice(payload);
+        RawPacket {
+            id: PacketId(id),
+            timestamp_ns: ts_ns,
+            link_type: LinkType::LinuxSll,
+            wire_len: buf.len() as u32,
+            data: Arc::from(buf),
+            process: None,
+            iface: None,
+            capture_node: None,
+        }
+    }
+
+    #[test]
+    fn engine_caches_frozen_window_and_tracks_late_retrans_and_rst() {
+        let cfg = ProbeConfig {
+            node: "redis-node".to_string(),
+            mode: ProbeMode::Full,
+            ring_mb: Some(8),
+            max_window_packets: 16,
+            ..ProbeConfig::default()
+        };
+        let mut engine = ProbeEngine::with_mem_available(cfg, Some(4096));
+
+        let req = b"*3\r\n$7\r\nEVALSHA\r\n$8\r\nabcd1234\r\n$1\r\n0\r\n";
+        let resp = b":1\r\n";
+        let mut c_seq = 1000u32;
+        let mut s_seq = 5000u32;
+        let mut id = 1u64;
+
+        // Push 200 Redis request/response pairs (400 packets >> 16-packet window).
+        for round in 0..200u64 {
+            let t = 1_000_000_000 + round * 1_000_000;
+            engine.ingest(build_tcp_ipv4_sll_packet(
+                id,
+                t,
+                [192, 40, 0, 219],
+                [192, 40, 0, 215],
+                40636,
+                6379,
+                c_seq,
+                s_seq,
+                0x18,
+                req,
+            ));
+            c_seq = c_seq.wrapping_add(req.len() as u32);
+            id += 1;
+
+            engine.ingest(build_tcp_ipv4_sll_packet(
+                id,
+                t + 200_000,
+                [192, 40, 0, 215],
+                [192, 40, 0, 219],
+                6379,
+                40636,
+                s_seq,
+                c_seq,
+                0x18,
+                resp,
+            ));
+            s_seq = s_seq.wrapping_add(resp.len() as u32);
+            id += 1;
+
+            if round % 25 == 24 {
+                let batch = engine.flush_batch().expect("dirty batch");
+                assert_eq!(batch.deltas.len(), 1);
+                assert_eq!(batch.deltas[0].app_proto, "Redis");
+                assert!(!batch.deltas[0].txs.is_empty());
+            }
+        }
+
+        // Inject a late TCP retransmission + late TCP RST well after window froze.
+        engine.ingest(build_tcp_ipv4_sll_packet(
+            id,
+            2_000_000_000,
+            [192, 40, 0, 219],
+            [192, 40, 0, 215],
+            40636,
+            6379,
+            c_seq.wrapping_sub(req.len() as u32),
+            s_seq,
+            0x18,
+            req,
+        ));
+        id += 1;
+        engine.ingest(build_tcp_ipv4_sll_packet(
+            id,
+            2_001_000_000,
+            [192, 40, 0, 215],
+            [192, 40, 0, 219],
+            6379,
+            40636,
+            s_seq,
+            c_seq,
+            0x14, // RST + ACK
+            &[],
+        ));
+
+        let final_batch = engine.flush_batch().expect("final batch");
+        let delta = &final_batch.deltas[0];
+        assert_eq!(delta.packet_count, 402);
+        assert_eq!(delta.app_proto, "Redis");
+        assert!(
+            delta.retrans_count >= 1,
+            "should detect late TCP retransmission"
+        );
+        assert_eq!(
+            delta.severity, "error",
+            "should upgrade severity on late RST"
+        );
+        assert!(delta.closed);
+        assert!(delta.findings.iter().any(|f| f.category == "tcp_rst"));
+        assert!(delta.findings.iter().any(|f| f.category == "tcp_retrans"));
+
+        // On-demand fetch should export all 402 packets with capture_node stamped.
+        let raw = engine.fetch_flow(1, delta.flow_id);
+        assert_eq!(raw.status, FlowRawStatus::Ok);
+        assert_eq!(raw.packet_count, 402);
+        let decoded =
+            read_capture(&gunzip_bytes(&raw.pcapng_gz, MAX_FRAME_BYTES).unwrap()).unwrap();
+        assert_eq!(decoded.len(), 402);
+        assert!(
+            decoded
+                .iter()
+                .all(|p| p.capture_node.as_deref() == Some("redis-node"))
+        );
+    }
+
+    #[test]
+    fn engine_busy_redis_workload_benchmark() {
+        let cfg = ProbeConfig {
+            node: "bench-215".to_string(),
+            mode: ProbeMode::Full,
+            ring_mb: Some(32),
+            ..ProbeConfig::default()
+        };
+        let mut engine = ProbeEngine::with_mem_available(cfg, Some(4096));
+
+        let req = b"*3\r\n$7\r\nEVALSHA\r\n$40\r\n833b860df4a359b7c90e5443c0b0c4894250c265\r\n$1\r\n0\r\n";
+        let resp = b":1\r\n";
+        let mut packets = Vec::with_capacity(12_000);
+        let mut seqs = vec![(1000u32, 5000u32); 55];
+
+        // 55 active flows, 12,000 packets (~6 seconds at 2,000 pkt/s), flushed every 1,000 pkts (500ms).
+        for i in 0..12_000u64 {
+            let flow_idx = if i % 4 != 0 {
+                0usize // Hot Redis flow gets 75% of packets (~9,000 pkts)
+            } else {
+                ((i / 4) as usize) % 55
+            };
+            let sport = 40000 + flow_idx as u16;
+            let (c_seq, s_seq) = &mut seqs[flow_idx];
+            let is_req = i % 2 == 0;
+            let pkt = if is_req {
+                let p = build_tcp_ipv4_sll_packet(
+                    i + 1,
+                    1_000_000_000 + i * 500_000,
+                    [192, 40, 0, 219],
+                    [192, 40, 0, 215],
+                    sport,
+                    6379,
+                    *c_seq,
+                    *s_seq,
+                    0x18,
+                    req,
+                );
+                *c_seq = c_seq.wrapping_add(req.len() as u32);
+                p
+            } else {
+                let p = build_tcp_ipv4_sll_packet(
+                    i + 1,
+                    1_000_000_000 + i * 500_000,
+                    [192, 40, 0, 215],
+                    [192, 40, 0, 219],
+                    6379,
+                    sport,
+                    *s_seq,
+                    *c_seq,
+                    0x18,
+                    resp,
+                );
+                *s_seq = s_seq.wrapping_add(resp.len() as u32);
+                p
+            };
+            packets.push(pkt);
+        }
+
+        let start = std::time::Instant::now();
+        for (idx, pkt) in packets.into_iter().enumerate() {
+            engine.ingest(pkt);
+            if idx % 1000 == 999
+                && let Some(batch) = engine.flush_batch()
+            {
+                let json = serde_json::to_vec(&batch).unwrap();
+                let gz = gzip_bytes(&json).unwrap();
+                engine.record_wire_bytes(gz.len());
+            }
+        }
+        let cold_elapsed = start.elapsed();
+
+        // Steady-state phase: another 12,000 pkts (6s @ 2,000 pkt/s) across the same active flows.
+        let mut steady_packets = Vec::with_capacity(12_000);
+        for i in 12_000u64..24_000u64 {
+            let flow_idx = if i % 4 != 0 {
+                0usize
+            } else {
+                ((i / 4) as usize) % 55
+            };
+            let sport = 40000 + flow_idx as u16;
+            let (c_seq, s_seq) = &mut seqs[flow_idx];
+            let is_req = i % 2 == 0;
+            let pkt = if is_req {
+                let p = build_tcp_ipv4_sll_packet(
+                    i + 1,
+                    1_000_000_000 + i * 500_000,
+                    [192, 40, 0, 219],
+                    [192, 40, 0, 215],
+                    sport,
+                    6379,
+                    *c_seq,
+                    *s_seq,
+                    0x18,
+                    req,
+                );
+                *c_seq = c_seq.wrapping_add(req.len() as u32);
+                p
+            } else {
+                let p = build_tcp_ipv4_sll_packet(
+                    i + 1,
+                    1_000_000_000 + i * 500_000,
+                    [192, 40, 0, 215],
+                    [192, 40, 0, 219],
+                    6379,
+                    sport,
+                    *s_seq,
+                    *c_seq,
+                    0x18,
+                    resp,
+                );
+                *s_seq = s_seq.wrapping_add(resp.len() as u32);
+                p
+            };
+            steady_packets.push(pkt);
+        }
+        let steady_start = std::time::Instant::now();
+        for (idx, pkt) in steady_packets.into_iter().enumerate() {
+            engine.ingest(pkt);
+            if idx % 1000 == 999
+                && let Some(batch) = engine.flush_batch()
+            {
+                let json = serde_json::to_vec(&batch).unwrap();
+                let gz = gzip_bytes(&json).unwrap();
+                engine.record_wire_bytes(gz.len());
+            }
+        }
+        let steady_elapsed = steady_start.elapsed();
+
+        let st = engine.stats();
+        assert_eq!(st.raw_packets_in, 24_000);
+        assert_eq!(st.active_flows, 55);
+        let cold_cpu_pct = (cold_elapsed.as_secs_f64() / 6.0) * 100.0;
+        let steady_cpu_pct = (steady_elapsed.as_secs_f64() / 6.0) * 100.0;
+        eprintln!(
+            "[probe bench] cold(12k pkts/55 new flows): {:?} ({:.2}% of 1 core @ 2k pkt/s) | steady(12k pkts): {:?} ({:.2}% of 1 core @ 2k pkt/s) | wire={}B",
+            cold_elapsed, cold_cpu_pct, steady_elapsed, steady_cpu_pct, st.wire_bytes_out
+        );
     }
 }

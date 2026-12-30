@@ -6,7 +6,7 @@ use std::time::Instant;
 use wirefin_analyzer::{analyze_packets, write_pcapng};
 use wirefin_core::{AppProto, FlowChain, FlowKey, RawPacket, Severity, TransportProto};
 use wirefin_protocol::{
-    TxSeverity, dissect_lower_layers, dissect_protocol_streams, reassemble_flow_streams,
+    TxSeverity, dissect_protocol_streams, extract_flow_tuple, reassemble_flow_streams,
 };
 
 use crate::protocol::{
@@ -17,6 +17,8 @@ use crate::ring::PacketRingBuffer;
 
 const MAX_TX_SUMMARIES_PER_FLOW: usize = 8;
 const MAX_RING_MB: usize = 128;
+/// Wrapping TCP sequence lookback threshold (16 MiB) for O(1) late retransmission tracking.
+const LATE_RETRANS_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Reads Linux `MemAvailable` in MiB from `/proc/meminfo` using pure `std::fs`.
 pub fn read_linux_mem_available_mb() -> Option<u64> {
@@ -86,7 +88,7 @@ impl Default for ProbeConfig {
             mode: ProbeMode::Auto,
             ring_mb: None,
             max_flows: None,
-            flush_ms: 400,
+            flush_ms: 500,
             stats_ms: 1000,
             max_window_packets: 48,
             max_window_bytes: 128 * 1024,
@@ -103,10 +105,24 @@ struct FlowEntry {
     packet_count: u64,
     byte_count: u64,
     closed: bool,
-    dirty: bool,
+    /// Set whenever counters, timestamps, or L4 flags changed since the last flush.
+    meta_dirty: bool,
+    /// Set ONLY when a new packet was added into `window`, triggering L7 re-dissection.
+    window_dirty: bool,
+    /// Set once `window` reaches packet/byte cap so hot flows stay on the O(1) fast path.
+    window_frozen: bool,
+    /// True if a TCP RST arrived after `window` froze (ensures late resets are never missed).
+    saw_late_rst: bool,
+    /// Lightweight per-direction highest TCP `seq + payload_len` for O(1) late retransmission detection.
+    max_tcp_end_seq: [Option<u32>; 2],
+    /// TCP retransmissions observed after `window` froze.
+    late_retrans_count: u32,
     last_update_seq: u64,
     window: Vec<RawPacket>,
     window_bytes: usize,
+    /// Cached L7 dissection result reused across flushes once `window_dirty` is false.
+    cached_delta: Option<ProbeFlowDelta>,
+    cached_anomaly: bool,
     anomaly_committed: bool,
 }
 
@@ -219,28 +235,26 @@ impl ProbeEngine {
     }
 
     /// Ingests a single raw packet into the bounded flow table and (if enabled) ring buffer.
-    pub fn ingest(&mut self, mut pkt: RawPacket) {
-        if pkt.capture_node.is_none() {
-            pkt.capture_node = Some(self.config.node.clone());
-        }
+    ///
+    /// Uses the zero-allocation [`extract_flow_tuple`] fast path and avoids cloning the node
+    /// string on hot-path ring packets; `capture_node` is stamped lazily on the bounded
+    /// dissection window and on-demand `fetch_flow` exports.
+    pub fn ingest(&mut self, pkt: RawPacket) {
         self.raw_packets_in = self.raw_packets_in.saturating_add(1);
         self.raw_bytes_in = self.raw_bytes_in.saturating_add(pkt.data.len() as u64);
 
-        let Ok(lower) = dissect_lower_layers(&pkt.data, pkt.link_type, pkt.wire_len) else {
-            return;
-        };
-        let (Some(src), Some(dst), Some(proto)) = (lower.src, lower.dst, lower.transport) else {
+        let Some(tuple) = extract_flow_tuple(&pkt.data, pkt.link_type) else {
             return;
         };
         let key = FlowKey {
-            proto,
-            client: src,
-            server: dst,
+            proto: tuple.transport,
+            client: tuple.src,
+            server: tuple.dst,
         }
         .canonical();
 
-        let is_rst = lower.tcp_flags.is_some_and(|f| f.rst());
-        let is_fin = lower.tcp_flags.is_some_and(|f| f.fin());
+        let is_rst = tuple.tcp_flags.is_some_and(|f| f.rst());
+        let is_fin = tuple.tcp_flags.is_some_and(|f| f.fin());
 
         if !self.flows.contains_key(&key) {
             while self.flows.len() >= self.max_flows {
@@ -251,16 +265,23 @@ impl ProbeEngine {
             let entry = FlowEntry {
                 flow_id,
                 key,
-                proto,
+                proto: tuple.transport,
                 start_ns: pkt.timestamp_ns,
                 end_ns: pkt.timestamp_ns,
                 packet_count: 0,
                 byte_count: 0,
                 closed: false,
-                dirty: true,
+                meta_dirty: true,
+                window_dirty: false,
+                window_frozen: false,
+                saw_late_rst: false,
+                max_tcp_end_seq: [None, None],
+                late_retrans_count: 0,
                 last_update_seq: 0,
                 window: Vec::new(),
                 window_bytes: 0,
+                cached_delta: None,
+                cached_anomaly: false,
                 anomaly_committed: false,
             };
             self.flows.insert(key, entry);
@@ -268,6 +289,7 @@ impl ProbeEngine {
 
         let seq = self.update_clock;
         self.update_clock = self.update_clock.saturating_add(1);
+        let dir_idx = usize::from(tuple.src != key.client);
 
         let (flow_id, should_commit_rst, already_committed) = {
             let entry = self.flows.get_mut(&key).expect("flow just inserted");
@@ -282,15 +304,59 @@ impl ProbeEngine {
             if is_rst || is_fin {
                 entry.closed = true;
             }
-            entry.dirty = true;
+            entry.meta_dirty = true;
             entry.last_update_seq = seq;
 
             let pkt_len = pkt.data.len();
-            if entry.window.len() < self.config.max_window_packets
-                && entry.window_bytes.saturating_add(pkt_len) <= self.config.max_window_bytes
+            let was_frozen = entry.window_frozen;
+            if !was_frozen {
+                if entry.window.len() < self.config.max_window_packets
+                    && entry.window_bytes.saturating_add(pkt_len) <= self.config.max_window_bytes
+                {
+                    let mut wp = pkt.clone();
+                    if wp.capture_node.is_none() {
+                        wp.capture_node = Some(self.config.node.clone());
+                    }
+                    entry.window_bytes = entry.window_bytes.saturating_add(pkt_len);
+                    entry.window.push(wp);
+                    entry.window_dirty = true;
+                    if entry.window.len() >= self.config.max_window_packets
+                        || entry.window_bytes >= self.config.max_window_bytes
+                    {
+                        entry.window_frozen = true;
+                    }
+                } else {
+                    entry.window_frozen = true;
+                }
+            } else if is_rst {
+                // Window is already full: track late TCP resets in O(1) without re-dissecting.
+                entry.saw_late_rst = true;
+            }
+
+            // Maintain per-direction TCP sequence watermark across all packets; count late
+            // retransmissions once the window has frozen so long-lived flows stay accurate.
+            if let Some(tcp_seq) = tuple.tcp_seq
+                && tuple.tcp_payload_len > 0
             {
-                entry.window_bytes = entry.window_bytes.saturating_add(pkt_len);
-                entry.window.push(pkt.clone());
+                let seg_end = tcp_seq.wrapping_add(tuple.tcp_payload_len);
+                match entry.max_tcp_end_seq[dir_idx] {
+                    Some(prev_max) => {
+                        if was_frozen {
+                            let behind = prev_max.wrapping_sub(tcp_seq);
+                            if behind > 0 && behind < LATE_RETRANS_WINDOW_BYTES {
+                                entry.late_retrans_count =
+                                    entry.late_retrans_count.saturating_add(1);
+                            }
+                        }
+                        let advance = seg_end.wrapping_sub(prev_max);
+                        if advance > 0 && advance < (1u32 << 31) {
+                            entry.max_tcp_end_seq[dir_idx] = Some(seg_end);
+                        }
+                    }
+                    None => {
+                        entry.max_tcp_end_seq[dir_idx] = Some(seg_end);
+                    }
+                }
             }
 
             let commit_rst =
@@ -307,9 +373,13 @@ impl ProbeEngine {
             }
             ProbeMode::Anomaly => {
                 if should_commit_rst {
-                    if let Some(entry) = self.flows.get(&key) {
+                    if let Some(entry) = self.flows.get_mut(&key) {
                         for wp in &entry.window {
                             self.ring.push(flow_id, wp.clone());
+                        }
+                        if entry.window_frozen && entry.cached_delta.is_some() {
+                            entry.window.clear();
+                            entry.window.shrink_to_fit();
                         }
                     }
                     // Also push current packet if it didn't fit in the window.
@@ -322,12 +392,16 @@ impl ProbeEngine {
         }
     }
 
-    /// Re-analyzes dirty flows on their bounded windows and emits an incremental batch.
+    /// Emits an incremental batch for dirty flows.
+    ///
+    /// Full L2-L7 dissection runs ONLY when a flow's bounded window received new packets
+    /// (`window_dirty`). Once the window freezes, subsequent flushes reuse `cached_delta` in O(1),
+    /// updating counters, timestamps, `has_raw`, and late L4 anomaly signals without re-parsing.
     pub fn flush_batch(&mut self) -> Option<ProbeEventBatch> {
         let dirty_keys: Vec<FlowKey> = self
             .flows
             .iter()
-            .filter_map(|(k, e)| e.dirty.then_some(*k))
+            .filter_map(|(k, e)| (e.meta_dirty || e.window_dirty).then_some(*k))
             .collect();
 
         if dirty_keys.is_empty() && self.pending_removed_flow_ids.is_empty() {
@@ -339,26 +413,103 @@ impl ProbeEngine {
             let Some(entry) = self.flows.get_mut(&key) else {
                 continue;
             };
-            entry.dirty = false;
+            entry.meta_dirty = false;
 
-            let chains = if entry.window.is_empty() {
-                Vec::new()
-            } else {
-                analyze_packets(&entry.window)
-            };
+            if entry.window_dirty || entry.cached_delta.is_none() {
+                entry.window_dirty = false;
+                let chains = if entry.window.is_empty() {
+                    Vec::new()
+                } else {
+                    analyze_packets(&entry.window)
+                };
 
-            let (delta, is_anomaly) =
-                build_flow_delta(entry, chains.first(), self.ring.has_flow(entry.flow_id));
+                let (base_delta, is_anomaly) =
+                    build_flow_delta(entry, chains.first(), self.ring.has_flow(entry.flow_id));
+                entry.cached_delta = Some(base_delta);
+                entry.cached_anomaly = is_anomaly;
 
-            if self.effective_mode == ProbeMode::Anomaly && !entry.anomaly_committed && is_anomaly {
+                if self.effective_mode == ProbeMode::Anomaly
+                    && !entry.anomaly_committed
+                    && is_anomaly
+                {
+                    entry.anomaly_committed = true;
+                    for wp in &entry.window {
+                        self.ring.push(entry.flow_id, wp.clone());
+                    }
+                }
+
+                // Release duplicate window packet references once frozen & no longer needed for
+                // deferred anomaly commits (reclaims RAM in Full and EventsOnly modes).
+                if entry.window_frozen
+                    && (self.effective_mode != ProbeMode::Anomaly || entry.anomaly_committed)
+                    && !entry.window.is_empty()
+                {
+                    entry.window.clear();
+                    entry.window.shrink_to_fit();
+                }
+            } else if self.effective_mode == ProbeMode::Anomaly
+                && !entry.anomaly_committed
+                && (entry.saw_late_rst || entry.late_retrans_count > 0)
+            {
                 entry.anomaly_committed = true;
                 for wp in &entry.window {
                     self.ring.push(entry.flow_id, wp.clone());
                 }
+                entry.window.clear();
+                entry.window.shrink_to_fit();
             }
 
-            let mut delta = delta;
+            let mut delta = entry
+                .cached_delta
+                .clone()
+                .expect("cached_delta populated above");
+            delta.start_ns = entry.start_ns;
+            delta.end_ns = entry.end_ns;
+            delta.packet_count = entry.packet_count;
+            delta.byte_count = entry.byte_count;
+            delta.closed = entry.closed;
             delta.has_raw = self.ring.has_flow(entry.flow_id);
+
+            if entry.late_retrans_count > 0 {
+                let total_retrans = delta.retrans_count.saturating_add(entry.late_retrans_count);
+                delta.retrans_count = total_retrans;
+                if let Some(existing) = delta
+                    .findings
+                    .iter_mut()
+                    .find(|f| f.category == "tcp_retrans")
+                {
+                    existing.message = format!("{total_retrans} TCP retransmission(s)");
+                } else {
+                    delta.findings.push(ProbeFindingDto {
+                        severity: "warn".to_string(),
+                        category: "tcp_retrans".to_string(),
+                        message: format!("{total_retrans} TCP retransmission(s)"),
+                        packet_no: None,
+                    });
+                }
+                if delta.severity == "ok" {
+                    delta.severity = "warn".to_string();
+                }
+            }
+
+            if entry.saw_late_rst {
+                delta.severity = "error".to_string();
+                if delta.flag_text.is_none() {
+                    delta.flag_text = Some("TCP RST".to_string());
+                }
+                if !delta.findings.iter().any(|f| {
+                    f.category == "break_event" && f.message.contains("RST")
+                        || f.category == "tcp_rst"
+                }) {
+                    delta.findings.push(ProbeFindingDto {
+                        severity: "error".to_string(),
+                        category: "tcp_rst".to_string(),
+                        message: "Connection reset by peer (TCP RST)".to_string(),
+                        packet_no: None,
+                    });
+                }
+            }
+
             deltas.push(delta);
         }
 
@@ -376,7 +527,7 @@ impl ProbeEngine {
 
     /// Exports buffered raw packets for `flow_id` as a gzip-compressed `.pcapng` frame.
     pub fn fetch_flow(&self, req_id: u64, flow_id: u64) -> FlowRawFrame {
-        let (status, packets) = self.ring.export_flow_packets(flow_id);
+        let (status, mut packets) = self.ring.export_flow_packets(flow_id);
         if status != FlowRawStatus::Ok || packets.is_empty() {
             return FlowRawFrame {
                 req_id,
@@ -385,6 +536,12 @@ impl ProbeEngine {
                 packet_count: 0,
                 pcapng_gz: Vec::new(),
             };
+        }
+        // Lazily stamp capture_node so hot-path ingest never allocates a per-packet String.
+        for pkt in &mut packets {
+            if pkt.capture_node.is_none() {
+                pkt.capture_node = Some(self.config.node.clone());
+            }
         }
         let pcapng = write_pcapng(&packets);
         let pcapng_gz = gzip_bytes(&pcapng).unwrap_or_default();
@@ -477,24 +634,40 @@ fn build_flow_delta(
         })
         .collect();
 
-    let streams = reassemble_flow_streams(chain);
-    let retrans_count = streams
-        .outbound
-        .retransmit_count
-        .saturating_add(streams.inbound.retransmit_count) as u32;
-
-    let default_scheme = match chain.app_proto {
-        AppProto::Https | AppProto::Tls => "https",
-        _ => "http",
+    let (retrans_count, stream_txs) = match chain.key.proto {
+        TransportProto::Tcp | TransportProto::Udp => {
+            let streams = reassemble_flow_streams(chain);
+            let retrans = streams
+                .outbound
+                .retransmit_count
+                .saturating_add(streams.inbound.retransmit_count) as u32;
+            // Skip cleartext L7 stream detectors on encrypted TLS/HTTPS/SSH streams (no keylog in probe).
+            let is_encrypted_stream = matches!(chain.app_proto, AppProto::Tls | AppProto::Https)
+                || (chain.key.proto == TransportProto::Tcp
+                    && (chain.key.client.port == 22 || chain.key.server.port == 22));
+            if is_encrypted_stream {
+                (retrans, Vec::new())
+            } else {
+                let default_scheme = match chain.app_proto {
+                    AppProto::Https | AppProto::Tls => "https",
+                    _ => "http",
+                };
+                let hint_h2 = chain.app_proto == AppProto::Grpc || chain.key.server.port == 50051;
+                let stream_out = dissect_protocol_streams(
+                    &streams.outbound,
+                    &streams.inbound,
+                    default_scheme,
+                    hint_h2,
+                );
+                (retrans, stream_out.transactions)
+            }
+        }
+        _ => (0, Vec::new()),
     };
-    let hint_h2 = chain.app_proto == AppProto::Grpc || chain.key.server.port == 50051;
-    let stream_out =
-        dissect_protocol_streams(&streams.outbound, &streams.inbound, default_scheme, hint_h2);
 
-    let total_txs = stream_out.transactions.len();
+    let total_txs = stream_txs.len();
     let skip_txs = total_txs.saturating_sub(MAX_TX_SUMMARIES_PER_FLOW);
-    let txs: Vec<ProbeTxDto> = stream_out
-        .transactions
+    let txs: Vec<ProbeTxDto> = stream_txs
         .iter()
         .skip(skip_txs)
         .map(|tx| ProbeTxDto {
@@ -520,7 +693,7 @@ fn build_flow_delta(
             });
         }
     }
-    for tx in &stream_out.transactions {
+    for tx in &stream_txs {
         if tx.severity != TxSeverity::Ok
             && let Some(ref detail) = tx.error_detail
         {

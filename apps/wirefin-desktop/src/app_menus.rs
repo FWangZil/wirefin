@@ -24,8 +24,8 @@ actions!(
         CloseCapture,
         ExportCurrentFlow,
         ExportFilteredFlows,
+        NewCapture,
         ToggleLiveCapture,
-        ResumeLastCapture,
         OpenInterfacePicker,
         OpenRemoteSshCapture,
         ToggleTheme,
@@ -98,13 +98,13 @@ pub fn bind_app_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-w", CloseCapture, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-n", NewCapture, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-n", NewCapture, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-r", ResumeLastCapture, Some(ROOT_CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-alt-r", ResumeLastCapture, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -248,16 +248,16 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
     let file_menu = Menu::new(t("menu.file")).items(file_items);
 
     let capture_menu = Menu::new(t("menu.capture")).items([
+        MenuItem::action(t("menu.capture.new"), NewCapture),
         MenuItem::action(
             if state.capture_running {
                 t("menu.file.stop_capture")
             } else {
-                t("menu.file.start_capture")
+                t("menu.capture.resume")
             },
             ToggleLiveCapture,
-        ),
-        MenuItem::action(t("menu.capture.resume"), ResumeLastCapture)
-            .disabled(state.capture_running || !state.has_last_capture),
+        )
+        .disabled(!state.capture_running && !state.has_last_capture),
         MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
         MenuItem::action(t("menu.file.remote_ssh"), OpenRemoteSshCapture),
         MenuItem::separator(),
@@ -400,26 +400,32 @@ mod tests {
     }
 
     #[test]
-    fn resume_last_capture_menu_tracks_running_and_history_state() {
-        let resume_disabled = |state: AppMenuState| {
+    fn new_and_resume_stop_capture_menu_track_running_and_history_state() {
+        let capture_items = |state: AppMenuState| -> Vec<(String, bool)> {
             let menus = build_shared_menus(state, false);
-            menus[1].items.iter().find_map(|item| match item {
-                MenuItem::Action { name, disabled, .. }
-                    if name.as_ref() == "Resume Last Capture" =>
-                {
-                    Some(*disabled)
-                }
-                _ => None,
-            })
+            menus[1]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Action { name, disabled, .. } => Some((name.to_string(), *disabled)),
+                    _ => None,
+                })
+                .collect()
         };
 
         let mut st = AppMenuState::initial(UiLang::EnUs);
-        assert_eq!(resume_disabled(st), Some(true));
+        let items0 = capture_items(st);
+        assert_eq!(items0[0], ("New Capture…".to_string(), false));
+        assert_eq!(items0[1], ("Resume Capture".to_string(), true));
 
         st.has_last_capture = true;
-        assert_eq!(resume_disabled(st), Some(false));
+        let items1 = capture_items(st);
+        assert_eq!(items1[0], ("New Capture…".to_string(), false));
+        assert_eq!(items1[1], ("Resume Capture".to_string(), false));
 
         st.capture_running = true;
-        assert_eq!(resume_disabled(st), Some(true));
+        let items2 = capture_items(st);
+        assert_eq!(items2[0], ("New Capture…".to_string(), false));
+        assert_eq!(items2[1], ("Stop Capture".to_string(), false));
     }
 }
