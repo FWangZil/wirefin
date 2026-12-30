@@ -5,6 +5,28 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.14] - 2026-12-30
+
+### Performance / 性能优化
+- **蜂群探针（`wirefin-probe`）服务端 CPU 降至个位数（Zero-Accuracy-Loss Probe CPU Optimization）**：
+  - **消除冻结窗口重复全量拆包**：将流状态拆分为 `window_dirty`（仅窗口新增报文时执行 L7 拆包并缓存 `cached_delta`）与 `meta_dirty`（窗口满 48 包冻结后按 O(1) 增量更新包数、字节数、结束时间与 `has_raw`），并在 `Full` / `EventsOnly` 模式下冻结分析完成后即刻释放重复窗口引用以降低常驻内存；对加密流（TLS / HTTPS / SSH）跳过无效明文 L7 探测。
+  - **精度不降反升**：在窗口冻结后新增 O(1) 轻量级双向 TCP 序列号水位与 `RST` 追踪，高并发长连接后期发生的 TCP 重传与 `TCP RST` 异常同样可精准捕获并上报。
+  - **零堆分配 L2–L4 快速五元组解析（`extract_flow_tuple`）**：在 `wirefin-protocol` 新增零分配快速包头解析器，完整覆盖 Ethernet / 802.1Q·802.1ad VLAN / Linux SLL·SLL2 / Loopback / RawIp、IPv4 / IPv6（含扩展头）、ARP / LLDP / IS-IS / STP、TCP / UDP / ICMP / ICMPv6，替代热路径中构造完整 UI 字段树的 `dissect_lower_layers`。
+  - **环形缓冲去 HashMap 化 & I/O 减负**：将原始 `RawPacket` 直接内嵌至连续单调 `VecDeque<RingSlot>`（按 `seq - base_seq` O(1) 下标直取），移除二级 `HashMap<u64, RawPacket>` 与每包重复哈希；FIFO 读缓冲扩容至 `64 KB`、取消热路径每包克隆 `capture_node` 字符串、批量排空上限提至 `1024` 并预分配 `gzip` 缓冲。
+  - **实测基准**：2,000 pkt/s、55 条活跃流（含高频 Redis `EVALSHA` 洪峰）下，稳态单核 CPU 开销降至低个位数。
+
+### Improvements & Fixes / 体验优化与问题修复
+- **重构「捕获」菜单（`新建抓包…` + `恢复 / 停止抓包`）**：
+  - 将原先的「开始实时抓包…」与单独「恢复上次通道抓包」收敛为 **`新建抓包…`**（`⌘N` / `Ctrl+N`，始终可用，打开多通道抓包配置弹窗）与 **`恢复抓包` / `停止抓包`**（`⌘R` / `Ctrl+R`，运行态点击停止、停止态按原本地/SSH/蜂群多通道一键恢复，首次启动尚无抓包记录时自动置灰）；同步保持底部状态栏精简无多余按钮，并更新快捷键一览与中英词典。
+- **修复蜂群抓包真实报文计数**：
+  - 统一汇总原始包与 Probe 节点上报的真实 `raw_packets_in`（并在收到增量 `Batch` 时即时推进），彻底修复蜂群抓包中左下角卡 `0 pkts`、底栏滞留 `(等待报文…)`、右下角误显示 `flows == pkts` 以及停止后提示 `0 个报文` 的问题；切换文件或重新开抓时同步清理旧探针会话状态。
+- **蜂群模式可观测性与容错加固**：
+  - **断流禁点提示**：抓包停止或远端探针连接断开后，工作台 **「拉取原始包」** 按钮自动置灰并悬停提示重新抓包后再拉取。
+  - **`/dev/shm` `noexec` 快速检测**：远程探针探测阶段同步检查 `/proc/mounts`，若远端未预装探针且 `/dev/shm` 挂载了 `noexec`，立即返回可操作错误并引导前往「工具 → 蜂群模式 (`⌘⇧P`)」安装，不再静默失败。
+  - **启动阶段实时展示 & 完整 `stderr` 日志留存**：探针启动按阶段在底栏实时反馈 `探测探针中…` → `注入临时探针中…` → `启动探针中…`，无论正常停抓还是异常中断，非空 `stderr` 尾部均写入 `wirefin.log.jsonl`。
+
+---
+
 ## [v0.1.13] - 2026-12-30
 
 ### Features / 新增功能
