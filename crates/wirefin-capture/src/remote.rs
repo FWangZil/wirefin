@@ -460,7 +460,7 @@ pub fn build_remote_probe_command() -> String {
         "printf 'WF_OS:%s %s\\n' \"$(uname -s 2>/dev/null)\" \"$(uname -r 2>/dev/null)\"",
         "printf 'WF_ARCH:%s\\n' \"$(uname -m 2>/dev/null)\"",
         "if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'WF_SHM:yes\\n'; else printf 'WF_SHM:no\\n'; fi",
-        "WF_EP=$(command -v wirefin-probe 2>/dev/null || true); [ -z \"$WF_EP\" ] && [ -x /usr/local/bin/wirefin-probe ] && WF_EP=/usr/local/bin/wirefin-probe; printf 'WF_EDGE_PROBE:%s\\n' \"$WF_EP\"; if [ -n \"$WF_EP\" ]; then WF_EPV=$(\"$WF_EP\" --version 2>/dev/null | head -n 1 || true); printf 'WF_EDGE_PROBE_VER:%s\\n' \"$WF_EPV\"; fi",
+        "WF_EP=$(command -v wirefin-probe 2>/dev/null || true); [ -z \"$WF_EP\" ] && [ -x /usr/local/bin/wirefin-probe ] && WF_EP=/usr/local/bin/wirefin-probe; [ -z \"$WF_EP\" ] && [ -n \"$HOME\" ] && [ -x \"$HOME/.local/bin/wirefin-probe\" ] && WF_EP=\"$HOME/.local/bin/wirefin-probe\"; printf 'WF_EDGE_PROBE:%s\\n' \"$WF_EP\"; if [ -n \"$WF_EP\" ]; then WF_EPV=$(\"$WF_EP\" --version 2>/dev/null | head -n 1 || true); printf 'WF_EDGE_PROBE_VER:%s\\n' \"$WF_EPV\"; fi",
         #[cfg(feature = "ebpf-remote")]
         "printf 'WF_KERNEL:%s\\n' \"$(uname -r 2>/dev/null)\"",
         #[cfg(feature = "ebpf-remote")]

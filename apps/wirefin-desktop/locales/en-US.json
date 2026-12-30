@@ -425,7 +425,7 @@
   "ssh.probe.status.non_linux": "Non-Linux target; Probe unavailable (normal SSH capture unaffected)",
   "ssh.probe.status.installed": "Installed · {ver}",
   "ssh.probe.status.ready_shm": "Ready · temp /dev/shm ({arch}); optional server install",
-  "ssh.probe.status.shm_ro": "/dev/shm not writable; install to /usr/local/bin or use normal capture",
+  "ssh.probe.status.shm_ro": "/dev/shm not writable; install to /usr/local/bin or ~/.local/bin, or use normal capture",
   "ssh.probe.status.missing": "Not installed & local {arch} probe missing (normal capture unaffected)",
   "ssh.probe.status.unprobed": "Test host first to check remote Probe status (optional)",
   "ssh.exclude_self": "Exclude SSH",

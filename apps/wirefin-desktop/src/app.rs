@@ -8230,7 +8230,7 @@ impl WirefinApp {
         self.ssh_probe_installing = true;
         self.ssh_probe_action_notice = Some((
             true,
-            crate::i18n::tr("正在通过 SSH 安装 wirefin-probe 到 /usr/local/bin…").to_string(),
+            crate::i18n::tr("正在通过 SSH 安装 wirefin-probe…").to_string(),
         ));
         cx.notify();
 
@@ -8328,10 +8328,14 @@ impl WirefinApp {
         };
         let host_label = cfg.target.effective_label();
         let priv_mode = cfg.privilege_mode;
+        let installed_path = slot
+            .probe_result
+            .as_ref()
+            .and_then(|pr| pr.edge_probe.remote_probe_path.clone());
         self.ssh_probe_installing = true;
         self.ssh_probe_action_notice = Some((
             true,
-            crate::i18n::tr("正在从远端卸载 /usr/local/bin/wirefin-probe…").to_string(),
+            crate::i18n::tr("正在从远端卸载 wirefin-probe…").to_string(),
         ));
         cx.notify();
 
@@ -8340,7 +8344,13 @@ impl WirefinApp {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let transport = OpenSshCliTransport::new();
-                let res = uninstall_remote_edge_probe(&transport, &target, &auth, priv_mode);
+                let res = uninstall_remote_edge_probe(
+                    &transport,
+                    &target,
+                    &auth,
+                    priv_mode,
+                    installed_path.as_deref(),
+                );
                 let _ = tx.send(res);
             });
             let res = loop {
@@ -8382,7 +8392,7 @@ impl WirefinApp {
                         }
                         app.ssh_probe_action_notice = Some((
                             true,
-                            crate::i18n::tr("已卸载远端 /usr/local/bin/wirefin-probe").to_string(),
+                            crate::i18n::tr("已卸载远端 wirefin-probe").to_string(),
                         ));
                     }
                     Err(err) => {

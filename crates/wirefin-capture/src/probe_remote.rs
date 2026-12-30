@@ -32,8 +32,13 @@ const EDGE_PROBE_MAX_BYTES: usize = {
 };
 const EDGE_PROBE_RAW_CHUNK: usize = 24_576;
 
-/// Standard remote installation target used only when the user explicitly installs `wirefin-probe`.
+/// Standard system-wide remote installation target used when the user has root/sudo or
+/// `/usr/local/bin` write permission.
 pub const REMOTE_EDGE_PROBE_INSTALL_PATH: &str = "/usr/local/bin/wirefin-probe";
+
+/// User-local fallback installation path (relative to `$HOME`) used automatically when
+/// installing `wirefin-probe` without `root` or `sudo` privileges.
+pub const REMOTE_EDGE_PROBE_USER_REL_PATH: &str = ".local/bin/wirefin-probe";
 
 /// Configuration for Plan 2 edge-dissection probe capture over SSH (`WFP1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +182,7 @@ pub fn probe_remote_edge_support(
 printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null)\"; \
 WF_PB=$(command -v wirefin-probe 2>/dev/null || true); \
 if [ -z \"$WF_PB\" ] && [ -x /usr/local/bin/wirefin-probe ]; then WF_PB=/usr/local/bin/wirefin-probe; fi; \
+if [ -z \"$WF_PB\" ] && [ -n \"$HOME\" ] && [ -x \"$HOME/.local/bin/wirefin-probe\" ]; then WF_PB=\"$HOME/.local/bin/wirefin-probe\"; fi; \
 printf 'PROBE=%s\\n' \"$WF_PB\"; \
 if [ -n \"$WF_PB\" ]; then printf 'VER=%s\\n' \"$(\"$WF_PB\" --version 2>/dev/null | head -n 1 || true)\"; fi; \
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'SHM=1\\n'; else printf 'SHM=0\\n'; fi";
@@ -388,12 +394,16 @@ fn cleanup_temp_probe(
     );
 }
 
-/// Explicitly installs or upgrades `wirefin-probe` to `/usr/local/bin/wirefin-probe` over the
-/// configured SSH channel. Only called on explicit user action (never during normal capture).
+/// Explicitly installs or upgrades `wirefin-probe` over the configured SSH channel.
+/// Only called on explicit user action (never during normal capture).
 ///
-/// Uses compressed stdin upload into `/dev/shm` first, then atomically installs to
-/// `/usr/local/bin/wirefin-probe` (`0755`), using `sudo -S` via stdin when non-root and
-/// `auth.sudo_password` is provided, and verifies `--version` before returning.
+/// Prefers `/usr/local/bin/wirefin-probe` (`0755`, owned by root when installed via `sudo`) if the
+/// SSH user is root, `/usr/local/bin` is writable, or `sudo` is available; otherwise automatically
+/// falls back to `$HOME/.local/bin/wirefin-probe` in `Auto` / `Direct` modes so non-root users can
+/// install and upgrade without `root` or `sudo`.
+///
+/// Uses an atomic sibling temp-file rename (`cp` -> `chmod 755` -> `mv -f`) so upgrading a running
+/// binary never hits `ETXTBSY`, and verifies `--version` before returning `(installed_path, version)`.
 pub fn install_remote_edge_probe(
     transport: &dyn RemoteExecTransport,
     target: &SshTargetConfig,
@@ -475,18 +485,11 @@ pub fn install_remote_edge_probe(
         }
     }
 
-    let q_dest = posix_shell_quote(REMOTE_EDGE_PROBE_INSTALL_PATH);
     let has_sudo_pw = auth.sudo_password.is_some();
-    let sudo_setup = build_install_sudo_snippet(privilege_mode, has_sudo_pw);
-    let install_cmd = format!(
-        "{sudo_setup}; \
-$WF_SUDO mkdir -p /usr/local/bin && \
-$WF_SUDO mv -f {q_tmp} {q_dest} && \
-$WF_SUDO chmod 755 {q_dest} && \
-{q_dest} --version"
-    );
+    let (install_cmd, sends_sudo_pw) =
+        build_install_command(privilege_mode, has_sudo_pw, &temp_path);
 
-    let res = if has_sudo_pw {
+    let res = if sends_sudo_pw {
         let pw_bytes = format!("{}\n", auth.sudo_password.as_deref().unwrap_or("")).into_bytes();
         match transport.exec_with_stdin(
             target,
@@ -506,7 +509,7 @@ $WF_SUDO chmod 755 {q_dest} && \
     if rc != 0 {
         cleanup_temp_probe(transport, target, auth, &temp_path);
         return Err(CoreError::Capture(format!(
-            "failed installing wirefin-probe to {REMOTE_EDGE_PROBE_INSTALL_PATH}: {}",
+            "failed installing wirefin-probe: {}",
             if stderr.trim().is_empty() {
                 format!("exit status {rc}")
             } else {
@@ -514,26 +517,48 @@ $WF_SUDO chmod 755 {q_dest} && \
             }
         )));
     }
+    let resolved_dest = stdout
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("WF_DEST:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(REMOTE_EDGE_PROBE_INSTALL_PATH)
+        .to_string();
     let version = stdout
         .lines()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().to_string())
-        .unwrap_or_else(|| "wirefin-probe".to_string());
-    Ok((REMOTE_EDGE_PROBE_INSTALL_PATH.to_string(), version))
+        .find_map(|l| {
+            l.strip_prefix("WF_VER:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            stdout
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("WF_DEST:"))
+        })
+        .unwrap_or("wirefin-probe")
+        .to_string();
+    Ok((resolved_dest, version))
 }
 
-/// Explicitly uninstalls `/usr/local/bin/wirefin-probe` from the remote host over SSH.
+/// Explicitly uninstalls `wirefin-probe` from the remote host over SSH.
+///
+/// When `installed_path` points to a user-local path (`~/.local/bin/wirefin-probe`), removes it
+/// directly without `sudo`. Otherwise removes `$HOME/.local/bin/wirefin-probe` if present and the
+/// system path (default `/usr/local/bin/wirefin-probe`), elevating only when required.
 pub fn uninstall_remote_edge_probe(
     transport: &dyn RemoteExecTransport,
     target: &SshTargetConfig,
     auth: &SshRuntimeAuth,
     privilege_mode: RemotePrivilegeMode,
+    installed_path: Option<&str>,
 ) -> Result<(), CoreError> {
-    let q_dest = posix_shell_quote(REMOTE_EDGE_PROBE_INSTALL_PATH);
     let has_sudo_pw = auth.sudo_password.is_some();
-    let sudo_setup = build_install_sudo_snippet(privilege_mode, has_sudo_pw);
-    let cmd = format!("{sudo_setup}; $WF_SUDO rm -f {q_dest} && test ! -e {q_dest}");
-    let res = if has_sudo_pw {
+    let (cmd, sends_sudo_pw) = build_uninstall_command(privilege_mode, has_sudo_pw, installed_path);
+    let res = if sends_sudo_pw {
         let pw_bytes = format!("{}\n", auth.sudo_password.as_deref().unwrap_or("")).into_bytes();
         match transport.exec_with_stdin(target, auth, &cmd, &pw_bytes, Duration::from_secs(15))? {
             Some(r) => r,
@@ -544,8 +569,9 @@ pub fn uninstall_remote_edge_probe(
     };
     let (rc, _, stderr) = res;
     if rc != 0 {
+        let label = installed_path.unwrap_or(REMOTE_EDGE_PROBE_INSTALL_PATH);
         return Err(CoreError::Capture(format!(
-            "failed uninstalling {REMOTE_EDGE_PROBE_INSTALL_PATH}: {}",
+            "failed uninstalling {label}: {}",
             if stderr.trim().is_empty() {
                 format!("exit status {rc}")
             } else {
@@ -556,21 +582,153 @@ pub fn uninstall_remote_edge_probe(
     Ok(())
 }
 
-fn build_install_sudo_snippet(privilege_mode: RemotePrivilegeMode, has_sudo_pw: bool) -> String {
+fn build_install_command(
+    privilege_mode: RemotePrivilegeMode,
+    has_sudo_pw: bool,
+    temp_path: &str,
+) -> (String, bool) {
+    let q_tmp = posix_shell_quote(temp_path);
+    let q_sys = posix_shell_quote(REMOTE_EDGE_PROBE_INSTALL_PATH);
+    let direct_sys = format!(
+        "WF_DEST={q_sys}; \
+mkdir -p /usr/local/bin && \
+cp {q_tmp} \"$WF_DEST.tmp\" && chmod 755 \"$WF_DEST.tmp\" && mv -f \"$WF_DEST.tmp\" \"$WF_DEST\" && \
+rm -f {q_tmp}"
+    );
+    let user_local = format!(
+        "WF_DEST=\"$HOME/{REMOTE_EDGE_PROBE_USER_REL_PATH}\"; \
+mkdir -p \"$HOME/.local/bin\" && \
+cp {q_tmp} \"$WF_DEST.tmp\" && chmod 755 \"$WF_DEST.tmp\" && mv -f \"$WF_DEST.tmp\" \"$WF_DEST\" && \
+rm -f {q_tmp}"
+    );
+    let sudo_atomic_body = "mkdir -p /usr/local/bin && cp \"$1\" \"$2.tmp\" && chmod 755 \"$2.tmp\" && mv -f \"$2.tmp\" \"$2\" || { rm -f \"$2.tmp\"; exit 1; }";
+    let report = " && printf 'WF_DEST:%s\\n' \"$WF_DEST\" && printf 'WF_VER:%s\\n' \"$(\"$WF_DEST\" --version 2>/dev/null | head -n 1 || true)\"";
+
     match privilege_mode {
-        RemotePrivilegeMode::Direct => "WF_SUDO=\"\"".to_string(),
+        RemotePrivilegeMode::Direct => (
+            format!(
+                "if [ \"$(id -u)\" = \"0\" ] || [ -w /usr/local/bin ]; then {direct_sys}; \
+elif [ -n \"$HOME\" ]; then {user_local}; \
+else echo 'wirefin: /usr/local/bin is not writable and $HOME is unset' >&2; exit 1; fi{report}"
+            ),
+            false,
+        ),
         RemotePrivilegeMode::Sudo => {
-            if has_sudo_pw {
-                "WF_SUDO=\"sudo -S -p ''\"".to_string()
+            let sudo_prefix = if has_sudo_pw {
+                "sudo -S -p ''"
             } else {
-                "WF_SUDO=\"sudo -n\"".to_string()
-            }
+                "sudo -n"
+            };
+            (
+                format!(
+                    "if [ \"$(id -u)\" = \"0\" ]; then {direct_sys}; \
+else WF_DEST={q_sys}; {sudo_prefix} sh -c '{sudo_atomic_body}' _ {q_tmp} \"$WF_DEST\" && rm -f {q_tmp}; fi{report}"
+                ),
+                has_sudo_pw,
+            )
         }
         RemotePrivilegeMode::Auto => {
             if has_sudo_pw {
-                "if [ \"$(id -u)\" = \"0\" ] || [ -w /usr/local/bin ]; then WF_SUDO=\"\"; else WF_SUDO=\"sudo -S -p ''\"; fi".to_string()
+                (
+                    format!(
+                        "if [ \"$(id -u)\" = \"0\" ] || [ -w /usr/local/bin ]; then {direct_sys}; \
+elif sudo -S -p '' sh -c '{sudo_atomic_body}' _ {q_tmp} {q_sys} 2>/dev/null; then WF_DEST={q_sys}; rm -f {q_tmp}; \
+elif [ -n \"$HOME\" ]; then {user_local}; \
+else echo 'wirefin: sudo failed and $HOME is unset' >&2; exit 1; fi{report}"
+                    ),
+                    true,
+                )
             } else {
-                "if [ \"$(id -u)\" = \"0\" ] || [ -w /usr/local/bin ]; then WF_SUDO=\"\"; elif sudo -n true 2>/dev/null; then WF_SUDO=\"sudo -n\"; else WF_SUDO=\"\"; fi".to_string()
+                (
+                    format!(
+                        "if [ \"$(id -u)\" = \"0\" ] || [ -w /usr/local/bin ]; then {direct_sys}; \
+elif sudo -n true 2>/dev/null && sudo -n sh -c '{sudo_atomic_body}' _ {q_tmp} {q_sys}; then WF_DEST={q_sys}; rm -f {q_tmp}; \
+elif [ -n \"$HOME\" ]; then {user_local}; \
+else echo 'wirefin: no sudo and $HOME is unset' >&2; exit 1; fi{report}"
+                    ),
+                    false,
+                )
+            }
+        }
+    }
+}
+
+fn build_uninstall_command(
+    privilege_mode: RemotePrivilegeMode,
+    has_sudo_pw: bool,
+    installed_path: Option<&str>,
+) -> (String, bool) {
+    let user_suffix = format!("/{REMOTE_EDGE_PROBE_USER_REL_PATH}");
+    let tilde_user = format!("~/{REMOTE_EDGE_PROBE_USER_REL_PATH}");
+    let is_user_local =
+        installed_path.is_some_and(|p| p == tilde_user || p.ends_with(&user_suffix));
+    if is_user_local {
+        let target_expr = match installed_path {
+            Some(p) if p.starts_with('/') => posix_shell_quote(p),
+            _ => format!("\"$HOME/{REMOTE_EDGE_PROBE_USER_REL_PATH}\""),
+        };
+        return (
+            format!("rm -f {target_expr} && test ! -e {target_expr}"),
+            false,
+        );
+    }
+
+    let sys_path = match installed_path {
+        Some(p) if p.starts_with('/') && p.ends_with("/wirefin-probe") => p,
+        _ => REMOTE_EDGE_PROBE_INSTALL_PATH,
+    };
+    let q_sys = posix_shell_quote(sys_path);
+    let sys_dir = Path::new(sys_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/usr/local/bin");
+    let q_dir = posix_shell_quote(sys_dir);
+    let user_clean = format!(
+        "if [ -n \"$HOME\" ] && [ -e \"$HOME/{REMOTE_EDGE_PROBE_USER_REL_PATH}\" ]; then \
+rm -f \"$HOME/{REMOTE_EDGE_PROBE_USER_REL_PATH}\" && test ! -e \"$HOME/{REMOTE_EDGE_PROBE_USER_REL_PATH}\"; fi"
+    );
+
+    match privilege_mode {
+        RemotePrivilegeMode::Direct => (
+            format!(
+                "{user_clean} && if [ -e {q_sys} ]; then rm -f {q_sys}; fi && test ! -e {q_sys}"
+            ),
+            false,
+        ),
+        RemotePrivilegeMode::Sudo => {
+            let sudo_prefix = if has_sudo_pw {
+                "sudo -S -p ''"
+            } else {
+                "sudo -n"
+            };
+            (
+                format!(
+                    "{user_clean} && if [ -e {q_sys} ]; then \
+if [ \"$(id -u)\" = \"0\" ]; then rm -f {q_sys}; else {sudo_prefix} rm -f {q_sys}; fi; fi && test ! -e {q_sys}"
+                ),
+                has_sudo_pw,
+            )
+        }
+        RemotePrivilegeMode::Auto => {
+            if has_sudo_pw {
+                (
+                    format!(
+                        "{user_clean} && if [ -e {q_sys} ]; then \
+if [ \"$(id -u)\" = \"0\" ] || [ -w {q_dir} ]; then rm -f {q_sys}; else sudo -S -p '' rm -f {q_sys}; fi; fi && test ! -e {q_sys}"
+                    ),
+                    true,
+                )
+            } else {
+                (
+                    format!(
+                        "{user_clean} && if [ -e {q_sys} ]; then \
+if [ \"$(id -u)\" = \"0\" ] || [ -w {q_dir} ]; then rm -f {q_sys}; \
+elif sudo -n true 2>/dev/null; then sudo -n rm -f {q_sys}; \
+else rm -f {q_sys}; fi; fi && test ! -e {q_sys}"
+                    ),
+                    false,
+                )
             }
         }
     }
@@ -858,6 +1016,7 @@ mod tests {
         struct MockTransport {
             commands: Mutex<Vec<String>>,
             uploaded_len: Mutex<usize>,
+            mock_dest: String,
         }
 
         impl RemoteExecTransport for MockTransport {
@@ -880,7 +1039,11 @@ mod tests {
                     ));
                 }
                 if remote_command.contains("--version") {
-                    return Ok((0, "wirefin-probe 0.1.12\n".to_string(), String::new()));
+                    return Ok((
+                        0,
+                        format!("WF_DEST:{}\nWF_VER:wirefin-probe 0.1.12\n", self.mock_dest),
+                        String::new(),
+                    ));
                 }
                 Ok((0, String::new(), String::new()))
             }
@@ -904,7 +1067,7 @@ mod tests {
                 if remote_command.contains("--version") {
                     return Ok(Some((
                         0,
-                        "wirefin-probe 0.1.12\n".to_string(),
+                        format!("WF_DEST:{}\nWF_VER:wirefin-probe 0.1.12\n", self.mock_dest),
                         String::new(),
                     )));
                 }
@@ -926,40 +1089,87 @@ mod tests {
             std::env::temp_dir().join(format!("wirefin-probe-mock-bin-{}", std::process::id()));
         std::fs::write(&tmp, b"\x7fELFwirefin-probe-mock").unwrap();
 
-        let mock = MockTransport {
-            commands: Mutex::new(Vec::new()),
-            uploaded_len: Mutex::new(0),
-        };
         let target = SshTargetConfig {
             host: "10.0.0.12".into(),
             ..Default::default()
         };
         let auth = SshRuntimeAuth::default();
 
+        // Case 1: non-root fallback installs to $HOME/.local/bin/wirefin-probe and uninstalls
+        // without sudo.
+        let user_mock = MockTransport {
+            commands: Mutex::new(Vec::new()),
+            uploaded_len: Mutex::new(0),
+            mock_dest: "/home/alice/.local/bin/wirefin-probe".into(),
+        };
         let (dest, ver) = install_remote_edge_probe(
-            &mock,
+            &user_mock,
             &target,
             &auth,
             RemotePrivilegeMode::Auto,
             Some(&tmp),
-            "test-1",
+            "test-user",
         )
-        .expect("install should succeed");
-        assert_eq!(dest, REMOTE_EDGE_PROBE_INSTALL_PATH);
+        .expect("non-root fallback install should succeed");
+        assert_eq!(dest, "/home/alice/.local/bin/wirefin-probe");
         assert_eq!(ver, "wirefin-probe 0.1.12");
-        assert_eq!(*mock.uploaded_len.lock().unwrap(), 22);
+        assert_eq!(*user_mock.uploaded_len.lock().unwrap(), 22);
 
-        uninstall_remote_edge_probe(&mock, &target, &auth, RemotePrivilegeMode::Auto)
-            .expect("uninstall should succeed");
-        let cmds = mock.commands.lock().unwrap();
-        assert!(
-            cmds.iter()
-                .any(|c| c.contains("mv -f") && c.contains("/usr/local/bin/wirefin-probe"))
-        );
-        assert!(
-            cmds.iter()
-                .any(|c| c.contains("rm -f") && c.contains("/usr/local/bin/wirefin-probe"))
-        );
+        uninstall_remote_edge_probe(
+            &user_mock,
+            &target,
+            &auth,
+            RemotePrivilegeMode::Auto,
+            Some("/home/alice/.local/bin/wirefin-probe"),
+        )
+        .expect("user-local uninstall should succeed");
+        {
+            let cmds = user_mock.commands.lock().unwrap();
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("$HOME/.local/bin/wirefin-probe")
+                        && c.contains("/usr/local/bin/wirefin-probe"))
+            );
+            let uninstall_cmd = cmds.last().unwrap();
+            assert!(uninstall_cmd.contains("/home/alice/.local/bin/wirefin-probe"));
+            assert!(!uninstall_cmd.contains("sudo"));
+        }
+
+        // Case 2: system install to /usr/local/bin/wirefin-probe and uninstall cleans both paths.
+        let sys_mock = MockTransport {
+            commands: Mutex::new(Vec::new()),
+            uploaded_len: Mutex::new(0),
+            mock_dest: REMOTE_EDGE_PROBE_INSTALL_PATH.into(),
+        };
+        let (dest2, ver2) = install_remote_edge_probe(
+            &sys_mock,
+            &target,
+            &auth,
+            RemotePrivilegeMode::Direct,
+            Some(&tmp),
+            "test-sys",
+        )
+        .expect("direct install should succeed");
+        assert_eq!(dest2, REMOTE_EDGE_PROBE_INSTALL_PATH);
+        assert_eq!(ver2, "wirefin-probe 0.1.12");
+
+        uninstall_remote_edge_probe(
+            &sys_mock,
+            &target,
+            &auth,
+            RemotePrivilegeMode::Auto,
+            Some(REMOTE_EDGE_PROBE_INSTALL_PATH),
+        )
+        .expect("system uninstall should succeed");
+        {
+            let cmds = sys_mock.commands.lock().unwrap();
+            assert!(cmds.iter().any(|c| c.contains("mv -f")
+                && c.contains("/usr/local/bin/wirefin-probe")
+                && c.contains("$HOME/.local/bin/wirefin-probe")));
+            let uninstall_cmd = cmds.last().unwrap();
+            assert!(uninstall_cmd.contains("/usr/local/bin/wirefin-probe"));
+            assert!(uninstall_cmd.contains("$HOME/.local/bin/wirefin-probe"));
+        }
 
         let _ = std::fs::remove_file(&tmp);
     }
