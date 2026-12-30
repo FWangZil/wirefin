@@ -248,6 +248,7 @@ pub struct RemoteProbeResult {
     pub interfaces: Vec<InterfaceInfo>,
     #[cfg(feature = "ebpf-remote")]
     pub ebpf: RemoteEbpfCapability,
+    pub edge_probe: crate::probe_remote::RemoteEdgeProbeCapability,
     /// Remote Unix wall-clock timestamp in milliseconds captured during probe (if available).
     pub remote_epoch_ms: Option<i64>,
     /// Estimated clock offset in milliseconds (`local_mid_ms - remote_epoch_ms`).
@@ -457,14 +458,13 @@ pub fn build_remote_probe_command() -> String {
         "printf 'WF_HOST:%s\\n' \"$(hostname 2>/dev/null || uname -n)\"",
         "WF_MS=$(date +%s%3N 2>/dev/null); case \"$WF_MS\" in *[!0-9]*|\"\") WF_MS=\"$(date +%s 2>/dev/null)000\" ;; esac; printf 'WF_EPOCH_MS:%s\\n' \"$WF_MS\"",
         "printf 'WF_OS:%s %s\\n' \"$(uname -s 2>/dev/null)\" \"$(uname -r 2>/dev/null)\"",
-        #[cfg(feature = "ebpf-remote")]
         "printf 'WF_ARCH:%s\\n' \"$(uname -m 2>/dev/null)\"",
+        "if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'WF_SHM:yes\\n'; else printf 'WF_SHM:no\\n'; fi",
+        "WF_EP=$(command -v wirefin-probe 2>/dev/null || true); [ -z \"$WF_EP\" ] && [ -x /usr/local/bin/wirefin-probe ] && WF_EP=/usr/local/bin/wirefin-probe; printf 'WF_EDGE_PROBE:%s\\n' \"$WF_EP\"; if [ -n \"$WF_EP\" ]; then WF_EPV=$(\"$WF_EP\" --version 2>/dev/null | head -n 1 || true); printf 'WF_EDGE_PROBE_VER:%s\\n' \"$WF_EPV\"; fi",
         #[cfg(feature = "ebpf-remote")]
         "printf 'WF_KERNEL:%s\\n' \"$(uname -r 2>/dev/null)\"",
         #[cfg(feature = "ebpf-remote")]
         "if [ -r /sys/kernel/btf/vmlinux ]; then printf 'WF_BTF:yes\\n'; else printf 'WF_BTF:no\\n'; fi",
-        #[cfg(feature = "ebpf-remote")]
-        "if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'WF_SHM:yes\\n'; else printf 'WF_SHM:no\\n'; fi",
         #[cfg(feature = "ebpf-remote")]
         "WF_WE=$(command -v wirefin-ebpf 2>/dev/null || true); printf 'WF_WF_EBPF:%s\\n' \"$WF_WE\"",
         #[cfg(feature = "ebpf-remote")]
@@ -486,14 +486,14 @@ pub fn build_remote_probe_command() -> String {
 pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
     let mut hostname = String::new();
     let mut os_hint = String::new();
-    #[cfg(feature = "ebpf-remote")]
     let mut arch = String::new();
+    let mut shm_writable = false;
+    let mut remote_edge_probe: Option<String> = None;
+    let mut remote_edge_probe_ver: Option<String> = None;
     #[cfg(feature = "ebpf-remote")]
     let mut kernel_release = String::new();
     #[cfg(feature = "ebpf-remote")]
     let mut btf_available = false;
-    #[cfg(feature = "ebpf-remote")]
-    let mut shm_writable = false;
     #[cfg(feature = "ebpf-remote")]
     let mut remote_wirefin_ebpf: Option<String> = None;
     #[cfg(feature = "ebpf-remote")]
@@ -555,15 +555,16 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
             remote_epoch_ms = val.trim().parse::<i64>().ok();
         } else if let Some(val) = trimmed.strip_prefix("WF_OS:") {
             os_hint = val.trim().to_string();
-        } else if cfg!(feature = "ebpf-remote") && trimmed.starts_with("WF_ARCH:") {
-            #[cfg(feature = "ebpf-remote")]
-            {
-                arch = trimmed
-                    .strip_prefix("WF_ARCH:")
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-            }
+        } else if let Some(val) = trimmed.strip_prefix("WF_ARCH:") {
+            arch = val.trim().to_string();
+        } else if let Some(val) = trimmed.strip_prefix("WF_SHM:") {
+            shm_writable = val.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = trimmed.strip_prefix("WF_EDGE_PROBE:") {
+            let v = val.trim();
+            remote_edge_probe = (!v.is_empty()).then(|| v.to_string());
+        } else if let Some(val) = trimmed.strip_prefix("WF_EDGE_PROBE_VER:") {
+            let v = val.trim();
+            remote_edge_probe_ver = (!v.is_empty()).then(|| v.to_string());
         } else if cfg!(feature = "ebpf-remote") && trimmed.starts_with("WF_KERNEL:") {
             #[cfg(feature = "ebpf-remote")]
             {
@@ -578,15 +579,6 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
             {
                 btf_available = trimmed
                     .strip_prefix("WF_BTF:")
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("yes");
-            }
-        } else if cfg!(feature = "ebpf-remote") && trimmed.starts_with("WF_SHM:") {
-            #[cfg(feature = "ebpf-remote")]
-            {
-                shm_writable = trimmed
-                    .strip_prefix("WF_SHM:")
                     .unwrap_or("")
                     .trim()
                     .eq_ignore_ascii_case("yes");
@@ -788,9 +780,17 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
         rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
     });
 
+    let is_linux = os_hint.to_ascii_lowercase().contains("linux");
+    let edge_probe = crate::probe_remote::RemoteEdgeProbeCapability {
+        is_linux,
+        arch: arch.clone(),
+        remote_probe_path: remote_edge_probe,
+        remote_probe_version: remote_edge_probe_ver,
+        shm_writable,
+    };
+
     #[cfg(feature = "ebpf-remote")]
     let ebpf = {
-        let is_linux = os_hint.to_ascii_lowercase().contains("linux");
         if kernel_release.is_empty()
             && let Some((_, rest)) = os_hint.split_once(' ')
         {
@@ -819,6 +819,7 @@ pub fn parse_remote_probe_output(stdout: &str) -> RemoteProbeResult {
         interfaces,
         #[cfg(feature = "ebpf-remote")]
         ebpf,
+        edge_probe,
         remote_epoch_ms,
         clock_offset_ms: None,
     }

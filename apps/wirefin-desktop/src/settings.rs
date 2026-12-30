@@ -84,6 +84,10 @@ fn default_ebpf_timeout_secs() -> u32 {
     300
 }
 
+fn default_probe_mode() -> String {
+    "auto".to_string()
+}
+
 /// Saved remote SSH capture host profile (host metadata in settings.json; passwords encrypted in ssh_vault.enc).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedSshHost {
@@ -119,6 +123,10 @@ pub struct SavedSshHost {
     pub ebpf_stack: String,
     #[serde(default = "default_ebpf_timeout_secs")]
     pub ebpf_timeout_secs: u32,
+    #[serde(default)]
+    pub probe_enabled: bool,
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
@@ -294,6 +302,8 @@ mod tests {
                 ebpf_target_proc: String::new(),
                 ebpf_stack: "auto".to_string(),
                 ebpf_timeout_secs: 300,
+                probe_enabled: false,
+                probe_mode: "auto".to_string(),
                 verified: true,
                 last_verified_at_ms: Some(1_700_000_000_000),
             }],

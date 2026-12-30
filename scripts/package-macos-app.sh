@@ -8,6 +8,7 @@ OUT_DIR=""
 VERSION=""
 DMG_NAME=""
 EBPF_DIR=""
+PROBE_DIR=""
 SKIP_BUILD=0
 INSTALL_APPS=0
 MAKE_DMG=0
@@ -24,6 +25,7 @@ Options:
   --out-dir <dir>     Output directory for Wirefin.app (default: same as --target-dir)
   --version <ver>     Override CFBundleShortVersionString (default: parsed from Cargo.toml)
   --ebpf-dir <dir>    Optional directory containing Linux wirefin-ebpf-linux-* probes
+  --probe-dir <dir>   Optional directory containing Linux wirefin-probe-linux-* edge probes
   --skip-build        Use already-built release binaries without invoking cargo build
   --install           Copy Wirefin.app into /Applications/Wirefin.app
   --dmg               Also create a drag-and-drop .dmg alongside Wirefin.app
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
     --version) VERSION="${2:-}"; shift 2 ;;
     --ebpf-dir) EBPF_DIR="${2:-}"; shift 2 ;;
+    --probe-dir) PROBE_DIR="${2:-}"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --install) INSTALL_APPS=1; shift ;;
     --dmg) MAKE_DMG=1; shift ;;
@@ -117,6 +120,23 @@ if [[ -n "$EBPF_DIR" && -d "$EBPF_DIR" ]]; then
   done
   if [[ "$EBPF_COUNT" -gt 0 ]]; then
     echo "[wirefin] Bundled ${EBPF_COUNT} Linux eBPF probe(s) into Contents/Resources/ebpf/"
+  fi
+fi
+
+if [[ -z "$PROBE_DIR" && -d "$REPO_ROOT/dist-probe" ]]; then
+  PROBE_DIR="$REPO_ROOT/dist-probe"
+fi
+if [[ -n "$PROBE_DIR" && -d "$PROBE_DIR" ]]; then
+  PROBE_COUNT=0
+  for probe in "$PROBE_DIR"/wirefin-probe-linux-*; do
+    if [[ -f "$probe" ]]; then
+      mkdir -p "$APP_BUNDLE/Contents/Resources/probe"
+      install -m 0644 "$probe" "$APP_BUNDLE/Contents/Resources/probe/$(basename "$probe")"
+      PROBE_COUNT=$((PROBE_COUNT + 1))
+    fi
+  done
+  if [[ "$PROBE_COUNT" -gt 0 ]]; then
+    echo "[wirefin] Bundled ${PROBE_COUNT} Linux edge probe(s) into Contents/Resources/probe/"
   fi
 fi
 

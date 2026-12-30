@@ -7,6 +7,7 @@ OUT_FILE=""
 VERSION=""
 ARCH=""
 EBPF_DIR=""
+PROBE_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -15,6 +16,7 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="${2:-}"; shift 2 ;;
     --arch) ARCH="${2:-}"; shift 2 ;;
     --ebpf-dir) EBPF_DIR="${2:-}"; shift 2 ;;
+    --probe-dir) PROBE_DIR="${2:-}"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -61,6 +63,23 @@ if [[ -n "$EBPF_DIR" && -d "$EBPF_DIR" ]]; then
   fi
 elif [[ -x "$TARGET_DIR/wirefin-ebpf" ]]; then
   install -m 0755 "$TARGET_DIR/wirefin-ebpf" "$STAGE/usr/bin/wirefin-ebpf"
+fi
+if [[ -n "$PROBE_DIR" && -d "$PROBE_DIR" ]]; then
+  for probe in "$PROBE_DIR"/wirefin-probe-linux-*; do
+    if [[ -f "$probe" ]]; then
+      mkdir -p "$STAGE/usr/share/wirefin/probe"
+      install -m 0755 "$probe" "$STAGE/usr/share/wirefin/probe/$(basename "$probe")"
+    fi
+  done
+  HOST_PROBE_ARCH="x86_64"
+  if [[ "$ARCH" == "arm64" ]]; then
+    HOST_PROBE_ARCH="aarch64"
+  fi
+  if [[ -f "$PROBE_DIR/wirefin-probe-linux-${HOST_PROBE_ARCH}" ]]; then
+    install -m 0755 "$PROBE_DIR/wirefin-probe-linux-${HOST_PROBE_ARCH}" "$STAGE/usr/bin/wirefin-probe"
+  fi
+elif [[ -x "$TARGET_DIR/wirefin-probe" ]]; then
+  install -m 0755 "$TARGET_DIR/wirefin-probe" "$STAGE/usr/bin/wirefin-probe"
 fi
 install -m 0755 "$REPO_ROOT/scripts/install-mcp.sh" "$STAGE/usr/share/wirefin/install-mcp.sh"
 install -m 0644 "$REPO_ROOT/packaging/linux/wirefin.desktop" "$STAGE/usr/share/applications/wirefin.desktop"

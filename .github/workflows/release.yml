@@ -62,10 +62,28 @@ jobs:
           echo "${CHECK_OUT}"
           echo "${CHECK_OUT}" | grep -qE '^embedded_bpf:[[:space:]]+[1-9][0-9]* bytes$'
 
+      - name: Build static Linux edge probe (wirefin-probe)
+        run: |
+          chmod +x scripts/build-probe.sh
+          mkdir -p dist-probe
+          OUT_PROBE="dist-probe/wirefin-probe-linux-${{ matrix.probe_arch }}"
+          ./scripts/build-probe.sh \
+            --arch "${{ matrix.probe_arch }}" \
+            --target "${{ matrix.target }}" \
+            --out-bin "${OUT_PROBE}"
+          ls -lh "${OUT_PROBE}"
+          file "${OUT_PROBE}"
+          "${OUT_PROBE}" --version
+
       - uses: actions/upload-artifact@v4
         with:
           name: wirefin-ebpf-probe-${{ matrix.probe_arch }}
           path: dist-ebpf/wirefin-ebpf-linux-${{ matrix.probe_arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wirefin-edge-probe-${{ matrix.probe_arch }}
+          path: dist-probe/wirefin-probe-linux-${{ matrix.probe_arch }}
 
   build-macos:
     name: Build (macOS arm64 + x86_64)
@@ -79,6 +97,12 @@ jobs:
           pattern: wirefin-ebpf-probe-*
           merge-multiple: true
           path: dist-ebpf
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wirefin-edge-probe-*
+          merge-multiple: true
+          path: dist-probe
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -103,17 +127,19 @@ jobs:
               ARCH_LABEL="x86_64"
             fi
             cargo build --release --target "${TARGET}" -p wirefin-cli -p wirefin-desktop
-            rm -rf dist && mkdir -p dist/ebpf
+            rm -rf dist && mkdir -p dist/ebpf dist/probe
             ./scripts/package-macos-app.sh --skip-build \
               --target-dir "target/${TARGET}/release" \
               --out-dir dist \
               --ebpf-dir dist-ebpf \
+              --probe-dir dist-probe \
               --version "$VER" \
               --dmg \
               --dmg-name "Wirefin-${TAG}-macos-${ARCH_LABEL}.dmg"
             mv "dist/Wirefin-${TAG}-macos-${ARCH_LABEL}.dmg" .
             cp "target/${TARGET}/release/wirefin" dist/
             cp dist-ebpf/wirefin-ebpf-linux-* dist/ebpf/
+            cp dist-probe/wirefin-probe-linux-* dist/probe/
             cp scripts/install-mcp.sh dist/
             cp LICENSE NOTICE THIRD_PARTY_NOTICES.md dist/
             tar -czf "wirefin-${TAG}-${TARGET}.tar.gz" -C dist .
@@ -153,6 +179,12 @@ jobs:
           merge-multiple: true
           path: dist-ebpf
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wirefin-edge-probe-*
+          merge-multiple: true
+          path: dist-probe
+
       - name: Install Linux desktop & capture dependencies
         if: runner.os == 'Linux'
         run: |
@@ -187,19 +219,23 @@ jobs:
             $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
             $tag = "v$ver"
           }
-          # Portable ZIP + bundled static Linux eBPF probes for zero-config SSH /dev/shm injection
+          # Portable ZIP + bundled static Linux eBPF & edge probes for optional SSH injection
           New-Item -ItemType Directory -Force -Path dist/ebpf | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/probe | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/wirefin.exe" dist/
           Copy-Item "target/${{ matrix.target }}/release/wirefin-desktop.exe" dist/
           Copy-Item "dist-ebpf/wirefin-ebpf-linux-*" dist/ebpf/
+          Copy-Item "dist-probe/wirefin-probe-linux-*" dist/probe/
           Copy-Item LICENSE dist/
           Copy-Item NOTICE dist/
           Copy-Item THIRD_PARTY_NOTICES.md dist/
           Compress-Archive -Path dist/* -DestinationPath "wirefin-$tag-${{ matrix.target }}.zip"
 
-          # Stage bundled Linux eBPF probes for Inno Setup ({app}\ebpf\)
+          # Stage bundled Linux eBPF & edge probes for Inno Setup ({app}\ebpf\, {app}\probe\)
           New-Item -ItemType Directory -Force -Path "target/${{ matrix.target }}/release/ebpf" | Out-Null
+          New-Item -ItemType Directory -Force -Path "target/${{ matrix.target }}/release/probe" | Out-Null
           Copy-Item "dist-ebpf/wirefin-ebpf-linux-*" "target/${{ matrix.target }}/release/ebpf/"
+          Copy-Item "dist-probe/wirefin-probe-linux-*" "target/${{ matrix.target }}/release/probe/"
 
           # Inno Setup one-click installer (setup.exe)
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
@@ -228,9 +264,11 @@ jobs:
           fi
           chmod +x scripts/package-linux-deb.sh
           chmod +x dist-ebpf/wirefin-ebpf-linux-*
+          chmod +x dist-probe/wirefin-probe-linux-*
           ./scripts/package-linux-deb.sh \
             --target-dir "target/${{ matrix.target }}/release" \
             --ebpf-dir dist-ebpf \
+            --probe-dir dist-probe \
             --out-file "wirefin-${TAG}-linux-${{ matrix.deb_arch }}.deb" \
             --arch "${{ matrix.deb_arch }}" \
             --version "$VER"
@@ -239,11 +277,13 @@ jobs:
           if [[ "${{ matrix.deb_arch }}" == "arm64" ]]; then
             HOST_PROBE_ARCH="aarch64"
           fi
-          mkdir -p dist/ebpf
+          mkdir -p dist/ebpf dist/probe
           cp "target/${{ matrix.target }}/release/wirefin" dist/
           cp "target/${{ matrix.target }}/release/wirefin-desktop" dist/
           cp "dist-ebpf/wirefin-ebpf-linux-${HOST_PROBE_ARCH}" dist/wirefin-ebpf
+          cp "dist-probe/wirefin-probe-linux-${HOST_PROBE_ARCH}" dist/wirefin-probe
           cp dist-ebpf/wirefin-ebpf-linux-* dist/ebpf/
+          cp dist-probe/wirefin-probe-linux-* dist/probe/
           cp scripts/install-mcp.sh dist/
           cp packaging/linux/wirefin.desktop dist/
           cp assets/brand/wirefin-icon-ui-512.png dist/wirefin.png

@@ -600,5 +600,8 @@
   "当前 Probe 为纯事件模式，未保留原始包": "Current Probe is in events-only mode; raw packets are not retained",
   "远端环形缓冲中未找到该流原始包": "Raw packets for this flow were not found in the remote ring buffer",
   "远端 Probe 连接已关闭，无法拉取原始包": "Remote Probe connection closed; cannot fetch raw packets",
-  "正在从远端环形缓冲按需拉取原始包…": "Fetching raw packets on demand from remote ring buffer…"
+  "正在从远端环形缓冲按需拉取原始包…": "Fetching raw packets on demand from remote ring buffer…",
+  "正在通过 SSH 安装 wirefin-probe 到 /usr/local/bin…": "Installing wirefin-probe to /usr/local/bin over SSH…",
+  "正在从远端卸载 /usr/local/bin/wirefin-probe…": "Uninstalling /usr/local/bin/wirefin-probe from remote host…",
+  "已卸载远端 /usr/local/bin/wirefin-probe": "Uninstalled remote /usr/local/bin/wirefin-probe"
 }

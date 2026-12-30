@@ -32,6 +32,9 @@ const EDGE_PROBE_MAX_BYTES: usize = {
 };
 const EDGE_PROBE_RAW_CHUNK: usize = 24_576;
 
+/// Standard remote installation target used only when the user explicitly installs `wirefin-probe`.
+pub const REMOTE_EDGE_PROBE_INSTALL_PATH: &str = "/usr/local/bin/wirefin-probe";
+
 /// Configuration for Plan 2 edge-dissection probe capture over SSH (`WFP1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEdgeProbeConfig {
@@ -78,6 +81,7 @@ pub struct RemoteEdgeProbeCapability {
     pub is_linux: bool,
     pub arch: String,
     pub remote_probe_path: Option<String>,
+    pub remote_probe_version: Option<String>,
     pub shm_writable: bool,
 }
 
@@ -174,6 +178,7 @@ printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null)\"; \
 WF_PB=$(command -v wirefin-probe 2>/dev/null || true); \
 if [ -z \"$WF_PB\" ] && [ -x /usr/local/bin/wirefin-probe ]; then WF_PB=/usr/local/bin/wirefin-probe; fi; \
 printf 'PROBE=%s\\n' \"$WF_PB\"; \
+if [ -n \"$WF_PB\" ]; then printf 'VER=%s\\n' \"$(\"$WF_PB\" --version 2>/dev/null | head -n 1 || true)\"; fi; \
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'SHM=1\\n'; else printf 'SHM=0\\n'; fi";
     let (code, stdout, stderr) = transport.exec_once(target, auth, cmd, Duration::from_secs(10))?;
     if code != 0 {
@@ -196,6 +201,11 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then printf 'SHM=1\\n'; else printf 'SHM=
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 cap.remote_probe_path = Some(trimmed.to_string());
+            }
+        } else if let Some(val) = line.strip_prefix("VER=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                cap.remote_probe_version = Some(trimmed.to_string());
             }
         } else if let Some(val) = line.strip_prefix("SHM=") {
             cap.shm_writable = val.trim() == "1";
@@ -376,6 +386,194 @@ fn cleanup_temp_probe(
         &format!("rm -f {quoted}"),
         Duration::from_secs(10),
     );
+}
+
+/// Explicitly installs or upgrades `wirefin-probe` to `/usr/local/bin/wirefin-probe` over the
+/// configured SSH channel. Only called on explicit user action (never during normal capture).
+///
+/// Uses compressed stdin upload into `/dev/shm` first, then atomically installs to
+/// `/usr/local/bin/wirefin-probe` (`0755`), using `sudo -S` via stdin when non-root and
+/// `auth.sudo_password` is provided, and verifies `--version` before returning.
+pub fn install_remote_edge_probe(
+    transport: &dyn RemoteExecTransport,
+    target: &SshTargetConfig,
+    auth: &SshRuntimeAuth,
+    privilege_mode: RemotePrivilegeMode,
+    local_override: Option<&Path>,
+    session_tag: &str,
+) -> Result<(String, String), CoreError> {
+    let cap = probe_remote_edge_support(transport, target, auth)?;
+    if !cap.is_linux {
+        return Err(CoreError::Capture(
+            "wirefin-probe installation requires a Linux remote host".to_string(),
+        ));
+    }
+    let local_bin = discover_local_edge_probe(&cap.arch, local_override).ok_or_else(|| {
+        CoreError::Capture(format!(
+            "local wirefin-probe-linux-{} binary not found (build via ./scripts/build-probe.sh or download from Releases)",
+            cap.arch
+        ))
+    })?;
+
+    // Stage in /dev/shm when writable, otherwise /tmp.
+    let staging_dir = if cap.shm_writable { "/dev/shm" } else { "/tmp" };
+    let safe_tag = sanitize_tag(session_tag);
+    let temp_path = format!("{staging_dir}/.wirefin-probe-install-{safe_tag}");
+    let bytes = fs::read(&local_bin).map_err(|e| {
+        CoreError::Capture(format!(
+            "failed reading local edge probe '{}': {e}",
+            local_bin.display()
+        ))
+    })?;
+    if bytes.is_empty() || bytes.len() > EDGE_PROBE_MAX_BYTES {
+        return Err(CoreError::Capture(format!(
+            "local edge probe '{}' has invalid size ({} bytes)",
+            local_bin.display(),
+            bytes.len()
+        )));
+    }
+
+    let q_tmp = posix_shell_quote(&temp_path);
+    let upload_cmd = format!("umask 077 && cat > {q_tmp} && chmod 755 {q_tmp} && wc -c < {q_tmp}");
+    let uploaded_ok = if let Some((code, stdout, stderr)) =
+        transport.exec_with_stdin(target, auth, &upload_cmd, &bytes, EDGE_PROBE_UPLOAD_TIMEOUT)?
+    {
+        let len = stdout.trim().parse::<usize>().unwrap_or(0);
+        if code != 0 || len != bytes.len() {
+            cleanup_temp_probe(transport, target, auth, &temp_path);
+            return Err(CoreError::Capture(format!(
+                "failed staging wirefin-probe ({len}/{} bytes): {}",
+                bytes.len(),
+                stderr.trim()
+            )));
+        }
+        true
+    } else {
+        false
+    };
+    if !uploaded_ok {
+        let init_cmd = format!("umask 077 && : > {q_tmp}");
+        let (c, _, e) = transport.exec_once(target, auth, &init_cmd, EDGE_PROBE_UPLOAD_TIMEOUT)?;
+        if c != 0 {
+            return Err(CoreError::Capture(format!(
+                "failed staging wirefin-probe: {}",
+                e.trim()
+            )));
+        }
+        for chunk in bytes.chunks(EDGE_PROBE_RAW_CHUNK) {
+            let b64 = encode_base64(chunk);
+            let cmd = format!("printf '%s' '{b64}' | base64 -d >> {q_tmp}");
+            let (rc, _, err) =
+                transport.exec_once(target, auth, &cmd, EDGE_PROBE_UPLOAD_TIMEOUT)?;
+            if rc != 0 {
+                cleanup_temp_probe(transport, target, auth, &temp_path);
+                return Err(CoreError::Capture(format!(
+                    "failed uploading wirefin-probe chunk: {}",
+                    err.trim()
+                )));
+            }
+        }
+    }
+
+    let q_dest = posix_shell_quote(REMOTE_EDGE_PROBE_INSTALL_PATH);
+    let has_sudo_pw = auth.sudo_password.is_some();
+    let sudo_setup = build_install_sudo_snippet(privilege_mode, has_sudo_pw);
+    let install_cmd = format!(
+        "{sudo_setup}; \
+$WF_SUDO mkdir -p /usr/local/bin && \
+$WF_SUDO mv -f {q_tmp} {q_dest} && \
+$WF_SUDO chmod 755 {q_dest} && \
+{q_dest} --version"
+    );
+
+    let res = if has_sudo_pw {
+        let pw_bytes = format!("{}\n", auth.sudo_password.as_deref().unwrap_or("")).into_bytes();
+        match transport.exec_with_stdin(
+            target,
+            auth,
+            &install_cmd,
+            &pw_bytes,
+            Duration::from_secs(20),
+        )? {
+            Some(r) => r,
+            None => transport.exec_once(target, auth, &install_cmd, Duration::from_secs(20))?,
+        }
+    } else {
+        transport.exec_once(target, auth, &install_cmd, Duration::from_secs(20))?
+    };
+
+    let (rc, stdout, stderr) = res;
+    if rc != 0 {
+        cleanup_temp_probe(transport, target, auth, &temp_path);
+        return Err(CoreError::Capture(format!(
+            "failed installing wirefin-probe to {REMOTE_EDGE_PROBE_INSTALL_PATH}: {}",
+            if stderr.trim().is_empty() {
+                format!("exit status {rc}")
+            } else {
+                stderr.trim().to_string()
+            }
+        )));
+    }
+    let version = stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
+        .unwrap_or_else(|| "wirefin-probe".to_string());
+    Ok((REMOTE_EDGE_PROBE_INSTALL_PATH.to_string(), version))
+}
+
+/// Explicitly uninstalls `/usr/local/bin/wirefin-probe` from the remote host over SSH.
+pub fn uninstall_remote_edge_probe(
+    transport: &dyn RemoteExecTransport,
+    target: &SshTargetConfig,
+    auth: &SshRuntimeAuth,
+    privilege_mode: RemotePrivilegeMode,
+) -> Result<(), CoreError> {
+    let q_dest = posix_shell_quote(REMOTE_EDGE_PROBE_INSTALL_PATH);
+    let has_sudo_pw = auth.sudo_password.is_some();
+    let sudo_setup = build_install_sudo_snippet(privilege_mode, has_sudo_pw);
+    let cmd = format!("{sudo_setup}; $WF_SUDO rm -f {q_dest} && test ! -e {q_dest}");
+    let res = if has_sudo_pw {
+        let pw_bytes = format!("{}\n", auth.sudo_password.as_deref().unwrap_or("")).into_bytes();
+        match transport.exec_with_stdin(target, auth, &cmd, &pw_bytes, Duration::from_secs(15))? {
+            Some(r) => r,
+            None => transport.exec_once(target, auth, &cmd, Duration::from_secs(15))?,
+        }
+    } else {
+        transport.exec_once(target, auth, &cmd, Duration::from_secs(15))?
+    };
+    let (rc, _, stderr) = res;
+    if rc != 0 {
+        return Err(CoreError::Capture(format!(
+            "failed uninstalling {REMOTE_EDGE_PROBE_INSTALL_PATH}: {}",
+            if stderr.trim().is_empty() {
+                format!("exit status {rc}")
+            } else {
+                stderr.trim().to_string()
+            }
+        )));
+    }
+    Ok(())
+}
+
+fn build_install_sudo_snippet(privilege_mode: RemotePrivilegeMode, has_sudo_pw: bool) -> String {
+    match privilege_mode {
+        RemotePrivilegeMode::Direct => "WF_SUDO=\"\"".to_string(),
+        RemotePrivilegeMode::Sudo => {
+            if has_sudo_pw {
+                "WF_SUDO=\"sudo -S -p ''\"".to_string()
+            } else {
+                "WF_SUDO=\"sudo -n\"".to_string()
+            }
+        }
+        RemotePrivilegeMode::Auto => {
+            if has_sudo_pw {
+                "if [ \"$(id -u)\" = \"0\" ] || [ -w /usr/local/bin ]; then WF_SUDO=\"\"; else WF_SUDO=\"sudo -S -p ''\"; fi".to_string()
+            } else {
+                "if [ \"$(id -u)\" = \"0\" ] || [ -w /usr/local/bin ]; then WF_SUDO=\"\"; elif sudo -n true 2>/dev/null; then WF_SUDO=\"sudo -n\"; else WF_SUDO=\"\"; fi".to_string()
+            }
+        }
+    }
 }
 
 /// Builds the non-interactive POSIX shell command that pipes `tcpdump`/`dumpcap` into a `0600`
@@ -651,5 +849,118 @@ mod tests {
         };
         assert_eq!(pcfg.normalized_mode(), "events_only");
         assert_eq!(pcfg.effective_timeout_secs(), 30);
+    }
+
+    #[test]
+    fn install_and_uninstall_remote_edge_probe_work_with_mock_transport() {
+        use std::sync::Mutex;
+
+        struct MockTransport {
+            commands: Mutex<Vec<String>>,
+            uploaded_len: Mutex<usize>,
+        }
+
+        impl RemoteExecTransport for MockTransport {
+            fn exec_once(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                remote_command: &str,
+                _timeout: Duration,
+            ) -> Result<(i32, String, String), CoreError> {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(remote_command.to_string());
+                if remote_command.contains("OS=%s") {
+                    return Ok((
+                        0,
+                        "OS=Linux\nARCH=x86_64\nPROBE=\nSHM=1\n".to_string(),
+                        String::new(),
+                    ));
+                }
+                if remote_command.contains("--version") {
+                    return Ok((0, "wirefin-probe 0.1.12\n".to_string(), String::new()));
+                }
+                Ok((0, String::new(), String::new()))
+            }
+
+            fn exec_with_stdin(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                remote_command: &str,
+                stdin_bytes: &[u8],
+                _timeout: Duration,
+            ) -> Result<Option<(i32, String, String)>, CoreError> {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(remote_command.to_string());
+                if remote_command.contains("wc -c") {
+                    *self.uploaded_len.lock().unwrap() = stdin_bytes.len();
+                    return Ok(Some((0, format!("{}\n", stdin_bytes.len()), String::new())));
+                }
+                if remote_command.contains("--version") {
+                    return Ok(Some((
+                        0,
+                        "wirefin-probe 0.1.12\n".to_string(),
+                        String::new(),
+                    )));
+                }
+                Ok(Some((0, String::new(), String::new())))
+            }
+
+            fn spawn_capture_stream(
+                &self,
+                _target: &SshTargetConfig,
+                _auth: &SshRuntimeAuth,
+                _remote_command: &str,
+                _initial_stdin: Option<String>,
+            ) -> Result<crate::remote::RemoteCaptureStream, CoreError> {
+                Err(CoreError::Capture("unused".into()))
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("wirefin-probe-mock-bin-{}", std::process::id()));
+        std::fs::write(&tmp, b"\x7fELFwirefin-probe-mock").unwrap();
+
+        let mock = MockTransport {
+            commands: Mutex::new(Vec::new()),
+            uploaded_len: Mutex::new(0),
+        };
+        let target = SshTargetConfig {
+            host: "10.0.0.12".into(),
+            ..Default::default()
+        };
+        let auth = SshRuntimeAuth::default();
+
+        let (dest, ver) = install_remote_edge_probe(
+            &mock,
+            &target,
+            &auth,
+            RemotePrivilegeMode::Auto,
+            Some(&tmp),
+            "test-1",
+        )
+        .expect("install should succeed");
+        assert_eq!(dest, REMOTE_EDGE_PROBE_INSTALL_PATH);
+        assert_eq!(ver, "wirefin-probe 0.1.12");
+        assert_eq!(*mock.uploaded_len.lock().unwrap(), 22);
+
+        uninstall_remote_edge_probe(&mock, &target, &auth, RemotePrivilegeMode::Auto)
+            .expect("uninstall should succeed");
+        let cmds = mock.commands.lock().unwrap();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("mv -f") && c.contains("/usr/local/bin/wirefin-probe"))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("rm -f") && c.contains("/usr/local/bin/wirefin-probe"))
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

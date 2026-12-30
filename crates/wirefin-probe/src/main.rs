@@ -82,6 +82,7 @@ fn print_help() {
          \t--stats-ms <N>           Stats frame interval in ms (200..=10000) [default: 1000]\n\
          \t--timeout-secs <N>       Maximum runtime in seconds (10..=3600) [default: 300]\n\
          \t--no-control             Do not read WFP1 control commands from stdin\n\
+         \t-V, --version            Print version and exit\n\
          \t-h, --help               Print this help message",
         env!("CARGO_PKG_VERSION")
     );
@@ -106,6 +107,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         match flag.as_str() {
             "-h" | "--help" => {
                 print_help();
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("wirefin-probe {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--input" => {

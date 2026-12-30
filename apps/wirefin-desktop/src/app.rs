@@ -50,8 +50,9 @@ use wirefin_capture::{
     EbpfTlsStack, InterfaceInfo, OpenSshCliTransport, PermissionState, RemoteCaptureConfig,
     RemoteEbpfConfig, RemoteEdgeProbeConfig, RemotePacketSource, RemotePrivilegeMode,
     RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig, check_capture_permission,
-    default_interfaces, discover_local_ebpf_probe, parse_remote_iface_list, probe_remote_host,
-    start_remote_edge_probe_duplex,
+    default_interfaces, discover_local_ebpf_probe, discover_local_edge_probe,
+    install_remote_edge_probe, parse_remote_iface_list, probe_remote_host,
+    start_remote_edge_probe_duplex, uninstall_remote_edge_probe,
 };
 use wirefin_core::{
     AppProto, AuditRecord, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId,
@@ -1167,8 +1168,12 @@ impl RemoteCaptureSlot {
             ebpf_stack: EbpfTlsStack::from_str_lossy(&saved.ebpf_stack),
             ebpf_timeout_secs: saved.ebpf_timeout_secs.clamp(30, 3600),
             ebpf_auto_inject: true,
-            probe_enabled: false,
-            probe_mode: "auto".to_string(),
+            probe_enabled: saved.probe_enabled,
+            probe_mode: if saved.probe_mode.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                saved.probe_mode.clone()
+            },
             probe_result: None,
             probe_error: None,
         }
@@ -1535,6 +1540,8 @@ pub(crate) struct WirefinApp {
     ssh_ebpf_auto_inject: bool,
     ssh_probe_enabled: bool,
     ssh_probe_mode: String,
+    ssh_probe_installing: bool,
+    ssh_probe_action_notice: Option<(bool, String)>,
     active_ebpf_enabled: bool,
     active_ebpf_key_count: usize,
     active_ebpf_status: Option<String>,
@@ -2339,6 +2346,8 @@ impl WirefinApp {
             ssh_ebpf_auto_inject: true,
             ssh_probe_enabled: false,
             ssh_probe_mode: "auto".to_string(),
+            ssh_probe_installing: false,
+            ssh_probe_action_notice: None,
             active_ebpf_enabled: false,
             active_ebpf_key_count: 0,
             active_ebpf_status: None,
@@ -5738,6 +5747,8 @@ impl WirefinApp {
             ebpf_target_proc: slot.ebpf_target_proc.trim().to_string(),
             ebpf_stack: slot.ebpf_stack.as_str().to_string(),
             ebpf_timeout_secs: slot.ebpf_timeout_secs,
+            probe_enabled: slot.probe_enabled,
+            probe_mode: slot.probe_mode.clone(),
             verified: slot.verified,
             last_verified_at_ms: slot.verified.then(|| {
                 SystemTime::now()
@@ -5869,6 +5880,7 @@ impl WirefinApp {
         self.ssh_last_jump_host_value = slot.jump_host.clone();
         self.ssh_probing = self.ssh_probing_slot_ids.contains(&slot_id);
         self.ssh_save_notice = None;
+        self.ssh_probe_action_notice = None;
         self.ssh_probe_result = slot.probe_result;
         self.ssh_probe_error = slot.probe_error;
 
@@ -6254,6 +6266,7 @@ impl WirefinApp {
 
     fn invalidate_ssh_probe_state(&mut self) {
         self.ssh_probe_generation = self.ssh_probe_generation.wrapping_add(1);
+        self.ssh_probe_action_notice = None;
         if let Some(active_id) = self.active_capture_slot {
             self.ssh_probing_slot_ids.remove(&active_id);
             let next_gen = self
@@ -8183,6 +8196,209 @@ impl WirefinApp {
             self.sync_live_mcp_snapshot();
         }
         changed
+    }
+
+    fn trigger_install_remote_edge_probe(&mut self, cx: &mut Context<Self>) {
+        if self.ssh_probe_installing {
+            return;
+        }
+        self.sync_active_remote_slot_from_inputs(cx);
+        let Some(slot_id) = self.active_capture_slot else {
+            return;
+        };
+        let Some(slot) = self.remote_slots.iter().find(|s| s.id == slot_id).cloned() else {
+            return;
+        };
+        let (cfg, auth) = match slot.build_capture_spec() {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.ssh_probe_action_notice = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        let host_label = cfg.target.effective_label();
+        let priv_mode = cfg.privilege_mode;
+        let session_tag = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        self.ssh_probe_installing = true;
+        self.ssh_probe_action_notice = Some((
+            true,
+            crate::i18n::tr("正在通过 SSH 安装 wirefin-probe 到 /usr/local/bin…").to_string(),
+        ));
+        cx.notify();
+
+        let target = cfg.target;
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let transport = OpenSshCliTransport::new();
+                let res = install_remote_edge_probe(
+                    &transport,
+                    &target,
+                    &auth,
+                    priv_mode,
+                    None,
+                    &session_tag,
+                );
+                let _ = tx.send(res);
+            });
+            let res = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err(wirefin_core::CoreError::Capture(
+                            "probe install worker exited unexpectedly".to_string(),
+                        ));
+                    }
+                }
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.ssh_probe_installing = false;
+                match res {
+                    Ok((path, ver)) => {
+                        audit_event(
+                            "probe.install",
+                            LogLevel::Info,
+                            &format!("Installed wirefin-probe ({ver}) to {path} on {host_label}"),
+                            &[("host", &host_label), ("path", &path), ("version", &ver)],
+                        );
+                        if let Some(s) = app.remote_slots.iter_mut().find(|s| s.id == slot_id)
+                            && let Some(ref mut pr) = s.probe_result
+                        {
+                            pr.edge_probe.remote_probe_path = Some(path.clone());
+                            pr.edge_probe.remote_probe_version = Some(ver.clone());
+                        }
+                        if app.active_capture_slot == Some(slot_id)
+                            && let Some(ref mut pr) = app.ssh_probe_result
+                        {
+                            pr.edge_probe.remote_probe_path = Some(path.clone());
+                            pr.edge_probe.remote_probe_version = Some(ver.clone());
+                        }
+                        app.ssh_probe_action_notice = Some((
+                            true,
+                            crate::tr_fmt!("已安装 {ver} 至 {path}", "Installed {ver} to {path}"),
+                        ));
+                    }
+                    Err(err) => {
+                        audit_event(
+                            "probe.install.error",
+                            LogLevel::Warn,
+                            &format!("Failed installing wirefin-probe on {host_label}: {err}"),
+                            &[("host", &host_label)],
+                        );
+                        app.ssh_probe_action_notice = Some((false, err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_uninstall_remote_edge_probe(&mut self, cx: &mut Context<Self>) {
+        if self.ssh_probe_installing {
+            return;
+        }
+        self.sync_active_remote_slot_from_inputs(cx);
+        let Some(slot_id) = self.active_capture_slot else {
+            return;
+        };
+        let Some(slot) = self.remote_slots.iter().find(|s| s.id == slot_id).cloned() else {
+            return;
+        };
+        let (cfg, auth) = match slot.build_capture_spec() {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.ssh_probe_action_notice = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        let host_label = cfg.target.effective_label();
+        let priv_mode = cfg.privilege_mode;
+        self.ssh_probe_installing = true;
+        self.ssh_probe_action_notice = Some((
+            true,
+            crate::i18n::tr("正在从远端卸载 /usr/local/bin/wirefin-probe…").to_string(),
+        ));
+        cx.notify();
+
+        let target = cfg.target;
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let transport = OpenSshCliTransport::new();
+                let res = uninstall_remote_edge_probe(&transport, &target, &auth, priv_mode);
+                let _ = tx.send(res);
+            });
+            let res = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(80))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err(wirefin_core::CoreError::Capture(
+                            "probe uninstall worker exited unexpectedly".to_string(),
+                        ));
+                    }
+                }
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.ssh_probe_installing = false;
+                match res {
+                    Ok(()) => {
+                        audit_event(
+                            "probe.uninstall",
+                            LogLevel::Info,
+                            &format!("Uninstalled /usr/local/bin/wirefin-probe on {host_label}"),
+                            &[("host", &host_label)],
+                        );
+                        if let Some(s) = app.remote_slots.iter_mut().find(|s| s.id == slot_id)
+                            && let Some(ref mut pr) = s.probe_result
+                        {
+                            pr.edge_probe.remote_probe_path = None;
+                            pr.edge_probe.remote_probe_version = None;
+                        }
+                        if app.active_capture_slot == Some(slot_id)
+                            && let Some(ref mut pr) = app.ssh_probe_result
+                        {
+                            pr.edge_probe.remote_probe_path = None;
+                            pr.edge_probe.remote_probe_version = None;
+                        }
+                        app.ssh_probe_action_notice = Some((
+                            true,
+                            crate::i18n::tr("已卸载远端 /usr/local/bin/wirefin-probe").to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        audit_event(
+                            "probe.uninstall.error",
+                            LogLevel::Warn,
+                            &format!("Failed uninstalling wirefin-probe on {host_label}: {err}"),
+                            &[("host", &host_label)],
+                        );
+                        app.ssh_probe_action_notice = Some((false, err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn fetch_probe_flow_raw(&mut self, local_flow_id: FlowId, cx: &mut Context<Self>) {
@@ -25899,6 +26115,10 @@ impl WirefinApp {
                         .child({
                             let probe_tip = self.t("ssh.probe.tip");
                             let probe_mode = self.ssh_probe_mode.clone();
+                            let busy = self.ssh_probe_installing;
+                            let probe_action_notice = self.ssh_probe_action_notice.clone();
+                            let edge_cap =
+                                self.ssh_probe_result.as_ref().map(|r| r.edge_probe.clone());
                             v_flex()
                                 .px_3()
                                 .py_2()
@@ -25959,6 +26179,73 @@ impl WirefinApp {
                                         ),
                                 )
                                 .when(self.ssh_probe_enabled, |el| {
+                                    let (status_ok, status_text, can_install, is_installed) =
+                                        match edge_cap.as_ref() {
+                                            None => (
+                                                false,
+                                                self.t("ssh.probe.status.unprobed").to_string(),
+                                                false,
+                                                false,
+                                            ),
+                                            Some(cap) if !cap.is_linux => (
+                                                false,
+                                                self.t("ssh.probe.status.non_linux").to_string(),
+                                                false,
+                                                false,
+                                            ),
+                                            Some(cap) => {
+                                                let has_local =
+                                                    discover_local_edge_probe(&cap.arch, None)
+                                                        .is_some();
+                                                if let Some(ref path) = cap.remote_probe_path {
+                                                    let ver = cap
+                                                        .remote_probe_version
+                                                        .as_deref()
+                                                        .unwrap_or(path.as_str());
+                                                    (
+                                                        true,
+                                                        self.t("ssh.probe.status.installed")
+                                                            .replace("{ver}", ver),
+                                                        has_local,
+                                                        true,
+                                                    )
+                                                } else if cap.shm_writable && has_local {
+                                                    (
+                                                        true,
+                                                        self.t("ssh.probe.status.ready_shm")
+                                                            .replace("{arch}", &cap.arch),
+                                                        true,
+                                                        false,
+                                                    )
+                                                } else if !cap.shm_writable && has_local {
+                                                    (
+                                                        false,
+                                                        self.t("ssh.probe.status.shm_ro")
+                                                            .to_string(),
+                                                        true,
+                                                        false,
+                                                    )
+                                                } else {
+                                                    (
+                                                        false,
+                                                        self.t("ssh.probe.status.missing")
+                                                            .replace("{arch}", &cap.arch),
+                                                        false,
+                                                        false,
+                                                    )
+                                                }
+                                            }
+                                        };
+                                    let (sfg, sbg, sbd, sicon) = if status_ok {
+                                        (pal.green, pal.green_bg, pal.green_bd, IconName::Check)
+                                    } else {
+                                        (
+                                            pal.amber,
+                                            pal.amber_bg,
+                                            pal.amber_bd,
+                                            IconName::CircleAlert,
+                                        )
+                                    };
                                     el.child(
                                         h_flex()
                                             .gap(tokens::SPACE_2)
@@ -26021,6 +26308,135 @@ impl WirefinApp {
                                                     ),
                                             ),
                                     )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(tokens::SPACE_2)
+                                            .px(tokens::SPACE_2)
+                                            .py(tokens::SPACE_1)
+                                            .rounded(tokens::RADIUS_SM)
+                                            .border_1()
+                                            .border_color(sbd)
+                                            .bg(sbg)
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap(tokens::SPACE_1_5)
+                                                    .child(wf_icon_colored(
+                                                        sicon,
+                                                        tokens::ICON_XS,
+                                                        sfg,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .whitespace_normal()
+                                                            .text_size(tokens::FONT_CAPTION)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(sfg)
+                                                            .child(SharedString::from(status_text)),
+                                                    ),
+                                            )
+                                            .when(can_install || is_installed, |row| {
+                                                let mut acts = h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap(tokens::SPACE_1)
+                                                    .items_center();
+                                                if can_install {
+                                                    let lbl = if busy {
+                                                        self.t("ssh.probe.btn.busy")
+                                                    } else if is_installed {
+                                                        self.t("ssh.probe.btn.upgrade")
+                                                    } else {
+                                                        self.t("ssh.probe.btn.install")
+                                                    };
+                                                    acts = acts.child(
+                                                        div()
+                                                            .id("ssh-probe-install-btn")
+                                                            .px(tokens::SPACE_2)
+                                                            .py(tokens::SPACE_0_5)
+                                                            .rounded(tokens::RADIUS_SM)
+                                                            .border_1()
+                                                            .border_color(pal.primary_bd)
+                                                            .bg(pal.primary_bg)
+                                                            .text_size(tokens::FONT_MICRO)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.primary)
+                                                            .whitespace_nowrap()
+                                                            .when(!busy, |b| {
+                                                                b.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.border_color(pal.primary)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.trigger_install_remote_edge_probe(cx);
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(lbl),
+                                                    );
+                                                }
+                                                if is_installed {
+                                                    acts = acts.child(
+                                                        div()
+                                                            .id("ssh-probe-uninstall-btn")
+                                                            .px(tokens::SPACE_2)
+                                                            .py(tokens::SPACE_0_5)
+                                                            .rounded(tokens::RADIUS_SM)
+                                                            .border_1()
+                                                            .border_color(pal.red_bd)
+                                                            .bg(pal.red_bg)
+                                                            .text_size(tokens::FONT_MICRO)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pal.red)
+                                                            .whitespace_nowrap()
+                                                            .when(!busy, |b| {
+                                                                b.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.border_color(pal.red)
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.trigger_uninstall_remote_edge_probe(cx);
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(self.t(
+                                                                "ssh.probe.btn.uninstall",
+                                                            )),
+                                                    );
+                                                }
+                                                row.child(acts)
+                                            }),
+                                    )
+                                    .when_some(probe_action_notice, |col, (ok_flag, msg)| {
+                                        let (nfg, nbg, nbd) = if ok_flag {
+                                            (pal.blue, pal.blue_bg, pal.blue_bd)
+                                        } else {
+                                            (pal.red, pal.red_bg, pal.red_bd)
+                                        };
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .px(tokens::SPACE_2)
+                                                .py(tokens::SPACE_1)
+                                                .rounded(tokens::RADIUS_SM)
+                                                .border_1()
+                                                .border_color(nbd)
+                                                .bg(nbg)
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(nfg)
+                                                .whitespace_normal()
+                                                .child(SharedString::from(msg)),
+                                        )
+                                    })
                                 })
                         }),
                 );
