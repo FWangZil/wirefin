@@ -393,22 +393,7 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
         (api.pcap_freealldevs)(alldevs);
     }
 
-    // Sort active physical/VPN adapters first, then virtual/miniport, then loopback, then down.
-    out.sort_by_key(|i| {
-        let lower = i.label.to_ascii_lowercase();
-        let is_miniport = lower.contains("miniport") || lower.contains("bluetooth");
-        if i.is_active() && !is_miniport {
-            (0u8, 0u8)
-        } else if i.is_active() {
-            (1u8, 0u8)
-        } else if i.is_loopback {
-            (2u8, 0u8)
-        } else if i.is_up && i.is_running {
-            (3u8, 0u8)
-        } else {
-            (4u8, 0u8)
-        }
-    });
+    crate::platform::sort_interfaces_for_display(&mut out);
     Ok(out)
 }
 

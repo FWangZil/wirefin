@@ -79,10 +79,10 @@ use wirefin_protocol::{
 use crate::app_menus::{
     AppMenuState, AppendCaptureFile, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
     ExportFilteredFlows, FocusSearch, NewCapture, OpenAbout, OpenCaptureFile, OpenCheckUpdate,
-    OpenExpertInfo, OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenRemoteSshCapture,
-    OpenSettings, OpenShortcuts, OpenStats, OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog,
-    OpenTopology, OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating,
-    ToggleAllStages, ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
+    OpenExpertInfo, OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenSettings,
+    OpenShortcuts, OpenStats, OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog, OpenTopology,
+    OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages,
+    ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::brand::{brand_icon, brand_lockup};
 use crate::display_filter::{
@@ -10401,15 +10401,6 @@ impl WirefinApp {
         self.open_capture_modal_local(window, cx);
     }
 
-    fn on_open_remote_ssh_capture(
-        &mut self,
-        _: &OpenRemoteSshCapture,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_capture_modal_remote(window, cx);
-    }
-
     fn on_toggle_all_stages(
         &mut self,
         _: &ToggleAllStages,
@@ -14188,7 +14179,6 @@ impl WirefinApp {
             k_open,
             k_cap,
             k_iface,
-            k_ssh_cap,
             k_exp_flow,
             k_exp_flt,
             k_clear,
@@ -14214,7 +14204,6 @@ impl WirefinApp {
             "⌘O",
             "⌘R",
             "⌘I",
-            "⌘⇧R",
             "⌘⇧E",
             "⌘⌥E",
             "⌘⇧W",
@@ -14242,7 +14231,6 @@ impl WirefinApp {
             k_open,
             k_cap,
             k_iface,
-            k_ssh_cap,
             k_exp_flow,
             k_exp_flt,
             k_clear,
@@ -14268,7 +14256,6 @@ impl WirefinApp {
             "Ctrl+O",
             "Ctrl+R",
             "Ctrl+I",
-            "Ctrl+Shift+R",
             "Ctrl+Shift+E",
             "Ctrl+Alt+E",
             "Ctrl+Shift+W",
@@ -14338,8 +14325,7 @@ impl WirefinApp {
                     (k_append, crate::i18n::tr("追加合并抓包文件为新节点")),
                     (k_new_cap, crate::i18n::tr("新建抓包")),
                     (k_cap, crate::i18n::tr("恢复 / 停止抓包")),
-                    (k_iface, crate::i18n::tr("选择网卡与 BPF 过滤")),
-                    (k_ssh_cap, crate::i18n::tr("远程 SSH 抓包")),
+                    (k_iface, crate::i18n::tr("通道与权限配置 (本机 / SSH)")),
                     (k_exp_flow, crate::i18n::tr("导出当前会话 (.pcapng)")),
                     (k_exp_flt, crate::i18n::tr("导出已筛选会话 (.pcapng)")),
                     (k_clear, crate::i18n::tr("清空当前捕获")),
@@ -33051,14 +33037,23 @@ impl WirefinApp {
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
 
+        // Interfaces are already ranked: default-route physical -> other active physical ->
+        // active VPN/virtual with real IP -> loopback with IP -> no-IP interfaces.
         let mut quick_ifaces: Vec<&InterfaceInfo> = self
             .capture_ifaces
             .iter()
-            .filter(|i| i.is_active())
+            .filter(|i| i.is_up && i.is_running && i.has_routable_ip())
             .take(4)
             .collect();
-        if quick_ifaces.is_empty() {
-            quick_ifaces = self.capture_ifaces.iter().take(4).collect();
+        if quick_ifaces.len() < 4 {
+            for iface in &self.capture_ifaces {
+                if quick_ifaces.len() >= 4 {
+                    break;
+                }
+                if !quick_ifaces.iter().any(|q| q.name == iface.name) {
+                    quick_ifaces.push(iface);
+                }
+            }
         }
 
         let mut iface_list = v_flex().gap_1();
@@ -33736,7 +33731,6 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_open_capture_file))
             .on_action(cx.listener(Self::on_new_capture))
             .on_action(cx.listener(Self::on_open_interface_picker))
-            .on_action(cx.listener(Self::on_open_remote_ssh_capture))
             .on_action(cx.listener(Self::on_open_tls_keylog))
             .on_action(cx.listener(Self::on_open_mcp_settings))
             .on_action(cx.listener(Self::on_open_swarm_settings))
@@ -34163,27 +34157,7 @@ pub(crate) fn copy_text_to_clipboard(text: &str, cx: &App) {
 }
 
 fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
-    if let Some(en0) = ifaces.iter().find(|i| i.name == "en0") {
-        return en0.name.clone();
-    }
-    if let Some(eth) = ifaces.iter().find(|i| {
-        let lower_label = i.label.to_ascii_lowercase();
-        !i.is_loopback
-            && !i.name.starts_with("utun")
-            && !i.name.starts_with("awdl")
-            && !i.name.starts_with("llw")
-            && !i.name.starts_with("bridge")
-            && !i.name.starts_with("ap")
-            && !i.name.starts_with("anpi")
-            && !lower_label.contains("miniport")
-            && !lower_label.contains("bluetooth")
-    }) {
-        return eth.name.clone();
-    }
-    ifaces
-        .first()
-        .map(|i| i.name.clone())
-        .unwrap_or_else(|| "en0".to_string())
+    wirefin_capture::pick_default_interface(ifaces)
 }
 
 fn load_capture_interfaces() -> Vec<InterfaceInfo> {

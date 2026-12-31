@@ -205,18 +205,7 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
         }
         pcap_freealldevs(alldevs);
     }
-    // Sort active non-loopback interfaces first (Wireshark-style ordering).
-    out.sort_by_key(|i| {
-        if i.is_active() {
-            (0u8, if i.name == "en0" { 0u8 } else { 1u8 })
-        } else if i.is_loopback {
-            (2u8, 0u8)
-        } else if i.is_up && i.is_running {
-            (1u8, 0u8)
-        } else {
-            (3u8, 0u8)
-        }
-    });
+    crate::platform::sort_interfaces_for_display(&mut out);
     Ok(out)
 }
 

@@ -15,12 +15,6 @@ pub struct InterfaceInfo {
 }
 
 impl InterfaceInfo {
-    /// Returns `true` for non-loopback interfaces that are UP, RUNNING, and have an address
-    /// (matching Wireshark's active-interface detection heuristic).
-    pub fn is_active(&self) -> bool {
-        !self.is_loopback && self.is_up && self.is_running && self.has_address
-    }
-
     /// Returns the preferred display IP (IPv4 first, then non-link-local IPv6).
     /// Skips auto-assigned `fe80::` link-local IPv6 addresses to keep interface pickers clean.
     pub fn primary_address(&self) -> Option<&str> {
@@ -34,6 +28,254 @@ impl InterfaceInfo {
             })
             .map(String::as_str)
     }
+
+    /// Returns `true` when the interface has a usable IPv4 or non-link-local IPv6 address.
+    pub fn has_routable_ip(&self) -> bool {
+        self.primary_address().is_some()
+    }
+
+    /// Returns `true` for physical Ethernet / Wi-Fi adapters (excluding loopback, tunnels,
+    /// bridges, Apple peer-to-peer interfaces, container veths, and Windows miniports).
+    pub fn is_physical(&self) -> bool {
+        if self.is_loopback {
+            return false;
+        }
+        let name_lower = self.name.to_ascii_lowercase();
+        const VIRTUAL_PREFIXES: &[&str] = &[
+            "utun",
+            "tun",
+            "tap",
+            "wg",
+            "tailscale",
+            "ppp",
+            "ipsec",
+            "awdl",
+            "llw",
+            "anpi",
+            "ap",
+            "bridge",
+            "gif",
+            "stf",
+            "xhc",
+            "pktap",
+            "docker",
+            "br-",
+            "veth",
+            "virbr",
+            "vmnet",
+            "vboxnet",
+            "zt",
+            "cni",
+            "flannel",
+            "cali",
+            "kube",
+            "vxlan",
+            "dummy",
+            "lo",
+        ];
+        if name_lower == "any" || VIRTUAL_PREFIXES.iter().any(|p| name_lower.starts_with(p)) {
+            return false;
+        }
+        let label_lower = self.label.to_ascii_lowercase();
+        const VIRTUAL_LABEL_KEYWORDS: &[&str] = &[
+            "miniport",
+            "bluetooth",
+            "tunnel",
+            "vpn",
+            "virtual",
+            "vmware",
+            "virtualbox",
+            "hyper-v",
+            "docker",
+            "tailscale",
+            "wireguard",
+            "wintun",
+            "tap-windows",
+            "loopback",
+            "thunderbolt bridge",
+            "wireless direct link",
+            "low-latency wlan",
+            "peer injection",
+        ];
+        !VIRTUAL_LABEL_KEYWORDS
+            .iter()
+            .any(|kw| label_lower.contains(kw))
+    }
+
+    /// Returns `true` for non-loopback interfaces that are UP, RUNNING, and carry a real IP
+    /// address (link-local `fe80::`-only tunnels are excluded).
+    pub fn is_active(&self) -> bool {
+        !self.is_loopback
+            && self.is_up
+            && self.is_running
+            && (self.has_routable_ip() || (self.has_address && self.addresses.is_empty()))
+    }
+}
+
+/// Best-effort OS default-route hint used to rank the primary outbound interface first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultRouteHint {
+    /// OS default-route interface name (e.g. from `/proc/net/route` on Linux or `route` on macOS).
+    pub iface_name: Option<String>,
+    /// Primary outbound local IP resolved via kernel route lookup (sends zero packets).
+    pub local_ip: Option<String>,
+}
+
+impl DefaultRouteHint {
+    pub fn matches(&self, iface: &InterfaceInfo) -> bool {
+        if let Some(ref name) = self.iface_name
+            && iface.name == *name
+        {
+            return true;
+        }
+        if let Some(ref ip) = self.local_ip
+            && iface.addresses.iter().any(|a| a == ip)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Probes the OS routing table without sending any network traffic to identify the default
+/// outbound interface or its local IP.
+pub fn detect_default_route_hint() -> DefaultRouteHint {
+    let local_ip = probe_udp_default_local_ip("0.0.0.0:0", "1.1.1.1:53")
+        .or_else(|| probe_udp_default_local_ip("[::]:0", "[2606:4700:4700::1111]:53"));
+
+    #[cfg(target_os = "linux")]
+    let iface_name = std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|txt| parse_linux_default_route_iface(&txt));
+
+    #[cfg(target_os = "macos")]
+    let iface_name = if local_ip.is_none() {
+        std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_macos_default_route_iface(&String::from_utf8_lossy(&o.stdout)))
+    } else {
+        None
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let iface_name = None;
+
+    DefaultRouteHint {
+        iface_name,
+        local_ip,
+    }
+}
+
+fn probe_udp_default_local_ip(bind_addr: &str, target_addr: &str) -> Option<String> {
+    let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+    sock.connect(target_addr).ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+/// Parses `/proc/net/route` and returns the interface name with the lowest-metric default route.
+pub fn parse_linux_default_route_iface(contents: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in contents.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 7 && cols[1] == "00000000" {
+            let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+            if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+                best = Some((metric, cols[0].to_string()));
+            }
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+/// Parses `route -n get default` output on macOS/BSD to extract `interface: <name>`.
+pub fn parse_macos_default_route_iface(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("interface:")?;
+        let name = rest.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    })
+}
+
+fn interface_sort_key(iface: &InterfaceInfo, hint: &DefaultRouteHint) -> (u8, u8, String) {
+    let is_up_running = iface.is_up && iface.is_running;
+    let primary_ip = iface.primary_address();
+    let has_real_ip = primary_ip.is_some();
+    let is_apipa = primary_ip.is_some_and(|ip| ip.starts_with("169.254."));
+    let is_phys = iface.is_physical();
+    let is_def = hint.matches(iface);
+
+    let (tier, sub_tier) = if is_phys && is_up_running && has_real_ip && !is_apipa && is_def {
+        (0u8, 0u8)
+    } else if is_phys && is_up_running && has_real_ip && !is_apipa {
+        // Prefer en0 slightly among tied secondary active physical NICs on macOS.
+        (1u8, if iface.name == "en0" { 0u8 } else { 1u8 })
+    } else if !is_phys && !iface.is_loopback && is_up_running && has_real_ip && !is_apipa && is_def
+    {
+        (2u8, 0u8)
+    } else if !is_phys && !iface.is_loopback && is_up_running && has_real_ip && !is_apipa {
+        (3u8, 0u8)
+    } else if iface.is_loopback && is_up_running && has_real_ip {
+        (4u8, 0u8)
+    } else if has_real_ip {
+        (5u8, u8::from(!is_up_running))
+    } else if is_up_running {
+        let sub = if is_phys {
+            0u8
+        } else if iface.is_loopback {
+            1u8
+        } else {
+            2u8
+        };
+        (6u8, sub)
+    } else {
+        (7u8, u8::from(!is_phys))
+    };
+
+    (tier, sub_tier, iface.name.clone())
+}
+
+/// Sorts capture interfaces in place:
+/// 1. Default-route physical NIC with real IP
+/// 2. Other active physical NICs with real IP
+/// 3. Default-route / active virtual & VPN NICs with real IP
+/// 4. Active loopback with IP (`127.0.0.1`)
+/// 5. Remaining interfaces with a real IP
+/// 6. Online interfaces without a real IP (e.g. empty `utun`/`awdl`/`llw`)
+/// 7. Offline interfaces without an IP
+pub fn sort_interfaces_with_hint(ifaces: &mut [InterfaceInfo], hint: &DefaultRouteHint) {
+    ifaces.sort_by_key(|i| interface_sort_key(i, hint));
+}
+
+/// Sorts capture interfaces using live OS default-route detection.
+pub fn sort_interfaces_for_display(ifaces: &mut [InterfaceInfo]) {
+    let hint = detect_default_route_hint();
+    sort_interfaces_with_hint(ifaces, &hint);
+}
+
+/// Picks the best default capture interface using an explicit [`DefaultRouteHint`].
+pub fn pick_default_interface_with_hint(
+    ifaces: &[InterfaceInfo],
+    hint: &DefaultRouteHint,
+) -> String {
+    ifaces
+        .iter()
+        .min_by_key(|i| interface_sort_key(i, hint))
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "en0".to_string())
+}
+
+/// Picks the best default capture interface (default-route physical NIC with real IP first).
+pub fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
+    let hint = detect_default_route_hint();
+    pick_default_interface_with_hint(ifaces, &hint)
 }
 
 /// Parses macOS `/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist` XML
@@ -509,4 +751,122 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_iface(
+        name: &str,
+        label: &str,
+        is_loopback: bool,
+        is_up: bool,
+        addrs: &[&str],
+    ) -> InterfaceInfo {
+        InterfaceInfo {
+            name: name.to_string(),
+            label: label.to_string(),
+            is_loopback,
+            is_up,
+            is_running: is_up,
+            has_address: !addrs.is_empty(),
+            addresses: addrs.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn sort_and_pick_prioritize_default_route_physical_then_real_ip_before_no_ip() {
+        let mut ifaces = vec![
+            mk_iface(
+                "utun0",
+                "Tunnel (System Services, VPN): utun0",
+                false,
+                true,
+                &["fe80::1"],
+            ),
+            mk_iface(
+                "awdl0",
+                "Apple Wireless Direct Link: awdl0",
+                false,
+                true,
+                &[],
+            ),
+            mk_iface("lo0", "Loopback: lo0", true, true, &["127.0.0.1", "::1"]),
+            mk_iface("en0", "Wi-Fi: en0", false, true, &["192.168.50.121"]),
+            mk_iface(
+                "en7",
+                "USB 10/100/1000 LAN: en7",
+                false,
+                true,
+                &["10.0.0.42"],
+            ),
+            mk_iface(
+                "utun4",
+                "Tunnel (System Services, VPN): utun4",
+                false,
+                true,
+                &["198.18.0.1"],
+            ),
+            mk_iface("en5", "Thunderbolt 1: en5", false, false, &[]),
+        ];
+
+        // Case 1: Wired Ethernet en7 holds the default route -> en7 beats Wi-Fi en0,
+        // real-IP VPN & loopback come before empty fe80-only utun0 & awdl0.
+        let hint_wired = DefaultRouteHint {
+            iface_name: None,
+            local_ip: Some("10.0.0.42".to_string()),
+        };
+        sort_interfaces_with_hint(&mut ifaces, &hint_wired);
+        let names: Vec<&str> = ifaces.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["en7", "en0", "utun4", "lo0", "awdl0", "utun0", "en5"]
+        );
+        assert_eq!(
+            pick_default_interface_with_hint(&ifaces, &hint_wired),
+            "en7"
+        );
+
+        // Case 2: VPN utun4 hijacks default route -> active physical NICs (en0, en7) still
+        // take precedence over virtual VPN tunnel, with utun4 right behind them.
+        let hint_vpn = DefaultRouteHint {
+            iface_name: Some("utun4".to_string()),
+            local_ip: Some("198.18.0.1".to_string()),
+        };
+        sort_interfaces_with_hint(&mut ifaces, &hint_vpn);
+        let names_vpn: Vec<&str> = ifaces.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names_vpn,
+            vec!["en0", "en7", "utun4", "lo0", "awdl0", "utun0", "en5"]
+        );
+        assert_eq!(pick_default_interface_with_hint(&ifaces, &hint_vpn), "en0");
+    }
+
+    #[test]
+    fn route_table_parsers_extract_default_route_iface() {
+        let linux_route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0100000A\t0003\t0\t0\t200\t00000000\t0\t0\t0
+ens192\t00000000\t010128C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+ens192\t000028C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            parse_linux_default_route_iface(linux_route).as_deref(),
+            Some("ens192")
+        );
+
+        let mac_route = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.50.1
+  interface: en7
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        assert_eq!(
+            parse_macos_default_route_iface(mac_route).as_deref(),
+            Some("en7")
+        );
+    }
 }

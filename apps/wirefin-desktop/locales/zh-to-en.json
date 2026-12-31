@@ -27,6 +27,7 @@
   "实时抓包已停止（0 个报文）": "Live capture stopped (0 packets)",
   "新建抓包": "New capture",
   "恢复 / 停止抓包": "Resume / Stop capture",
+  "通道与权限配置 (本机 / SSH)": "Channels & permissions (Local / SSH)",
   "当前会话没有可导出的报文": "No packets to export in the current flow",
   "当前筛选结果为空，无法导出": "Filtered result is empty; nothing to export",
   "当前筛选结果没有可导出的报文": "No packets to export in the filtered result",

@@ -27,7 +27,6 @@ actions!(
         NewCapture,
         ToggleLiveCapture,
         OpenInterfacePicker,
-        OpenRemoteSshCapture,
         ToggleTheme,
         ToggleAi,
         ToggleAiFloating,
@@ -109,10 +108,6 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-r", OpenRemoteSshCapture, Some(ROOT_CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-r", OpenRemoteSshCapture, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-a", ToggleAi, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -259,7 +254,6 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
         )
         .disabled(!state.capture_running && !state.has_last_capture),
         MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
-        MenuItem::action(t("menu.file.remote_ssh"), OpenRemoteSshCapture),
         MenuItem::separator(),
         MenuItem::action(t("menu.capture.clear"), CloseCapture).disabled(!state.workspace_active()),
     ]);
@@ -415,8 +409,15 @@ mod tests {
 
         let mut st = AppMenuState::initial(UiLang::EnUs);
         let items0 = capture_items(st);
-        assert_eq!(items0[0], ("New Capture…".to_string(), false));
-        assert_eq!(items0[1], ("Resume Capture".to_string(), true));
+        assert_eq!(
+            items0,
+            vec![
+                ("New Capture…".to_string(), false),
+                ("Resume Capture".to_string(), true),
+                ("Channels & Permissions…".to_string(), false),
+                ("Clear Capture".to_string(), true),
+            ]
+        );
 
         st.has_last_capture = true;
         let items1 = capture_items(st);

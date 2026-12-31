@@ -33,7 +33,11 @@ pub use macos::{LibpcapSource, list_live_interfaces};
 pub use pcap_stream::StreamingPcapReader;
 #[cfg(all(feature = "local-pcap", target_os = "macos"))]
 pub use platform::request_bpf_permission_persistent;
-pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
+pub use platform::{
+    DefaultRouteHint, InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
+    detect_default_route_hint, pick_default_interface, pick_default_interface_with_hint,
+    sort_interfaces_for_display, sort_interfaces_with_hint,
+};
 pub use probe_remote::{
     LaunchedEdgeProbeSession, REMOTE_EDGE_PROBE_INSTALL_PATH, REMOTE_EDGE_PROBE_USER_REL_PATH,
     RemoteEdgeProbeCapability, RemoteEdgeProbeConfig, build_remote_edge_probe_command,
