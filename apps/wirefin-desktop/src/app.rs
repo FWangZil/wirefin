@@ -8879,17 +8879,16 @@ impl WirefinApp {
                             &format!("Installed wirefin-probe ({ver}) to {path} on {host_label}"),
                             &[("host", &host_label), ("path", &path), ("version", &ver)],
                         );
+                        let mut cap = app
+                            .effective_swarm_cap(&host_label)
+                            .cloned()
+                            .unwrap_or_else(|| RemoteEdgeProbeCapability {
+                                is_linux: true,
+                                ..Default::default()
+                            });
                         let entry = app.swarm_host_states.entry(host_label.clone()).or_default();
                         entry.busy = false;
                         entry.checked = true;
-                        let mut cap =
-                            entry
-                                .capability
-                                .clone()
-                                .unwrap_or_else(|| RemoteEdgeProbeCapability {
-                                    is_linux: true,
-                                    ..Default::default()
-                                });
                         cap.is_linux = true;
                         cap.remote_probe_path = Some(path.clone());
                         cap.remote_probe_version = Some(ver.clone());
@@ -8922,6 +8921,7 @@ impl WirefinApp {
     }
 
     fn swarm_upgrade_all_installed(&mut self, cx: &mut Context<Self>) {
+        let pkg_ver = env!("CARGO_PKG_VERSION");
         let targets: Vec<String> = self
             .app_settings
             .saved_ssh_hosts
@@ -8930,6 +8930,7 @@ impl WirefinApp {
                 let cap = self.effective_swarm_cap(&h.label)?;
                 if cap.is_linux
                     && cap.remote_probe_path.is_some()
+                    && is_remote_probe_outdated(cap.remote_probe_version.as_deref(), pkg_ver)
                     && discover_local_edge_probe(&cap.arch, None).is_some()
                 {
                     Some(h.label.clone())
@@ -13692,6 +13693,7 @@ impl WirefinApp {
                 self.effective_swarm_cap(&h.label).is_some_and(|cap| {
                     cap.is_linux
                         && cap.remote_probe_path.is_some()
+                        && is_remote_probe_outdated(cap.remote_probe_version.as_deref(), pkg_ver)
                         && discover_local_edge_probe(&cap.arch, None).is_some()
                 })
             })
@@ -13740,10 +13742,11 @@ impl WirefinApp {
                 let has_local_for_arch = cap.as_ref().is_some_and(|c| {
                     c.is_linux && discover_local_edge_probe(&c.arch, None).is_some()
                 });
-                let has_newer = cap
-                    .as_ref()
-                    .and_then(|c| c.remote_probe_version.as_deref())
-                    .is_some_and(|v| !v.contains(pkg_ver));
+                let has_newer = is_installed
+                    && is_remote_probe_outdated(
+                        cap.as_ref().and_then(|c| c.remote_probe_version.as_deref()),
+                        pkg_ver,
+                    );
 
                 let (dot_col, badge_txt, bfg, bbg, bbd) = if busy {
                     (
@@ -13847,7 +13850,7 @@ impl WirefinApp {
                         .child(self.t("swarm.btn.check")),
                 );
 
-                if has_local_for_arch {
+                if has_local_for_arch && (!is_installed || has_newer) {
                     let act_lbl = if is_installed {
                         self.t("swarm.btn.upgrade")
                     } else {
@@ -34908,5 +34911,55 @@ mod tests {
             tpl.iter()
                 .any(|s| s.kind == "template" && s.insert_text.contains("3306"))
         );
+    }
+
+    #[test]
+    fn remote_probe_outdated_compares_semver_cleanly() {
+        assert!(is_remote_probe_outdated(
+            Some("wirefin-probe 0.1.13"),
+            "0.1.14"
+        ));
+        assert!(!is_remote_probe_outdated(
+            Some("wirefin-probe 0.1.14"),
+            "0.1.14"
+        ));
+        assert!(!is_remote_probe_outdated(
+            Some("wirefin-probe 0.1.15"),
+            "0.1.14"
+        ));
+        assert!(!is_remote_probe_outdated(Some("v0.2.0"), "0.1.14"));
+        assert!(is_remote_probe_outdated(None, "0.1.14"));
+    }
+}
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    for token in raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')) {
+        let trimmed = token.trim_start_matches(['v', 'V']);
+        let core = trimmed.split('-').next().unwrap_or(trimmed);
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min), Some(pat)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        if let (Ok(a), Ok(b), Ok(c)) = (maj.parse(), min.parse(), pat.parse()) {
+            return Some((a, b, c));
+        }
+    }
+    None
+}
+
+fn is_remote_probe_outdated(remote_ver: Option<&str>, bundled_ver: &str) -> bool {
+    let Some(remote_raw) = remote_ver.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if let (Some(r), Some(b)) = (
+        parse_semver_triplet(remote_raw),
+        parse_semver_triplet(bundled_ver),
+    ) {
+        r < b
+    } else {
+        !remote_raw.contains(bundled_ver)
     }
 }
