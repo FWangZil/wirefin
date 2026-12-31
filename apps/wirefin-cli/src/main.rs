@@ -137,13 +137,13 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
-    /// 列出全抓包中的分布式 Trace ID（W3C/B3/SkyWalking sw8/Jaeger/X-Ray/Request-Id/Kafka/SQL/SIP），或按指定 Trace ID 渲染跨流调用瀑布树与底层网络诊断。
+    /// 列出全抓包中的分布式 Trace（显式 W3C/B3/SkyWalking sw8/Jaeger/X-Ray/Request-Id/Kafka/SQL/SIP 与无头自动因果推断 auto-*），或按指定 Trace ID 渲染跨流调用瀑布树与底层网络诊断。
     Trace {
         /// 输入的 .pcap 或 .pcapng 文件路径
         path: PathBuf,
-        /// 可选：指定要展开跨流调用瀑布的 Trace ID（省略则列出全部 Trace ID）
+        /// 可选：指定要展开跨流调用瀑布的 Trace ID（支持显式 Trace ID 或无头推断 auto-*；省略则列出全部）
         trace_id: Option<String>,
-        /// 按 Trace 格式筛选（w3c | b3 | sw8 | jaeger | xray | sqlcommenter | request-id | sip）
+        /// 按 Trace 格式筛选（w3c | b3 | sw8 | jaeger | xray | sqlcommenter | request-id | sip | inferred）
         #[arg(long)]
         format: Option<String>,
         /// 仅显示包含异常 Span 的 Trace
@@ -172,7 +172,7 @@ enum Commands {
         /// 包含 DNS 与路由控制面协议流量
         #[arg(long)]
         include_dns: bool,
-        /// 仅筛选指定 Trace ID 的调用路径
+        /// 仅筛选指定 Trace ID 的调用路径（支持显式 Trace ID 或无头推断 auto-*）
         #[arg(long)]
         trace: Option<String>,
         /// 输出格式：text | json | mermaid
@@ -931,6 +931,156 @@ fn run_expert(
     Ok(())
 }
 
+fn format_trace_waterfall_text(val: &Value, fallback_tid: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let total_flows = val.get("total_flows").and_then(Value::as_u64).unwrap_or(0);
+    let total_spans = val.get("total_spans").and_then(Value::as_u64).unwrap_or(0);
+    let error_spans = val.get("error_spans").and_then(Value::as_u64).unwrap_or(0);
+    let total_ms = val
+        .get("total_duration_ms")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let inferred_root = val
+        .get("inferred_root")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let avg_conf = val
+        .get("avg_confidence")
+        .and_then(Value::as_u64)
+        .unwrap_or(100);
+    let auto_hdr = if inferred_root {
+        format!(" [Auto ~{avg_conf}%]")
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "Trace {}{auto_hdr} ({total_flows} flows, {total_spans} spans, {error_spans} errors, {total_ms:.1}ms):",
+        val.get("trace_id")
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_tid)
+    );
+    if let Some(spans) = val.get("spans").and_then(Value::as_array) {
+        for sp in spans {
+            if let Some(gap) = sp.get("gap_before_ms").and_then(Value::as_f64) {
+                let _ = writeln!(out, "    ⋯ idle gap +{gap:.1}ms");
+            }
+            let depth = sp.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let indent = "  ".repeat(depth);
+            let corr = sp
+                .get("correlation")
+                .and_then(Value::as_str)
+                .unwrap_or("explicit");
+            let conf = sp.get("confidence").and_then(Value::as_u64);
+            let reason = sp.get("correlation_reason").and_then(Value::as_str);
+            let is_causal_root = inferred_root && depth == 0;
+            let is_inferred_child =
+                matches!(corr, "inferred_key" | "inferred_window") && !is_causal_root;
+            let branch = if depth == 0 {
+                "●"
+            } else if is_inferred_child {
+                "~└"
+            } else {
+                "└─"
+            };
+            let fid = sp.get("flow_id").and_then(Value::as_u64).unwrap_or(0);
+            let proto = sp.get("protocol").and_then(Value::as_str).unwrap_or("-");
+            let op = sp.get("operation").and_then(Value::as_str).unwrap_or("-");
+            let target = sp.get("target").and_then(Value::as_str).unwrap_or("-");
+            let status = sp.get("status").and_then(Value::as_str).unwrap_or("-");
+            let off_ms = sp.get("offset_ms").and_then(Value::as_f64).unwrap_or(0.0);
+            let dur_ms = sp.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0);
+            let corr_tag = match corr {
+                "dual_vantage" => " [dual-vantage]".to_string(),
+                _ if is_causal_root => " [Auto root]".to_string(),
+                "inferred_key" => match (conf, reason) {
+                    (Some(c), Some(r)) => format!(" [~key {c}%: {r}]"),
+                    (Some(c), None) => format!(" [~key {c}%]"),
+                    _ => " [~key]".to_string(),
+                },
+                "inferred_window" => {
+                    if inferred_root {
+                        match (conf, reason) {
+                            (Some(c), Some(r)) => format!(" [~win {c}%: {r}]"),
+                            (Some(c), None) => format!(" [~win {c}%]"),
+                            _ => " [~win]".to_string(),
+                        }
+                    } else {
+                        " [~inferred]".to_string()
+                    }
+                }
+                _ => String::new(),
+            };
+            let hint = sp
+                .get("network_hint")
+                .and_then(Value::as_str)
+                .map(|h| format!("  [NET: {h}]"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {indent}{branch} +{off_ms:>6.1}ms ({dur_ms:>6.1}ms) Flow #{fid:<3} [{proto}]{corr_tag} {op} {target} ({status}){hint}"
+            );
+        }
+    }
+    out
+}
+
+fn format_trace_list_text(val: &Value) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let traces = val.get("traces").and_then(Value::as_array)?;
+    if traces.is_empty() {
+        return Some("No distributed traces found.\n".to_string());
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "Discovered {} distributed trace(s):", traces.len());
+    for t in traces {
+        let tid = t.get("trace_id").and_then(Value::as_str).unwrap_or("-");
+        let spans = t.get("span_count").and_then(Value::as_u64).unwrap_or(0);
+        let errs = t.get("error_spans").and_then(Value::as_u64).unwrap_or(0);
+        let dur = t
+            .get("total_duration_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let retrans = t
+            .get("total_retransmissions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let root_op = t
+            .get("root_operation")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let root_target = t.get("root_target").and_then(Value::as_str).unwrap_or("-");
+        let is_inferred = t.get("inferred").and_then(Value::as_bool).unwrap_or(false);
+        let fmts = if is_inferred {
+            let conf = t.get("avg_confidence").and_then(Value::as_u64).unwrap_or(0);
+            format!("auto ~{conf}%")
+        } else {
+            t.get("formats")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default()
+        };
+        let net_note = if retrans > 0 {
+            format!("  ↻{retrans}")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "  {tid:<34} [{fmts:<10}] {spans:>2} spans ({errs} err) {dur:>7.1}ms{net_note}  {root_op} {root_target}"
+        );
+    }
+    Some(out)
+}
+
 fn run_trace(
     path: &PathBuf,
     trace_id: Option<&str>,
@@ -949,51 +1099,7 @@ fn run_trace(
             return Ok(());
         }
         let val: Value = serde_json::from_str(&out)?;
-        let total_flows = val.get("total_flows").and_then(Value::as_u64).unwrap_or(0);
-        let total_spans = val.get("total_spans").and_then(Value::as_u64).unwrap_or(0);
-        let error_spans = val.get("error_spans").and_then(Value::as_u64).unwrap_or(0);
-        let total_ms = val
-            .get("total_duration_ms")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        println!(
-            "Trace {} ({total_flows} flows, {total_spans} spans, {error_spans} errors, {total_ms:.1}ms):",
-            val.get("trace_id").and_then(Value::as_str).unwrap_or(tid)
-        );
-        if let Some(spans) = val.get("spans").and_then(Value::as_array) {
-            for sp in spans {
-                if let Some(gap) = sp.get("gap_before_ms").and_then(Value::as_f64) {
-                    println!("    ⋯ idle gap +{gap:.1}ms");
-                }
-                let depth = sp.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let indent = "  ".repeat(depth);
-                let is_inferred =
-                    sp.get("correlation").and_then(Value::as_str) == Some("inferred_window");
-                let branch = if is_inferred {
-                    "~└"
-                } else if depth == 0 {
-                    "●"
-                } else {
-                    "└─"
-                };
-                let fid = sp.get("flow_id").and_then(Value::as_u64).unwrap_or(0);
-                let proto = sp.get("protocol").and_then(Value::as_str).unwrap_or("-");
-                let op = sp.get("operation").and_then(Value::as_str).unwrap_or("-");
-                let target = sp.get("target").and_then(Value::as_str).unwrap_or("-");
-                let status = sp.get("status").and_then(Value::as_str).unwrap_or("-");
-                let off_ms = sp.get("offset_ms").and_then(Value::as_f64).unwrap_or(0.0);
-                let dur_ms = sp.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0);
-                let inf_tag = if is_inferred { " [~inferred]" } else { "" };
-                let hint = sp
-                    .get("network_hint")
-                    .and_then(Value::as_str)
-                    .map(|h| format!("  [NET: {h}]"))
-                    .unwrap_or_default();
-                println!(
-                    "  {indent}{branch} +{off_ms:>6.1}ms ({dur_ms:>6.1}ms) Flow #{fid:<3} [{proto}]{inf_tag} {op} {target} ({status}){hint}"
-                );
-            }
-        }
+        print!("{}", format_trace_waterfall_text(&val, tid));
         return Ok(());
     }
 
@@ -1010,50 +1116,10 @@ fn run_trace(
         return Ok(());
     }
     let val: Value = serde_json::from_str(&out)?;
-    let Some(traces) = val.get("traces").and_then(Value::as_array) else {
+    if let Some(rendered) = format_trace_list_text(&val) {
+        print!("{rendered}");
+    } else {
         println!("{out}");
-        return Ok(());
-    };
-    if traces.is_empty() {
-        println!("No distributed traces found.");
-        return Ok(());
-    }
-    println!("Discovered {} distributed trace(s):", traces.len());
-    for t in traces {
-        let tid = t.get("trace_id").and_then(Value::as_str).unwrap_or("-");
-        let spans = t.get("span_count").and_then(Value::as_u64).unwrap_or(0);
-        let errs = t.get("error_spans").and_then(Value::as_u64).unwrap_or(0);
-        let dur = t
-            .get("total_duration_ms")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let retrans = t
-            .get("total_retransmissions")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let root_op = t
-            .get("root_operation")
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let root_target = t.get("root_target").and_then(Value::as_str).unwrap_or("-");
-        let fmts = t
-            .get("formats")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
-        let net_note = if retrans > 0 {
-            format!("  ↻{retrans}")
-        } else {
-            String::new()
-        };
-        println!(
-            "  {tid:<34} [{fmts:<10}] {spans:>2} spans ({errs} err) {dur:>7.1}ms{net_note}  {root_op} {root_target}"
-        );
     }
     Ok(())
 }
@@ -1923,5 +1989,106 @@ mod tests {
             .unwrap();
         let parsed: Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["granularity"], "service");
+    }
+
+    #[test]
+    fn cli_parses_inferred_trace_flag_and_formats_causal_waterfall() {
+        let cli = Cli::try_parse_from([
+            "wirefin",
+            "trace",
+            "sample.pcapng",
+            "--format",
+            "inferred",
+            "--errors",
+        ])
+        .expect("parse trace --format inferred");
+        match cli.command {
+            Commands::Trace {
+                format,
+                errors,
+                trace_id,
+                ..
+            } => {
+                assert_eq!(format.as_deref(), Some("inferred"));
+                assert!(errors);
+                assert!(trace_id.is_none());
+            }
+            _ => panic!("expected Commands::Trace"),
+        }
+
+        let list_val = json!({
+            "traces": [{
+                "trace_id": "auto-f1-t0",
+                "formats": ["inferred"],
+                "inferred": true,
+                "avg_confidence": 92,
+                "span_count": 3,
+                "error_spans": 0,
+                "total_duration_ms": 120.5,
+                "total_retransmissions": 0,
+                "root_operation": "POST",
+                "root_target": "/api/orders"
+            }]
+        });
+        let list_txt = format_trace_list_text(&list_val).expect("list text");
+        assert!(list_txt.contains("auto-f1-t0"));
+        assert!(list_txt.contains("[auto ~92% ]"));
+
+        let wf_val = json!({
+            "trace_id": "auto-f1-t0",
+            "inferred_root": true,
+            "avg_confidence": 92,
+            "total_flows": 3,
+            "total_spans": 3,
+            "error_spans": 0,
+            "total_duration_ms": 120.5,
+            "spans": [
+                {
+                    "depth": 0,
+                    "correlation": "inferred_window",
+                    "confidence": 100,
+                    "correlation_reason": "causal root",
+                    "flow_id": 1,
+                    "protocol": "HTTP",
+                    "operation": "POST",
+                    "target": "/api/orders",
+                    "status": "200",
+                    "offset_ms": 0.0,
+                    "duration_ms": 120.5
+                },
+                {
+                    "depth": 1,
+                    "correlation": "inferred_key",
+                    "confidence": 94,
+                    "correlation_reason": "key:order_id=ORD-889911",
+                    "flow_id": 2,
+                    "protocol": "HTTP",
+                    "operation": "POST",
+                    "target": "/internal/pay",
+                    "status": "200",
+                    "offset_ms": 15.0,
+                    "duration_ms": 80.0
+                },
+                {
+                    "depth": 2,
+                    "correlation": "inferred_window",
+                    "confidence": 84,
+                    "correlation_reason": "host+pid window (84%)",
+                    "flow_id": 3,
+                    "protocol": "MySQL",
+                    "operation": "SELECT",
+                    "target": "orders",
+                    "status": "OK",
+                    "offset_ms": 20.0,
+                    "duration_ms": 12.0
+                }
+            ]
+        });
+        let wf_txt = format_trace_waterfall_text(&wf_val, "auto-f1-t0");
+        assert!(wf_txt.contains("Trace auto-f1-t0 [Auto ~92%]"));
+        assert!(wf_txt.contains("● +   0.0ms"));
+        assert!(wf_txt.contains("[Auto root]"));
+        assert!(wf_txt.contains("[~key 94%: key:order_id=ORD-889911]"));
+        assert!(wf_txt.contains("[~win 84%: host+pid window (84%)]"));
     }
 }
