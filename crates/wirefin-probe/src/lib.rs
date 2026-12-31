@@ -532,4 +532,181 @@ mod tests {
             cold_elapsed, cold_cpu_pct, steady_elapsed, steady_cpu_pct, st.wire_bytes_out
         );
     }
+
+    #[test]
+    fn engine_dedups_docker_veth_bridge_sll2_duplicates_on_live_and_frozen_windows() {
+        fn build_sll2_tcp(
+            id: u64,
+            ts_ns: u64,
+            ifindex: u32,
+            pkt_type: u8,
+            ttl: u8,
+            ip_id: u16,
+            src_ip: [u8; 4],
+            dst_ip: [u8; 4],
+            sport: u16,
+            dport: u16,
+            seq: u32,
+            ack: u32,
+            flags: u8,
+            payload: &[u8],
+        ) -> RawPacket {
+            let ip_len = 20 + 20 + payload.len();
+            let mut buf = vec![0u8; 20 + ip_len];
+            buf[0..2].copy_from_slice(&0x0800u16.to_be_bytes());
+            buf[4..8].copy_from_slice(&ifindex.to_be_bytes());
+            buf[10] = pkt_type;
+            buf[20] = 0x45;
+            buf[22..24].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            buf[24..26].copy_from_slice(&ip_id.to_be_bytes());
+            buf[28] = ttl;
+            buf[29] = 6;
+            buf[32..36].copy_from_slice(&src_ip);
+            buf[36..40].copy_from_slice(&dst_ip);
+            buf[40..42].copy_from_slice(&sport.to_be_bytes());
+            buf[42..44].copy_from_slice(&dport.to_be_bytes());
+            buf[44..48].copy_from_slice(&seq.to_be_bytes());
+            buf[48..52].copy_from_slice(&ack.to_be_bytes());
+            buf[52] = 0x50;
+            buf[53] = flags;
+            buf[54..56].copy_from_slice(&65535u16.to_be_bytes());
+            buf[60..].copy_from_slice(payload);
+            RawPacket {
+                id: PacketId(id),
+                timestamp_ns: ts_ns,
+                link_type: LinkType::LinuxSll2,
+                wire_len: buf.len() as u32,
+                data: Arc::from(buf),
+                process: None,
+                iface: Some("any".to_string()),
+                capture_node: None,
+            }
+        }
+
+        let cfg = ProbeConfig {
+            node: "docker-host".to_string(),
+            mode: ProbeMode::Full,
+            ring_mb: Some(8),
+            max_window_packets: 8,
+            ..ProbeConfig::default()
+        };
+        let mut engine = ProbeEngine::with_mem_available(cfg, Some(4096));
+        let req = b"*1\r\n$4\r\nPING\r\n";
+        let resp = b"+PONG\r\n";
+        let mut c_seq = 1000u32;
+        let mut s_seq = 5000u32;
+        let mut id = 1u64;
+
+        // 20 rounds (40 logical packets >> 8-packet window), every packet duplicated across veth(12)+br0(5).
+        for round in 0..20u64 {
+            let t = 1_000_000_000 + round * 5_000_000;
+            let ip_id = (round as u16) + 1;
+            engine.ingest(build_sll2_tcp(
+                id,
+                t,
+                12,
+                0,
+                64,
+                ip_id,
+                [172, 27, 0, 27],
+                [172, 27, 0, 9],
+                51234,
+                6379,
+                c_seq,
+                s_seq,
+                0x18,
+                req,
+            ));
+            id += 1;
+            engine.ingest(build_sll2_tcp(
+                id,
+                t + 25_000,
+                5,
+                0,
+                64,
+                ip_id,
+                [172, 27, 0, 27],
+                [172, 27, 0, 9],
+                51234,
+                6379,
+                c_seq,
+                s_seq,
+                0x18,
+                req,
+            ));
+            id += 1;
+            c_seq = c_seq.wrapping_add(req.len() as u32);
+
+            engine.ingest(build_sll2_tcp(
+                id,
+                t + 200_000,
+                12,
+                4,
+                64,
+                ip_id + 100,
+                [172, 27, 0, 9],
+                [172, 27, 0, 27],
+                6379,
+                51234,
+                s_seq,
+                c_seq,
+                0x18,
+                resp,
+            ));
+            id += 1;
+            engine.ingest(build_sll2_tcp(
+                id,
+                t + 225_000,
+                5,
+                4,
+                64,
+                ip_id + 100,
+                [172, 27, 0, 9],
+                [172, 27, 0, 27],
+                6379,
+                51234,
+                s_seq,
+                c_seq,
+                0x18,
+                resp,
+            ));
+            id += 1;
+            s_seq = s_seq.wrapping_add(resp.len() as u32);
+        }
+
+        let batch = engine.flush_batch().expect("batch");
+        assert_eq!(batch.deltas.len(), 1);
+        assert_eq!(
+            batch.deltas[0].packet_count, 40,
+            "duplicates must not double packet count"
+        );
+        assert_eq!(
+            batch.deltas[0].retrans_count, 0,
+            "veth+br0 duplicates must not count as retransmissions"
+        );
+
+        // Now inject a real late retransmission on the same veth(12) interface 50ms later.
+        engine.ingest(build_sll2_tcp(
+            id,
+            2_000_000_000,
+            12,
+            0,
+            64,
+            999,
+            [172, 27, 0, 27],
+            [172, 27, 0, 9],
+            51234,
+            6379,
+            c_seq.wrapping_sub(req.len() as u32),
+            s_seq,
+            0x18,
+            req,
+        ));
+        let batch2 = engine.flush_batch().expect("batch2");
+        assert_eq!(batch2.deltas[0].packet_count, 41);
+        assert_eq!(
+            batch2.deltas[0].retrans_count, 1,
+            "genuine late retrans must still be detected"
+        );
+    }
 }

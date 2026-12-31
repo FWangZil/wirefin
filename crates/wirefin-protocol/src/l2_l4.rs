@@ -398,6 +398,410 @@ fn compute_udp_checksum(src_ip: IpAddr, dst_ip: IpAddr, udp_slice: &[u8]) -> u16
     if res == 0 { 0xffff } else { res }
 }
 
+/// Time window (2 ms) within which identical or GSO/GRO-split frames observed across
+/// Linux `-i any` virtual interfaces (`veth` / `docker0` / `br-*` / `eth0` / `lo`) on the
+/// same capture host are treated as intra-node capture duplicates rather than TCP retransmissions.
+pub const INTRA_NODE_DEDUP_WINDOW_NS: u64 = 2_000_000;
+
+/// Link-layer vantage metadata extracted from Linux cooked captures (`SLL` / `SLL2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SllVantage {
+    /// Linux SLL v1 (DLT 113, 16-byte header — no `ifindex`, carries `pkt_type` + link address).
+    Sll1 { pkt_type: u16, addr_raw: u64 },
+    /// Linux SLL v2 (DLT 276, 20-byte header — carries kernel `ifindex` + `pkt_type` + link address).
+    Sll2 {
+        ifindex: u32,
+        pkt_type: u8,
+        addr_raw: u64,
+    },
+}
+
+/// Zero-allocation routing-invariant & TX-checksum-offload-invariant fingerprint for
+/// deduplicating intra-node Linux `-i any` (`veth` ↔ `br-*` ↔ `eth0` ↔ `lo`) duplicate frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureDedupKey {
+    pub hash: u64,
+    pub l3_len: u32,
+    pub ttl: u8,
+    pub ip_id_nonzero: bool,
+    pub is_pure_tcp_ack: bool,
+    pub tcp_src_port: u16,
+    pub tcp_seq: u32,
+    pub tcp_payload_len: u32,
+    pub vantage: SllVantage,
+}
+
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn hash_bounded_payload(mut h: u64, payload: &[u8]) -> u64 {
+    h = fnv1a_update(h, &(payload.len() as u32).to_le_bytes());
+    if payload.len() <= 512 {
+        fnv1a_update(h, payload)
+    } else {
+        let mid_start = (payload.len() / 2).saturating_sub(64);
+        let tail_start = payload.len() - 128;
+        h = fnv1a_update(h, &payload[..256]);
+        h = fnv1a_update(h, &payload[mid_start..mid_start + 128]);
+        fnv1a_update(h, &payload[tail_start..])
+    }
+}
+
+impl CaptureDedupKey {
+    /// Extracts a zero-allocation deduplication fingerprint for Linux cooked captures
+    /// (`LinkType::LinuxSll` / `LinkType::LinuxSll2`). Returns `None` for non-SLL link types
+    /// or truncated frames so regular single-NIC Ethernet captures are never altered.
+    pub fn from_packet(data: &[u8], link_type: LinkType) -> Option<Self> {
+        let (vantage, base_l3, base_et) = match link_type {
+            LinkType::LinuxSll => {
+                if data.len() < 16 {
+                    return None;
+                }
+                let pkt_type = u16::from_be_bytes([data[0], data[1]]);
+                let addr_raw = u64::from_be_bytes([
+                    data[6], data[7], data[8], data[9], data[10], data[11], data[12], data[13],
+                ]);
+                let et = u16::from_be_bytes([data[14], data[15]]);
+                (SllVantage::Sll1 { pkt_type, addr_raw }, 16usize, et)
+            }
+            LinkType::LinuxSll2 => {
+                if data.len() < 20 {
+                    return None;
+                }
+                let et = u16::from_be_bytes([data[0], data[1]]);
+                let ifindex = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let pkt_type = data[10];
+                let addr_raw = u64::from_be_bytes([
+                    data[12], data[13], data[14], data[15], data[16], data[17], data[18], data[19],
+                ]);
+                (
+                    SllVantage::Sll2 {
+                        ifindex,
+                        pkt_type,
+                        addr_raw,
+                    },
+                    20usize,
+                    et,
+                )
+            }
+            _ => return None,
+        };
+
+        let mut l3_offset = base_l3;
+        let mut ether_type = base_et;
+        let mut vlan_depth = 0usize;
+        while matches!(ether_type, 0x8100 | 0x88A8) && vlan_depth < 4 {
+            if data.len() < l3_offset + 4 {
+                return None;
+            }
+            ether_type = u16::from_be_bytes([data[l3_offset + 2], data[l3_offset + 3]]);
+            l3_offset += 4;
+            vlan_depth += 1;
+        }
+
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h = fnv1a_update(h, &ether_type.to_be_bytes());
+
+        let (proto_num, l4_offset, l3_end, ttl, ip_id_nonzero) = match ether_type {
+            0x0800 => {
+                if data.len() < l3_offset + 20 {
+                    return None;
+                }
+                let ihl = ((data[l3_offset] & 0x0f) as usize) * 4;
+                if ihl < 20 || data.len() < l3_offset + ihl {
+                    return None;
+                }
+                let total_len =
+                    u16::from_be_bytes([data[l3_offset + 2], data[l3_offset + 3]]) as usize;
+                let ip_id = u16::from_be_bytes([data[l3_offset + 4], data[l3_offset + 5]]);
+                let ttl = data[l3_offset + 8];
+                let proto = data[l3_offset + 9];
+                let l3_end = if total_len >= ihl {
+                    (l3_offset + total_len).min(data.len())
+                } else {
+                    data.len()
+                };
+                let eff_len = (l3_end - l3_offset) as u32;
+                // Hash IPv4 header skipping total_len (+2..+4, TSO may leave 0 on veth),
+                // ttl (+8, routed bridge->eth0 decrements by 1), and hdr checksum (+10..+12).
+                h = fnv1a_update(h, &data[l3_offset..l3_offset + 2]);
+                h = fnv1a_update(h, &eff_len.to_le_bytes());
+                h = fnv1a_update(h, &data[l3_offset + 4..l3_offset + 8]);
+                h = fnv1a_update(h, &[proto]);
+                h = fnv1a_update(h, &data[l3_offset + 12..l3_offset + ihl]);
+                (proto, l3_offset + ihl, l3_end, ttl, ip_id != 0)
+            }
+            0x86DD => {
+                if data.len() < l3_offset + 40 {
+                    return None;
+                }
+                let payload_len =
+                    u16::from_be_bytes([data[l3_offset + 4], data[l3_offset + 5]]) as usize;
+                let mut cur_proto = data[l3_offset + 6];
+                let hop_limit = data[l3_offset + 7];
+                let l3_end = if payload_len == 0 && data.len() > l3_offset + 40 {
+                    data.len()
+                } else {
+                    (l3_offset + 40 + payload_len).min(data.len())
+                };
+                let eff_len = (l3_end - l3_offset) as u32;
+                // Skip payload_len (+4..+6, TSO/jumbogram) and hop_limit (+7).
+                h = fnv1a_update(h, &data[l3_offset..l3_offset + 4]);
+                h = fnv1a_update(h, &eff_len.to_le_bytes());
+                h = fnv1a_update(h, &[cur_proto]);
+                h = fnv1a_update(h, &data[l3_offset + 8..l3_offset + 40]);
+
+                let mut cur_off = l3_offset + 40;
+                let mut ext_count = 0usize;
+                while matches!(cur_proto, 0 | 43 | 44 | 60) && ext_count < 8 && cur_off < l3_end {
+                    let prev_off = cur_off;
+                    if cur_proto == 44 {
+                        if cur_off + 8 > l3_end {
+                            break;
+                        }
+                        cur_proto = data[cur_off];
+                        cur_off += 8;
+                    } else {
+                        if cur_off + 2 > l3_end {
+                            break;
+                        }
+                        let next_p = data[cur_off];
+                        let ext_len = (data[cur_off + 1] as usize + 1) * 8;
+                        if cur_off + ext_len > l3_end {
+                            break;
+                        }
+                        cur_proto = next_p;
+                        cur_off += ext_len;
+                    }
+                    h = fnv1a_update(h, &data[prev_off..cur_off]);
+                    ext_count += 1;
+                }
+                (cur_proto, cur_off, l3_end, hop_limit, false)
+            }
+            0x0806 => {
+                if data.len() < l3_offset + 28 {
+                    return None;
+                }
+                let end = data.len().min(l3_offset + 64);
+                h = fnv1a_update(h, &data[l3_offset..end]);
+                return Some(Self {
+                    hash: h,
+                    l3_len: (data.len() - l3_offset) as u32,
+                    ttl: 0,
+                    ip_id_nonzero: false,
+                    is_pure_tcp_ack: false,
+                    tcp_src_port: 0,
+                    tcp_seq: 0,
+                    tcp_payload_len: 0,
+                    vantage,
+                });
+            }
+            _ => return None,
+        };
+
+        let l3_len = l3_end.saturating_sub(l3_offset) as u32;
+        let mut is_pure_tcp_ack = false;
+        let mut tcp_src_port = 0u16;
+        let mut tcp_seq = 0u32;
+        let mut tcp_payload_len = 0u32;
+
+        match proto_num {
+            6 if l3_end >= l4_offset + 20 => {
+                let hdr_len = ((data[l4_offset + 12] >> 4) as usize) * 4;
+                if hdr_len < 20 || l4_offset + hdr_len > l3_end {
+                    return None;
+                }
+                tcp_src_port = u16::from_be_bytes([data[l4_offset], data[l4_offset + 1]]);
+                tcp_seq = u32::from_be_bytes([
+                    data[l4_offset + 4],
+                    data[l4_offset + 5],
+                    data[l4_offset + 6],
+                    data[l4_offset + 7],
+                ]);
+                let flags = TcpFlags(data[l4_offset + 13]);
+                let payload = &data[l4_offset + hdr_len..l3_end];
+                tcp_payload_len = payload.len() as u32;
+                is_pure_tcp_ack = payload.is_empty()
+                    && flags.ack()
+                    && !flags.syn()
+                    && !flags.fin()
+                    && !flags.rst();
+                // Hash full TCP header + TCP options (incl. TSval/TSecr), skipping TCP checksum
+                // at [16..18] which differs between partial TX checksum offload on veth and eth0.
+                h = fnv1a_update(h, &data[l4_offset..l4_offset + 16]);
+                h = fnv1a_update(h, &data[l4_offset + 18..l4_offset + hdr_len]);
+                h = hash_bounded_payload(h, payload);
+            }
+            17 if l3_end >= l4_offset + 8 => {
+                // Skip UDP checksum at [6..8] for TX checksum offload invariance.
+                h = fnv1a_update(h, &data[l4_offset..l4_offset + 6]);
+                h = hash_bounded_payload(h, &data[l4_offset + 8..l3_end]);
+            }
+            _ => {
+                h = hash_bounded_payload(h, &data[l4_offset..l3_end]);
+            }
+        }
+
+        Some(Self {
+            hash: h,
+            l3_len,
+            ttl,
+            ip_id_nonzero,
+            is_pure_tcp_ack,
+            tcp_src_port,
+            tcp_seq,
+            tcp_payload_len,
+            vantage,
+        })
+    }
+}
+
+/// Fixed-size zero-allocation per-flow sliding window that filters duplicate frames
+/// captured across multiple Linux virtual interfaces on the same host (`tcpdump -i any`).
+#[derive(Debug, Clone, Default)]
+pub struct IntraNodeDedupWindow {
+    entries: [Option<(u64, CaptureDedupKey)>; 16],
+    cursor: usize,
+}
+
+impl IntraNodeDedupWindow {
+    /// Creates an empty deduplication window.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `(ts_ns, key)` is an intra-node virtual-interface duplicate of a
+    /// recently seen packet within [`INTRA_NODE_DEDUP_WINDOW_NS`] (2 ms).
+    ///
+    /// Non-duplicate packets are recorded into the ring window and return `false`.
+    pub fn check_and_record(&mut self, ts_ns: u64, key: CaptureDedupKey) -> bool {
+        // Track recent same-direction TCP segments for Rule C (GRO coalescing coverage).
+        let mut gro_ranges: [(u32, u32); 16] = [(0, 0); 16];
+        let mut gro_count = 0usize;
+
+        for slot in self.entries.iter().flatten() {
+            let (prev_ts, prev) = *slot;
+            if ts_ns.abs_diff(prev_ts) > INTRA_NODE_DEDUP_WINDOW_NS {
+                continue;
+            }
+            if key.ttl.abs_diff(prev.ttl) > 1 {
+                continue;
+            }
+
+            let vantage_differs = match (key.vantage, prev.vantage) {
+                (
+                    SllVantage::Sll2 {
+                        ifindex: a_if,
+                        pkt_type: a_pt,
+                        addr_raw: a_addr,
+                    },
+                    SllVantage::Sll2 {
+                        ifindex: b_if,
+                        pkt_type: b_pt,
+                        addr_raw: b_addr,
+                    },
+                ) => {
+                    if a_if != 0 && b_if != 0 {
+                        if a_if == b_if && a_pt == b_pt {
+                            // Same interface & same direction on SLL2: genuine distinct packet
+                            // (e.g., real TCP fast retransmission or real DupACK). Never drop.
+                            continue;
+                        }
+                        true
+                    } else {
+                        a_pt != b_pt || a_addr != b_addr
+                    }
+                }
+                (
+                    SllVantage::Sll1 {
+                        pkt_type: a_pt,
+                        addr_raw: a_addr,
+                    },
+                    SllVantage::Sll1 {
+                        pkt_type: b_pt,
+                        addr_raw: b_addr,
+                    },
+                ) => a_pt != b_pt || a_addr != b_addr,
+                _ => true,
+            };
+
+            // Rule A: Exact routing/offload-invariant L3+L4+payload duplicate.
+            if key.hash == prev.hash && key.l3_len == prev.l3_len {
+                if key.is_pure_tcp_ack && !vantage_differs && !key.ip_id_nonzero {
+                    // Conservative guard for SLL1: preserve real back-to-back DupACKs with ip_id=0.
+                    continue;
+                }
+                return true;
+            }
+
+            // Rule B & C apply only to same-direction TCP data segments (GSO split / GRO coalesce).
+            if key.tcp_payload_len > 0
+                && prev.tcp_payload_len > 0
+                && key.tcp_src_port == prev.tcp_src_port
+            {
+                // Rule B: GSO split — current MTU sub-segment is fully contained inside an
+                // already-seen larger GSO frame captured microseconds earlier on veth/bridge.
+                if key.tcp_payload_len < prev.tcp_payload_len {
+                    let off = key.tcp_seq.wrapping_sub(prev.tcp_seq);
+                    if off < prev.tcp_payload_len
+                        && off.saturating_add(key.tcp_payload_len) <= prev.tcp_payload_len
+                    {
+                        let sll1_ok = matches!(key.vantage, SllVantage::Sll2 { .. })
+                            || vantage_differs
+                            || key.ttl != prev.ttl
+                            || prev.tcp_payload_len > 1460;
+                        if sll1_ok {
+                            return true;
+                        }
+                    }
+                }
+
+                // Collect candidate sub-segments for Rule C (GRO coalesce).
+                if key.tcp_payload_len > prev.tcp_payload_len {
+                    let off = prev.tcp_seq.wrapping_sub(key.tcp_seq);
+                    if off < key.tcp_payload_len && gro_count < gro_ranges.len() {
+                        let end = off
+                            .saturating_add(prev.tcp_payload_len)
+                            .min(key.tcp_payload_len);
+                        gro_ranges[gro_count] = (off, end);
+                        gro_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Rule C: GRO coalesce — current super-segment's entire sequence span is already
+        // contiguously covered by >= 2 MTU segments received within 2 ms on another interface.
+        if gro_count >= 2 && key.tcp_payload_len > 0 {
+            let slice = &mut gro_ranges[..gro_count];
+            slice.sort_unstable_by_key(|&(start, _)| start);
+            let mut covered = 0u32;
+            for &(s, e) in slice.iter() {
+                if s > covered {
+                    break;
+                }
+                if e > covered {
+                    covered = e;
+                }
+            }
+            if covered >= key.tcp_payload_len {
+                return true;
+            }
+        }
+
+        self.entries[self.cursor] = Some((ts_ns, key));
+        self.cursor = (self.cursor + 1) % self.entries.len();
+        false
+    }
+}
+
 /// Zero-allocation fast header tuple extracted for streaming flow classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FastFlowTuple {
@@ -2947,5 +3351,153 @@ mod tests {
         assert_eq!(Some(fast_arp.src), full_arp.src);
         assert_eq!(Some(fast_arp.dst), full_arp.dst);
         assert_eq!(Some(fast_arp.transport), full_arp.transport);
+    }
+
+    #[test]
+    fn intra_node_dedup_filters_linux_sll2_docker_bridge_gso_gro_and_preserves_real_retrans() {
+        fn build_sll2_tcp(
+            ifindex: u32,
+            pkt_type: u8,
+            ttl: u8,
+            ip_id: u16,
+            tcp_csum: u16,
+            seq: u32,
+            ack: u32,
+            flags: u8,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let ip_len = 20 + 20 + payload.len();
+            let mut buf = vec![0u8; 20 + ip_len];
+            buf[0..2].copy_from_slice(&0x0800u16.to_be_bytes());
+            buf[4..8].copy_from_slice(&ifindex.to_be_bytes());
+            buf[10] = pkt_type;
+            buf[20] = 0x45;
+            buf[22..24].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            buf[24..26].copy_from_slice(&ip_id.to_be_bytes());
+            buf[28] = ttl;
+            buf[29] = 6; // TCP
+            buf[32..36].copy_from_slice(&[172, 27, 0, 27]);
+            buf[36..40].copy_from_slice(&[172, 27, 0, 9]);
+            buf[40..42].copy_from_slice(&51000u16.to_be_bytes());
+            buf[42..44].copy_from_slice(&5432u16.to_be_bytes());
+            buf[44..48].copy_from_slice(&seq.to_be_bytes());
+            buf[48..52].copy_from_slice(&ack.to_be_bytes());
+            buf[52] = 0x50;
+            buf[53] = flags;
+            buf[54..56].copy_from_slice(&65535u16.to_be_bytes());
+            buf[56..58].copy_from_slice(&tcp_csum.to_be_bytes());
+            buf[60..].copy_from_slice(payload);
+            buf
+        }
+
+        let mut win = IntraNodeDedupWindow::new();
+        let t0 = 1_000_000_000u64;
+
+        // 1. veth (ifindex=12, partial TX offload csum) -> br-docker (ifindex=5, finalized csum) -> eth0 (ifindex=2, TTL-1)
+        let f_veth = build_sll2_tcp(12, 0, 64, 0x1234, 0x0011, 1000, 1, 0x18, b"SELECT 1");
+        let f_br = build_sll2_tcp(5, 0, 64, 0x1234, 0xabcd, 1000, 1, 0x18, b"SELECT 1");
+        let f_eth0 = build_sll2_tcp(2, 4, 63, 0x1234, 0xabcd, 1000, 1, 0x18, b"SELECT 1");
+
+        let k_veth = CaptureDedupKey::from_packet(&f_veth, LinkType::LinuxSll2).unwrap();
+        let k_br = CaptureDedupKey::from_packet(&f_br, LinkType::LinuxSll2).unwrap();
+        let k_eth0 = CaptureDedupKey::from_packet(&f_eth0, LinkType::LinuxSll2).unwrap();
+        assert!(!win.check_and_record(t0, k_veth));
+        assert!(win.check_and_record(t0 + 40_000, k_br));
+        assert!(win.check_and_record(t0 + 90_000, k_eth0));
+
+        // 2. Same ifindex + same pkt_type (real fast retransmission even within 500us) MUST be kept!
+        let f_real_retrans = build_sll2_tcp(12, 0, 64, 0x1234, 0x0011, 1000, 1, 0x18, b"SELECT 1");
+        let k_real = CaptureDedupKey::from_packet(&f_real_retrans, LinkType::LinuxSll2).unwrap();
+        assert!(!win.check_and_record(t0 + 500_000, k_real));
+
+        // 3. Loopback same ifindex=1, OUTGOING(4) then HOST(0) MUST be deduplicated.
+        let lo_out = build_sll2_tcp(1, 4, 64, 0x2222, 0x1111, 2000, 1, 0x18, b"PING");
+        let lo_in = build_sll2_tcp(1, 0, 64, 0x2222, 0x1111, 2000, 1, 0x18, b"PING");
+        assert!(!win.check_and_record(
+            t0 + 10_000_000,
+            CaptureDedupKey::from_packet(&lo_out, LinkType::LinuxSll2).unwrap()
+        ));
+        assert!(win.check_and_record(
+            t0 + 10_020_000,
+            CaptureDedupKey::from_packet(&lo_in, LinkType::LinuxSll2).unwrap()
+        ));
+
+        // 4. GSO split: 2920B on veth (ifindex=12) followed by 2x1460B on eth0 (ifindex=2).
+        let big_payload = vec![b'A'; 2920];
+        let gso = build_sll2_tcp(12, 0, 64, 0x3333, 0x0000, 5000, 1, 0x18, &big_payload);
+        let seg1 = build_sll2_tcp(
+            2,
+            4,
+            63,
+            0x3334,
+            0x1111,
+            5000,
+            1,
+            0x10,
+            &big_payload[..1460],
+        );
+        let seg2 = build_sll2_tcp(
+            2,
+            4,
+            63,
+            0x3335,
+            0x2222,
+            6460,
+            1,
+            0x18,
+            &big_payload[1460..],
+        );
+        assert!(!win.check_and_record(
+            t0 + 20_000_000,
+            CaptureDedupKey::from_packet(&gso, LinkType::LinuxSll2).unwrap()
+        ));
+        assert!(win.check_and_record(
+            t0 + 20_050_000,
+            CaptureDedupKey::from_packet(&seg1, LinkType::LinuxSll2).unwrap()
+        ));
+        assert!(win.check_and_record(
+            t0 + 20_060_000,
+            CaptureDedupKey::from_packet(&seg2, LinkType::LinuxSll2).unwrap()
+        ));
+
+        // 5. GRO coalesce: 2x1460B on eth0 (ifindex=2) followed by 2920B on br-docker (ifindex=5).
+        let rx1 = build_sll2_tcp(
+            2,
+            0,
+            64,
+            0x4441,
+            0x1111,
+            9000,
+            1,
+            0x10,
+            &big_payload[..1460],
+        );
+        let rx2 = build_sll2_tcp(
+            2,
+            0,
+            64,
+            0x4442,
+            0x2222,
+            10460,
+            1,
+            0x18,
+            &big_payload[1460..],
+        );
+        let gro = build_sll2_tcp(5, 0, 64, 0x4441, 0x0000, 9000, 1, 0x18, &big_payload);
+        assert!(!win.check_and_record(
+            t0 + 30_000_000,
+            CaptureDedupKey::from_packet(&rx1, LinkType::LinuxSll2).unwrap()
+        ));
+        assert!(!win.check_and_record(
+            t0 + 30_010_000,
+            CaptureDedupKey::from_packet(&rx2, LinkType::LinuxSll2).unwrap()
+        ));
+        assert!(win.check_and_record(
+            t0 + 30_040_000,
+            CaptureDedupKey::from_packet(&gro, LinkType::LinuxSll2).unwrap()
+        ));
+
+        // 6. Ethernet link type returns None (untouched).
+        assert!(CaptureDedupKey::from_packet(&f_veth, LinkType::Ethernet).is_none());
     }
 }

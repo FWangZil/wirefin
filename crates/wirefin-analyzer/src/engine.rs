@@ -7,8 +7,8 @@ use wirefin_core::{
     FlowKey, FlowStage, LayerLevel, RawPacket, Severity, StageId, StageKind, TransportProto,
 };
 use wirefin_protocol::{
-    ParsedPacket, SdpMediaEndpoint, dissect_rtp_or_rtcp, extract_tcp_segment_info,
-    extract_udp_payload_range, is_valid_rtp_v2_header, parse_packet,
+    CaptureDedupKey, IntraNodeDedupWindow, ParsedPacket, SdpMediaEndpoint, dissect_rtp_or_rtcp,
+    extract_tcp_segment_info, extract_udp_payload_range, is_valid_rtp_v2_header, parse_packet,
 };
 
 const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
@@ -250,8 +250,20 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
     flows
 }
 
+fn dedup_intra_node_captures(packets: &mut Vec<ParsedPacket>) {
+    let mut win = IntraNodeDedupWindow::new();
+    packets.retain(|p| {
+        let Some(key) = CaptureDedupKey::from_packet(&p.decoded.raw_bytes, p.decoded.link_type)
+        else {
+            return true;
+        };
+        !win.check_and_record(p.decoded.timestamp_ns, key)
+    });
+}
+
 fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain {
     builder.packets.sort_by_key(|p| p.decoded.timestamp_ns);
+    dedup_intra_node_captures(&mut builder.packets);
     let start_ns = builder
         .packets
         .first()

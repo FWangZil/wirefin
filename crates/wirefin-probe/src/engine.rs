@@ -6,7 +6,8 @@ use std::time::Instant;
 use wirefin_analyzer::{analyze_packets, write_pcapng};
 use wirefin_core::{AppProto, FlowChain, FlowKey, RawPacket, Severity, TransportProto};
 use wirefin_protocol::{
-    TxSeverity, dissect_protocol_streams, extract_flow_tuple, reassemble_flow_streams,
+    CaptureDedupKey, IntraNodeDedupWindow, TxSeverity, dissect_protocol_streams,
+    extract_flow_tuple, reassemble_flow_streams,
 };
 
 use crate::protocol::{
@@ -117,6 +118,8 @@ struct FlowEntry {
     max_tcp_end_seq: [Option<u32>; 2],
     /// TCP retransmissions observed after `window` froze.
     late_retrans_count: u32,
+    /// Per-flow zero-allocation dedup window for Linux `-i any` (`veth`/`bridge`/`eth0`/`lo`).
+    dedup: IntraNodeDedupWindow,
     last_update_seq: u64,
     window: Vec<RawPacket>,
     window_bytes: usize,
@@ -277,6 +280,7 @@ impl ProbeEngine {
                 saw_late_rst: false,
                 max_tcp_end_seq: [None, None],
                 late_retrans_count: 0,
+                dedup: IntraNodeDedupWindow::new(),
                 last_update_seq: 0,
                 window: Vec::new(),
                 window_bytes: 0,
@@ -293,6 +297,11 @@ impl ProbeEngine {
 
         let (flow_id, should_commit_rst, already_committed) = {
             let entry = self.flows.get_mut(&key).expect("flow just inserted");
+            if let Some(dkey) = CaptureDedupKey::from_packet(&pkt.data, pkt.link_type)
+                && entry.dedup.check_and_record(pkt.timestamp_ns, dkey)
+            {
+                return;
+            }
             if pkt.timestamp_ns < entry.start_ns || entry.packet_count == 0 {
                 entry.start_ns = pkt.timestamp_ns;
             }

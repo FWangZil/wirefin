@@ -1928,4 +1928,245 @@ mod tests {
             "expected error edge in checkout failure cascade"
         );
     }
+
+    #[test]
+    fn dedups_linux_any_docker_veth_bridge_and_gso_without_dropping_real_retrans() {
+        use std::sync::Arc;
+        use wirefin_core::{LinkType, PacketId, RawPacket};
+
+        fn sll2_ipv4_tcp(
+            id: u64,
+            ts_ns: u64,
+            ifindex: u32,
+            pkt_type: u8,
+            ttl: u8,
+            ip_id: u16,
+            src_ip: [u8; 4],
+            dst_ip: [u8; 4],
+            sport: u16,
+            dport: u16,
+            seq: u32,
+            ack: u32,
+            flags: u8,
+            tcp_csum: u16,
+            payload: &[u8],
+            node: &str,
+        ) -> RawPacket {
+            let ip_len = 20 + 20 + payload.len();
+            let mut buf = vec![0u8; 20 + ip_len];
+            buf[0..2].copy_from_slice(&0x0800u16.to_be_bytes());
+            buf[4..8].copy_from_slice(&ifindex.to_be_bytes());
+            buf[10] = pkt_type;
+            buf[20] = 0x45;
+            buf[22..24].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            buf[24..26].copy_from_slice(&ip_id.to_be_bytes());
+            buf[28] = ttl;
+            buf[29] = 6;
+            buf[32..36].copy_from_slice(&src_ip);
+            buf[36..40].copy_from_slice(&dst_ip);
+            buf[40..42].copy_from_slice(&sport.to_be_bytes());
+            buf[42..44].copy_from_slice(&dport.to_be_bytes());
+            buf[44..48].copy_from_slice(&seq.to_be_bytes());
+            buf[48..52].copy_from_slice(&ack.to_be_bytes());
+            buf[52] = 0x50;
+            buf[53] = flags;
+            buf[54..56].copy_from_slice(&65535u16.to_be_bytes());
+            buf[56..58].copy_from_slice(&tcp_csum.to_be_bytes());
+            buf[60..].copy_from_slice(payload);
+            let wire_len = buf.len() as u32;
+            RawPacket {
+                id: PacketId(id),
+                timestamp_ns: ts_ns,
+                link_type: LinkType::LinuxSll2,
+                wire_len,
+                data: Arc::from(buf),
+                process: None,
+                iface: Some("any".to_string()),
+                capture_node: Some(node.to_string()),
+            }
+        }
+
+        let t0 = 1_700_000_000_000_000_000u64;
+        let c = [172, 27, 0, 27];
+        let s = [172, 27, 0, 9];
+        let req = b"POST /inner/v1/resolve HTTP/1.1\r\nHost: svc\r\nContent-Length: 0\r\n\r\n";
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+        // Same host (node-a) sees request on veth (ifindex=11), docker0 (ifindex=4), and eth0 (ifindex=2, TTL-1, updated csum).
+        // Plus a genuine retransmission 25ms later on veth (ifindex=11) with a new IP ID!
+        // Plus node-b observes the exact same 5-tuple 100us later — must stay isolated as a second flow!
+        let pkts = vec![
+            sll2_ipv4_tcp(
+                1, t0, 11, 0, 64, 100, c, s, 50000, 8080, 1, 1, 0x18, 0x0011, req, "node-a",
+            ),
+            sll2_ipv4_tcp(
+                2,
+                t0 + 30_000,
+                4,
+                0,
+                64,
+                100,
+                c,
+                s,
+                50000,
+                8080,
+                1,
+                1,
+                0x18,
+                0xbeef,
+                req,
+                "node-a",
+            ),
+            sll2_ipv4_tcp(
+                3,
+                t0 + 60_000,
+                2,
+                4,
+                63,
+                100,
+                c,
+                s,
+                50000,
+                8080,
+                1,
+                1,
+                0x18,
+                0xbeef,
+                req,
+                "node-a",
+            ),
+            sll2_ipv4_tcp(
+                4,
+                t0 + 2_000_000,
+                11,
+                4,
+                64,
+                200,
+                s,
+                c,
+                8080,
+                50000,
+                1,
+                1 + req.len() as u32,
+                0x18,
+                0x0022,
+                resp,
+                "node-a",
+            ),
+            sll2_ipv4_tcp(
+                5,
+                t0 + 2_040_000,
+                4,
+                4,
+                64,
+                200,
+                s,
+                c,
+                8080,
+                50000,
+                1,
+                1 + req.len() as u32,
+                0x18,
+                0xcafe,
+                resp,
+                "node-a",
+            ),
+            // Real retransmission on same interface (ifindex=11) 25ms later
+            sll2_ipv4_tcp(
+                6,
+                t0 + 25_000_000,
+                11,
+                0,
+                64,
+                101,
+                c,
+                s,
+                50000,
+                8080,
+                1,
+                1,
+                0x18,
+                0x0011,
+                req,
+                "node-a",
+            ),
+            // Distinct capture node observing the same 5-tuple within 100us must NOT be deduped against node-a
+            sll2_ipv4_tcp(
+                7,
+                t0 + 100_000,
+                2,
+                0,
+                63,
+                100,
+                c,
+                s,
+                50000,
+                8080,
+                1,
+                1,
+                0x18,
+                0xbeef,
+                req,
+                "node-b",
+            ),
+            sll2_ipv4_tcp(
+                8,
+                t0 + 2_100_000,
+                2,
+                4,
+                64,
+                200,
+                s,
+                c,
+                8080,
+                50000,
+                1,
+                1 + req.len() as u32,
+                0x18,
+                0xcafe,
+                resp,
+                "node-b",
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(
+            flows.len(),
+            2,
+            "node-a and node-b must remain distinct flows"
+        );
+
+        let flow_a = flows
+            .iter()
+            .find(|f| f.capture_node.as_deref() == Some("node-a"))
+            .unwrap();
+        assert_eq!(
+            flow_a.packet_count(),
+            3,
+            "veth+docker0+eth0 copies must collapse to 3 logical frames (req, resp, real retrans)"
+        );
+        let retrans_a = flow_a
+            .stages
+            .iter()
+            .flat_map(|s| s.packets.iter())
+            .filter(|p| p.direction == wirefin_core::Direction::Retransmission)
+            .count();
+        assert_eq!(
+            retrans_a, 1,
+            "only the genuine 25ms retransmission should count"
+        );
+
+        let flow_b = flows
+            .iter()
+            .find(|f| f.capture_node.as_deref() == Some("node-b"))
+            .unwrap();
+        assert_eq!(flow_b.packet_count(), 2);
+        let retrans_b = flow_b
+            .stages
+            .iter()
+            .flat_map(|s| s.packets.iter())
+            .filter(|p| p.direction == wirefin_core::Direction::Retransmission)
+            .count();
+        assert_eq!(retrans_b, 0);
+    }
 }
