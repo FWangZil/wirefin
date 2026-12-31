@@ -16,4 +16,5 @@ serde_json = "1.0.157"
 wirefin-analyzer = { path = "../wirefin-analyzer" }
 wirefin-capture = { path = "../wirefin-capture", default-features = false }
 wirefin-core = { path = "../wirefin-core" }
+wirefin-ebpf = { path = "../wirefin-ebpf" }
 wirefin-protocol = { path = "../wirefin-protocol" }

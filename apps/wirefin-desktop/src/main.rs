@@ -19,6 +19,7 @@ mod stats;
 mod tcp_trend;
 mod tls_decrypt;
 mod topology_view;
+mod trace_dag;
 mod ui_kit;
 mod ui_tokens;
 mod updater;

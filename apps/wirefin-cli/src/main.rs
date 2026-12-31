@@ -993,6 +993,10 @@ fn format_trace_waterfall_text(val: &Value, fallback_tid: &str) -> String {
             let off_ms = sp.get("offset_ms").and_then(Value::as_f64).unwrap_or(0.0);
             let dur_ms = sp.get("duration_ms").and_then(Value::as_f64).unwrap_or(0.0);
             let corr_tag = match corr {
+                "nat_bridge" => match reason {
+                    Some(r) => format!(" [NAT: {r}]"),
+                    None => " [NAT bridge]".to_string(),
+                },
                 "dual_vantage" => " [dual-vantage]".to_string(),
                 _ if is_causal_root => " [Auto root]".to_string(),
                 "inferred_key" => match (conf, reason) {
@@ -1068,6 +1072,18 @@ fn format_trace_list_text(val: &Value) -> Option<String> {
                 })
                 .unwrap_or_default()
         };
+        let path_note = t
+            .get("path_services")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            })
+            .filter(|s| !s.is_empty())
+            .map(|p| format!("  [{p}]"))
+            .unwrap_or_default();
         let net_note = if retrans > 0 {
             format!("  ↻{retrans}")
         } else {
@@ -1075,7 +1091,7 @@ fn format_trace_list_text(val: &Value) -> Option<String> {
         };
         let _ = writeln!(
             out,
-            "  {tid:<34} [{fmts:<10}] {spans:>2} spans ({errs} err) {dur:>7.1}ms{net_note}  {root_op} {root_target}"
+            "  {tid:<34} [{fmts:<10}] {spans:>2} spans ({errs} err) {dur:>7.1}ms{net_note}  {root_op} {root_target}{path_note}"
         );
     }
     Some(out)

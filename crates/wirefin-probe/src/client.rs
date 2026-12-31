@@ -8,8 +8,8 @@ use std::thread;
 
 use wirefin_core::{
     AppProto, ByteRange, ByteSource, CoreError, DecodedPacket, Direction, Endpoint, FieldSpan,
-    FlowChain, FlowId, FlowKey, FlowStage, LayerLevel, LayerNode, LinkType, PacketId, Severity,
-    StageId, StageKind, TraceContext, TraceFormat, TransportProto,
+    FlowChain, FlowId, FlowKey, FlowStage, LayerLevel, LayerNode, LinkType, PacketId, ProcessInfo,
+    Severity, StageId, StageKind, TraceContext, TraceFormat, TransportProto,
 };
 
 use crate::protocol::{
@@ -240,6 +240,49 @@ pub fn probe_delta_to_flow_chain(
             source: ByteSource::Frame,
         });
     }
+    let process = if delta.pid.is_some() || delta.process_name.is_some() {
+        let pid = delta.pid.unwrap_or(0);
+        let name = delta
+            .process_name
+            .clone()
+            .unwrap_or_else(|| format!("pid-{pid}"));
+        Some(ProcessInfo {
+            pid,
+            name,
+            exe_path: delta.container_name.clone(),
+        })
+    } else {
+        None
+    };
+    if let Some(ref proc_info) = process {
+        let val = if proc_info.pid != 0 {
+            format!("{} (pid {})", proc_info.name, proc_info.pid)
+        } else {
+            proc_info.name.clone()
+        };
+        fields.push(FieldSpan {
+            name: "Process".to_string(),
+            value: val,
+            byte_range: ByteRange::new(0, 0),
+            source: ByteSource::Frame,
+        });
+    }
+    if let Some(ref cname) = delta.container_name {
+        fields.push(FieldSpan {
+            name: "Container".to_string(),
+            value: cname.clone(),
+            byte_range: ByteRange::new(0, 0),
+            source: ByteSource::Frame,
+        });
+    }
+    if let Some(ref nat_peer) = delta.nat_peer_endpoint {
+        fields.push(FieldSpan {
+            name: "NAT Peer".to_string(),
+            value: nat_peer.clone(),
+            byte_range: ByteRange::new(0, 0),
+            source: ByteSource::Frame,
+        });
+    }
     for tx in &delta.txs {
         let lat = tx
             .latency_ms
@@ -320,6 +363,14 @@ pub fn probe_delta_to_flow_chain(
         node_label
     );
 
+    let service_name = if let Some(ref cname) = delta.container_name
+        && delta.service_name.parse::<IpAddr>().is_ok()
+    {
+        cname.clone()
+    } else {
+        delta.service_name.clone()
+    };
+
     FlowChain {
         id: local_flow_id,
         key: FlowKey {
@@ -334,9 +385,9 @@ pub fn probe_delta_to_flow_chain(
             },
         },
         app_proto,
-        service_name: delta.service_name.clone(),
+        service_name,
         title: delta.title.clone(),
-        process: None,
+        process,
         severity,
         flag_text: delta.flag_text.clone(),
         start_ns: delta.start_ns,

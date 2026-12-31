@@ -79,6 +79,8 @@ pub struct ProbeHello {
     pub effective_mode: ProbeMode,
     pub pid: u32,
     pub oom_adj_applied: bool,
+    #[serde(default)]
+    pub context_backend: String,
 }
 
 /// Periodic telemetry counters reported via [`FRAME_STATS`].
@@ -129,6 +131,16 @@ pub struct ProbeFlowDelta {
     pub findings: Vec<ProbeFindingDto>,
     pub has_raw: bool,
     pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nat_peer_endpoint: Option<String>,
 }
 
 /// Compact DTO for an extracted distributed trace context.

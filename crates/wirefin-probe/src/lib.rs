@@ -1,6 +1,7 @@
 //! Wirefin edge-dissection probe library (`WFP1` framing, bounded ring buffer, and engine).
 
 pub mod client;
+pub mod context;
 pub mod engine;
 pub mod protocol;
 pub mod ring;
@@ -8,6 +9,11 @@ pub mod ring;
 pub use client::{
     PROBE_SUMMARY_LAYER_TITLE, ProbeClientEvent, ProbeCommandSender, is_probe_summary_flow,
     probe_delta_to_flow_chain, spawn_probe_client,
+};
+pub use context::{
+    ConntrackNatEntry, ContextBackendKind, FlowProcessContext, HostContextCollector,
+    extract_container_id_from_cgroup, extract_docker_container_name_from_config,
+    parse_nf_conntrack_line, parse_proc_net_table,
 };
 pub use engine::{
     ProbeConfig, ProbeEngine, read_linux_mem_available_mb, resolve_effective_mode,
@@ -60,6 +66,7 @@ mod tests {
             effective_mode: ProbeMode::Anomaly,
             pid: 1234,
             oom_adj_applied: false,
+            context_backend: "procfs".to_string(),
         };
         let payload = serde_json::to_vec(&hello).unwrap();
         let written = write_frame(&mut buf, FRAME_HELLO, &payload).unwrap();

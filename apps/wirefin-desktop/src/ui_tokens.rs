@@ -473,6 +473,7 @@ mod tests {
         let audited: &[(&str, &str)] = &[
             ("app.rs", app_src),
             ("topology_view.rs", include_str!("topology_view.rs")),
+            ("trace_dag.rs", include_str!("trace_dag.rs")),
             ("ui_kit/badge.rs", include_str!("ui_kit/badge.rs")),
             ("ui_kit/button.rs", include_str!("ui_kit/button.rs")),
             ("ui_kit/icon.rs", include_str!("ui_kit/icon.rs")),

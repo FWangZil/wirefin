@@ -8469,6 +8469,7 @@ dependencies = [
  "wirefin-analyzer",
  "wirefin-capture",
  "wirefin-core",
+ "wirefin-ebpf",
  "wirefin-protocol",
 ]
 

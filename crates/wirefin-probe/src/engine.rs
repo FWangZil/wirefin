@@ -1,6 +1,7 @@
 //! Bounded-memory flow dissection engine for `wirefin-probe`.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 
 use wirefin_analyzer::{analyze_packets, write_pcapng};
@@ -10,6 +11,7 @@ use wirefin_protocol::{
     extract_flow_tuple, reassemble_flow_streams,
 };
 
+use crate::context::{FlowProcessContext, HostContextCollector};
 use crate::protocol::{
     FlowRawFrame, FlowRawStatus, PROTOCOL_VERSION, ProbeEventBatch, ProbeFindingDto,
     ProbeFlowDelta, ProbeHello, ProbeMode, ProbeStats, ProbeTraceDto, ProbeTxDto, gzip_bytes,
@@ -127,6 +129,7 @@ struct FlowEntry {
     cached_delta: Option<ProbeFlowDelta>,
     cached_anomaly: bool,
     anomaly_committed: bool,
+    proc_ctx: Option<FlowProcessContext>,
 }
 
 /// Streaming bounded-memory dissection engine powering `wirefin-probe`.
@@ -137,6 +140,7 @@ pub struct ProbeEngine {
     max_flows: usize,
     ring: PacketRingBuffer,
     flows: HashMap<FlowKey, FlowEntry>,
+    context: HostContextCollector,
     next_flow_id: u64,
     update_clock: u64,
     batch_seq: u64,
@@ -168,6 +172,7 @@ impl ProbeEngine {
             max_flows,
             ring: PacketRingBuffer::new(ring_cap_bytes),
             flows: HashMap::new(),
+            context: HostContextCollector::new_auto(),
             next_flow_id: 1,
             update_clock: 1,
             batch_seq: 0,
@@ -218,6 +223,7 @@ impl ProbeEngine {
             effective_mode: self.effective_mode,
             pid,
             oom_adj_applied,
+            context_backend: self.context.backend().as_str().to_string(),
         }
     }
 
@@ -287,6 +293,7 @@ impl ProbeEngine {
                 cached_delta: None,
                 cached_anomaly: false,
                 anomaly_committed: false,
+                proc_ctx: None,
             };
             self.flows.insert(key, entry);
         }
@@ -423,6 +430,9 @@ impl ProbeEngine {
                 continue;
             };
             entry.meta_dirty = false;
+            if entry.proc_ctx.is_none() {
+                entry.proc_ctx = self.context.lookup(&entry.key);
+            }
 
             if entry.window_dirty || entry.cached_delta.is_none() {
                 entry.window_dirty = false;
@@ -478,6 +488,19 @@ impl ProbeEngine {
             delta.byte_count = entry.byte_count;
             delta.closed = entry.closed;
             delta.has_raw = self.ring.has_flow(entry.flow_id);
+            if let Some(ref pctx) = entry.proc_ctx {
+                delta.pid = (pctx.pid != 0).then_some(pctx.pid);
+                delta.tid = pctx.tid;
+                delta.process_name =
+                    (!pctx.process_name.is_empty()).then(|| pctx.process_name.clone());
+                delta.container_name = pctx.container_name.clone();
+                delta.nat_peer_endpoint = pctx.nat_peer_endpoint.clone();
+                if let Some(ref cname) = delta.container_name
+                    && is_bare_ip_or_socket_addr(&delta.service_name)
+                {
+                    delta.service_name = cname.clone();
+                }
+            }
 
             if entry.late_retrans_count > 0 {
                 let total_retrans = delta.retrans_count.saturating_add(entry.late_retrans_count);
@@ -622,6 +645,11 @@ fn build_flow_delta(
             findings: Vec::new(),
             has_raw,
             closed: entry.closed,
+            pid: None,
+            tid: None,
+            process_name: None,
+            container_name: None,
+            nat_peer_endpoint: None,
         };
         return (delta, false);
     };
@@ -749,6 +777,15 @@ fn build_flow_delta(
         findings,
         has_raw,
         closed: entry.closed,
+        pid: None,
+        tid: None,
+        process_name: None,
+        container_name: None,
+        nat_peer_endpoint: None,
     };
     (delta, is_anomaly)
+}
+
+fn is_bare_ip_or_socket_addr(s: &str) -> bool {
+    s.parse::<IpAddr>().is_ok() || s.parse::<SocketAddr>().is_ok()
 }

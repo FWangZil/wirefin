@@ -23,7 +23,7 @@ use wirefin_analyzer::{
 };
 use wirefin_core::Severity;
 
-use crate::app::{WirefinApp, copy_text_to_clipboard};
+use crate::app::{TraceTabParts, WirefinApp, copy_text_to_clipboard};
 use crate::stats::format_bytes;
 use crate::ui_kit::badge::{pill_badge, status_dot, wf_help_tooltip};
 use crate::ui_kit::button::{
@@ -131,6 +131,8 @@ pub(crate) struct TopologyViewState {
     pub selected_edge: Option<String>,
     pub hovered_node: Option<String>,
     pub hovered_edge: Option<String>,
+    /// Optional Trace ID overlaid directly onto the full global topology with step badges (`#1`, `#2`, ...).
+    pub overlay_trace_id: Option<String>,
     pub node_offsets: HashMap<String, (f32, f32)>,
     pub dragging_node: Option<(String, f32, f32, f32, f32)>,
     pub panning: Option<(f32, f32, f32, f32)>,
@@ -163,6 +165,7 @@ impl Default for TopologyViewState {
             selected_edge: None,
             hovered_node: None,
             hovered_edge: None,
+            overlay_trace_id: None,
             node_offsets: HashMap::new(),
             dragging_node: None,
             panning: None,
@@ -1109,10 +1112,65 @@ impl WirefinApp {
         let pan_x = self.topology_state.pan_x;
         let pan_y = self.topology_state.pan_y;
 
-        // Compute 1-hop neighborhood highlight set from hovered or selected element.
+        // Resolve optional full-topology Trace path overlay (`#1`, `#2`, ...)
+        let mut overlay_edge_steps: HashMap<String, usize> = HashMap::new();
+        let active_overlay_tid = (scope != TopologyScope::Trace)
+            .then(|| self.topology_state.overlay_trace_id.as_deref())
+            .flatten();
+        if let (Some(g), Some(otid)) = (graph, active_overlay_tid) {
+            let mut ordered_fids: Vec<wirefin_core::FlowId> = Vec::new();
+            if let Some((_, _, _, ctid, _, _, Some(wf))) = self.cached_trace_waterfall.as_ref()
+                && ctid == otid
+            {
+                for sp in &wf.spans {
+                    if !ordered_fids.contains(&sp.flow_id) {
+                        ordered_fids.push(sp.flow_id);
+                    }
+                }
+                for &fid in &wf.flow_ids {
+                    if !ordered_fids.contains(&fid) {
+                        ordered_fids.push(fid);
+                    }
+                }
+            }
+            if ordered_fids.is_empty()
+                && let Some((_, _, _, _, list)) = self.cached_trace_list.as_ref()
+                && let Some(sum) = list.iter().find(|t| t.trace_id == otid)
+            {
+                ordered_fids.extend(sum.flow_ids.iter().copied());
+            }
+
+            if !ordered_fids.is_empty() {
+                let mut matched_edges: Vec<(usize, &TopologyEdge)> = Vec::new();
+                for e in &g.edges {
+                    let earliest = e
+                        .flow_ids
+                        .iter()
+                        .filter_map(|fid| ordered_fids.iter().position(|of| of == fid))
+                        .min()
+                        .or_else(|| {
+                            e.trace_ids
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(otid))
+                                .then_some(ordered_fids.len())
+                        });
+                    if let Some(pos) = earliest {
+                        matched_edges.push((pos, e));
+                    }
+                }
+                matched_edges.sort_by_key(|(pos, e)| (*pos, e.id.clone()));
+                for (step_idx, (_, e)) in matched_edges.into_iter().enumerate() {
+                    overlay_edge_steps.insert(e.id.clone(), step_idx + 1);
+                }
+            }
+        }
+        let has_overlay = !overlay_edge_steps.is_empty();
+
+        // Compute 1-hop neighborhood highlight set from hovered or selected element (or trace overlay).
         let mut active_nodes: HashSet<String> = HashSet::new();
         let mut active_edges: HashSet<String> = HashSet::new();
-        let has_focus = self.topology_state.hovered_node.is_some()
+        let has_focus = has_overlay
+            || self.topology_state.hovered_node.is_some()
             || self.topology_state.hovered_edge.is_some()
             || self.topology_state.selected_node.is_some()
             || self.topology_state.selected_edge.is_some();
@@ -1129,7 +1187,15 @@ impl WirefinApp {
                 .as_deref()
                 .or(self.topology_state.selected_edge.as_deref());
 
-            if let Some(eid) = focus_edge {
+            if has_overlay {
+                for e in &g.edges {
+                    if overlay_edge_steps.contains_key(&e.id) {
+                        active_edges.insert(e.id.clone());
+                        active_nodes.insert(e.source.clone());
+                        active_nodes.insert(e.target.clone());
+                    }
+                }
+            } else if let Some(eid) = focus_edge {
                 if let Some(e) = g.edges.iter().find(|e| e.id == eid) {
                     active_edges.insert(e.id.clone());
                     active_nodes.insert(e.source.clone());
@@ -1179,14 +1245,25 @@ impl WirefinApp {
                     continue;
                 }
                 let is_lit = !has_focus || active_edges.contains(&edge.id);
-                let base_col = edge_color_for_mode(edge, metric_mode, pal);
+                let is_overlay_edge = overlay_edge_steps.contains_key(&edge.id);
                 let is_err = edge.severity == Severity::Error || edge.error_count > 0;
+                let base_col = if is_overlay_edge && !is_err {
+                    pal.primary
+                } else {
+                    edge_color_for_mode(edge, metric_mode, pal)
+                };
                 let draw_col = if is_lit {
                     base_col
                 } else {
                     base_col.opacity(0.14)
                 };
-                let base_w = if is_err { 1.8 } else { 1.5 };
+                let base_w = if is_overlay_edge {
+                    2.1
+                } else if is_err {
+                    1.8
+                } else {
+                    1.5
+                };
                 let draw_w = if is_lit && has_focus {
                     (base_w + 0.8) * zoom.clamp(0.75, 1.25)
                 } else {
@@ -1483,7 +1560,12 @@ impl WirefinApp {
                 let is_sel = self.topology_state.selected_edge.as_deref() == Some(eid.as_str());
                 let is_hov = self.topology_state.hovered_edge.as_deref() == Some(eid.as_str());
                 let is_pinned = is_sel || is_hov;
-                let pill_txt = edge_pill_summary(edge, metric_mode, compact_pills && !is_pinned);
+                let base_pill_txt =
+                    edge_pill_summary(edge, metric_mode, compact_pills && !is_pinned);
+                let pill_txt = match overlay_edge_steps.get(&eid) {
+                    Some(step) => format!("#{step} {base_pill_txt}"),
+                    None => base_pill_txt,
+                };
                 let pill_w = ((pill_txt.chars().count() as f32) * 6.5 + 16.0).clamp(52.0, 184.0);
                 let pill_h = 20.0_f32;
                 let pos =
@@ -1888,21 +1970,23 @@ impl WirefinApp {
         };
         let trace_active_tid = trace_parts
             .as_ref()
-            .and_then(|(_, _, _, ctrl, _, _)| ctrl.as_ref().map(|(tid, _, _)| tid.clone()));
+            .and_then(|p| p.wf_header_controls.as_ref().map(|(tid, _, _)| tid.clone()));
         let trace_inferred_avail = trace_parts
             .as_ref()
-            .and_then(|(_, _, _, ctrl, _, _)| ctrl.as_ref().map(|(_, n, _)| *n))
+            .and_then(|p| p.wf_header_controls.as_ref().map(|(_, n, _)| *n))
             .unwrap_or(0);
         let trace_inferred_root = trace_parts
             .as_ref()
-            .and_then(|(_, _, _, ctrl, _, _)| ctrl.as_ref().map(|(_, _, inf_root)| *inf_root))
+            .and_then(|p| {
+                p.wf_header_controls
+                    .as_ref()
+                    .map(|(_, _, inf_root)| *inf_root)
+            })
             .unwrap_or(false);
-        let trace_header_meta = trace_parts
-            .as_ref()
-            .and_then(|(_, _, _, _, _, meta)| meta.clone());
+        let trace_header_meta = trace_parts.as_ref().and_then(|p| p.wf_header_meta.clone());
         let trace_total_count = trace_parts
             .as_ref()
-            .map(|(_, _, _, _, n, _)| *n)
+            .map(|p| p.trace_total_count)
             .unwrap_or(0);
         let is_multi_node = self.is_multi_node_session();
         let back_tip = self.t("trace.back_list");
@@ -1963,6 +2047,8 @@ impl WirefinApp {
                                             cx.listener(|this, _, _window, cx| {
                                                 cx.stop_propagation();
                                                 this.trace_ctx_menu = None;
+                                                this.trace_dag_selected_node = None;
+                                                this.trace_dag_selected_edge = None;
                                                 this.trace_waterfall_id = None;
                                                 cx.notify();
                                             }),
@@ -2029,6 +2115,7 @@ impl WirefinApp {
                                     ),
                             )
                             .when(!is_trace_tab, |row| {
+                                let overlay_lbl = self.t("topo.trace.overlay_badge");
                                 row.when_some(
                                     (scope == TopologyScope::Trace)
                                         .then(|| self.topology_trace_id.clone())
@@ -2041,6 +2128,33 @@ impl WirefinApp {
                                             pal.violet_bg,
                                             pal.violet_bd,
                                         ))
+                                    },
+                                )
+                                .when_some(
+                                    (scope != TopologyScope::Trace)
+                                        .then(|| self.topology_state.overlay_trace_id.clone())
+                                        .flatten(),
+                                    |r, tid| {
+                                        let short: String = tid.chars().take(14).collect();
+                                        r.child(
+                                            h_flex()
+                                                .id("topo-clear-overlay-badge")
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.topology_state.overlay_trace_id = None;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(pill_badge(
+                                                    format!("{overlay_lbl} {short} ×"),
+                                                    pal.primary,
+                                                    pal.primary_bg,
+                                                    pal.primary_bd,
+                                                )),
+                                        )
                                     },
                                 )
                             })
@@ -2235,6 +2349,40 @@ impl WirefinApp {
                                         ),
                                 )
                             })
+                            .when(is_trace_tab && trace_active_tid.is_none(), |hdr| {
+                                hdr.child(
+                                    segmented_track(pal)
+                                        .flex_shrink_0()
+                                        .child(
+                                            segmented_item(
+                                                "topo-trace-list-grouped",
+                                                self.t("trace.view.grouped"),
+                                                self.trace_list_grouped,
+                                                pal,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.trace_list_grouped = true;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            segmented_item(
+                                                "topo-trace-list-instances",
+                                                self.t("trace.view.instances"),
+                                                !self.trace_list_grouped,
+                                                pal,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.trace_list_grouped = false;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
                             .when(is_trace_tab && trace_active_tid.is_some(), |hdr| {
                                 let label_text = if trace_inferred_avail > 0 {
                                     format!("{inferred_toggle_lbl} ({trace_inferred_avail})")
@@ -2374,8 +2522,16 @@ impl WirefinApp {
                     ),
             );
 
-        if let Some((col_header, trace_body, trace_footer_summary, _, _, _)) = trace_parts {
+        if let Some(TraceTabParts {
+            dag_strip,
+            col_header,
+            body: trace_body,
+            footer_summary: trace_footer_summary,
+            ..
+        }) = trace_parts
+        {
             let tid_for_graph = trace_active_tid.clone();
+            let tid_for_overlay = trace_active_tid.clone();
             card = card
                 .when_some(trace_header_meta, |c, meta| {
                     c.child(
@@ -2393,6 +2549,7 @@ impl WirefinApp {
                             .child(meta),
                     )
                 })
+                .when_some(dag_strip, |c, strip| c.child(strip))
                 .when_some(col_header, |c, hdr| c.child(hdr))
                 .child(trace_body)
                 .child(
@@ -2410,6 +2567,28 @@ impl WirefinApp {
                                 .gap(tokens::SPACE_2)
                                 .items_center()
                                 .flex_shrink_0()
+                                .when_some(tid_for_overlay, |row, tid| {
+                                    row.child(
+                                        action_btn_secondary(
+                                            "topo-trace-overlay-graph",
+                                            self.t("topo.trace.overlay_graph"),
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _window, cx| {
+                                                this.topology_state.overlay_trace_id =
+                                                    Some(tid.clone());
+                                                this.topology_state.scope = TopologyScope::All;
+                                                this.topology_state.selected_capture_nodes.clear();
+                                                this.topology_state.active_tab =
+                                                    TopologyModalTab::Topology;
+                                                this.topology_state.needs_fit = true;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .when_some(tid_for_graph, |row, tid| {
                                     row.child(
                                         action_btn_secondary(
@@ -2420,6 +2599,7 @@ impl WirefinApp {
                                         )
                                         .on_click(
                                             cx.listener(move |this, _, _window, cx| {
+                                                this.topology_state.overlay_trace_id = None;
                                                 this.topology_trace_id = Some(tid.clone());
                                                 this.topology_state.scope = TopologyScope::Trace;
                                                 this.topology_state.selected_capture_nodes.clear();

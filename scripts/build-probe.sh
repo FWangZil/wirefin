@@ -54,6 +54,24 @@ else
   BUILT_BIN="${ROOT_DIR}/target/release/wirefin-probe"
 fi
 
+SOCK_BPF_SRC="${ROOT_DIR}/crates/wirefin-ebpf/ebpf/wirefin_sock.bpf.c"
+if [[ -f "${SOCK_BPF_SRC}" ]] && command -v clang >/dev/null 2>&1; then
+  if [[ "${CANON_ARCH}" == "aarch64" ]]; then
+    BPF_ARCH_DEF="-D__TARGET_ARCH_arm64"
+  else
+    BPF_ARCH_DEF="-D__TARGET_ARCH_x86"
+  fi
+  SOCK_BPF_DIR="${ROOT_DIR}/target/ebpf/${CANON_ARCH}"
+  SOCK_BPF_OBJ="${SOCK_BPF_DIR}/wirefin_sock.bpf.o"
+  mkdir -p "${SOCK_BPF_DIR}"
+  if clang -O2 -g -target bpf "${BPF_ARCH_DEF}" -c "${SOCK_BPF_SRC}" -o "${SOCK_BPF_OBJ}" 2>/dev/null; then
+    export WIREFIN_SOCK_BPF_OBJ_PATH="${SOCK_BPF_OBJ}"
+    echo "[wirefin-probe] Compiled embedded socket BPF object: ${SOCK_BPF_OBJ}"
+  else
+    echo "[wirefin-probe] Note: clang failed to compile BPF target; continuing with /procfs fallback."
+  fi
+fi
+
 echo "[wirefin-probe] Building wirefin-probe (${CANON_ARCH})..."
 BUILD_RUSTFLAGS="${RUSTFLAGS:-} -C strip=symbols"
 if command -v rustup >/dev/null 2>&1; then

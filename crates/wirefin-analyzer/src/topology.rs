@@ -482,7 +482,11 @@ pub fn build_service_topology(
                 true,
                 options.node_clock_offsets.as_ref(),
             )
-            .map(|wf| wf.spans.into_iter().map(|s| s.flow_id).collect())
+            .map(|wf| {
+                let mut set: HashSet<FlowId> = wf.flow_ids.into_iter().collect();
+                set.extend(wf.spans.into_iter().map(|s| s.flow_id));
+                set
+            })
             .unwrap_or_default();
             Some(ids)
         } else {

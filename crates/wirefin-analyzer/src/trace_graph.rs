@@ -26,6 +26,8 @@ pub enum TraceSpanCorrelation {
     InferredWindow,
     /// Same logical 5-tuple hop observed across distinct capture vantage nodes.
     DualVantageHop,
+    /// Same logical hop observed on both sides of a NAT / DNAT / SNAT boundary.
+    NatBridged,
 }
 
 impl TraceSpanCorrelation {
@@ -35,6 +37,7 @@ impl TraceSpanCorrelation {
             Self::InferredBusinessKey => "inferred_key",
             Self::InferredWindow => "inferred_window",
             Self::DualVantageHop => "dual_vantage",
+            Self::NatBridged => "nat_bridge",
         }
     }
 
@@ -85,6 +88,8 @@ pub struct TraceSummary {
     pub total_retransmissions: u32,
     pub inferred: bool,
     pub avg_confidence: u8,
+    pub path_services: Vec<String>,
+    pub has_nat_bridge: bool,
 }
 
 /// One span row inside a cross-flow [`TraceWaterfall`].
@@ -139,7 +144,49 @@ pub struct TraceWaterfall {
     pub total_gap_ms: f64,
     pub inferred_root: bool,
     pub avg_confidence: u8,
+    pub flow_ids: Vec<FlowId>,
     pub spans: Vec<TraceSpanNode>,
+}
+
+/// Extracts an ordered, deduplicated summary of services/endpoints traversed by a trace (capped at 8).
+pub(crate) fn extract_path_services(spans: &[TraceSpanNode]) -> Vec<String> {
+    const MAX_PATH_SERVICES: usize = 8;
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_label = |raw: &str| {
+        if out.len() >= MAX_PATH_SERVICES {
+            return;
+        }
+        let cleaned = strip_port_from_addr(raw).trim();
+        if cleaned.is_empty() {
+            return;
+        }
+        let key = cleaned.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned.to_string());
+        }
+    };
+
+    for (idx, span) in spans.iter().enumerate() {
+        if idx == 0
+            && let Some(ref caller) = span.caller_service
+            && !caller.trim().is_empty()
+        {
+            push_label(caller);
+        }
+        if let Some(ref target) = span.target_service
+            && !target.trim().is_empty()
+        {
+            push_label(target);
+        } else if is_meaningful_service_name(&span.service_name) {
+            push_label(&span.service_name);
+        } else if !span.protocol.trim().is_empty() {
+            push_label(&span.protocol);
+        } else if !span.endpoint.trim().is_empty() {
+            push_label(&span.endpoint);
+        }
+    }
+    out
 }
 
 pub(crate) struct FlowNetOverlay {
@@ -1319,6 +1366,7 @@ fn build_trace_waterfall_inner(
         total_gap_ms,
         inferred_root: false,
         avg_confidence: 100,
+        flow_ids: matched_flows.into_iter().collect(),
         spans,
     })
 }
@@ -1416,6 +1464,13 @@ pub fn list_all_traces_with_clock_offsets(
                 .first()
                 .map(|s| (s.operation.clone(), s.target.clone()))
                 .unwrap_or_default();
+            let path_services = extract_path_services(&wf.spans);
+            let has_nat_bridge = wf.spans.iter().any(|s| {
+                s.correlation == TraceSpanCorrelation::NatBridged
+                    || s.correlation_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("NAT"))
+            });
 
             summaries.push(TraceSummary {
                 trace_id: wf.trace_id,
@@ -1433,6 +1488,8 @@ pub fn list_all_traces_with_clock_offsets(
                 total_retransmissions,
                 inferred: false,
                 avg_confidence: 100,
+                path_services,
+                has_nat_bridge,
             });
         }
     }

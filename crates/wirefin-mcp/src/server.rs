@@ -640,7 +640,12 @@ impl McpServer {
                         true,
                         (!clock_offsets.is_empty()).then_some(&clock_offsets),
                     )
-                    .map(|wf| wf.spans.into_iter().map(|s| s.flow_id).collect())
+                    .map(|wf| {
+                        wf.flow_ids
+                            .into_iter()
+                            .chain(wf.spans.into_iter().map(|s| s.flow_id))
+                            .collect()
+                    })
                     .unwrap_or_default();
                     Some(ids)
                 } else {
@@ -1879,6 +1884,8 @@ impl McpServer {
                     "formats": t.formats.iter().map(|f| f.code()).collect::<Vec<_>>(),
                     "inferred": t.inferred,
                     "avg_confidence": t.avg_confidence,
+                    "has_nat_bridge": t.has_nat_bridge,
+                    "path_services": t.path_services.iter().map(|s| self.redactor.redact_text(s)).collect::<Vec<_>>(),
                     "flow_ids": t.flow_ids.iter().map(|f| f.0).collect::<Vec<_>>(),
                     "span_count": t.span_count,
                     "error_spans": t.error_spans,

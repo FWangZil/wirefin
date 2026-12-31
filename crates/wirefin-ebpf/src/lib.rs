@@ -10,6 +10,7 @@ pub mod elf_inspect;
 pub mod keylog;
 pub mod linux_runtime;
 pub mod offsets;
+pub mod sock_ctx;
 
 pub use elf_inspect::{
     BpfElf64, GoTlsElfProbe, OpenSslElfProbe, extract_openssl_version_from_elf, inspect_go_elf,
@@ -25,3 +26,7 @@ pub use linux_runtime::{
     parse_kernel_release,
 };
 pub use offsets::{Arch, PROBE_CONFIG_SIZE, SslStructOffsets, resolve_openssl_offsets};
+pub use sock_ctx::{
+    EMBEDDED_SOCK_BPF_OBJ, EbpfSockCollector, EbpfSockProbeStatus, SOCK_CTX_EVENT_SIZE,
+    SockCtxEvent, check_ebpf_sock_capability, decode_sock_ctx_event,
+};

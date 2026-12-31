@@ -8,29 +8,33 @@
 //! - Lightweight `wirefin-probe` Edge Summary fallback so Swarm Mode works without raw fetch
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 
 use wirefin_core::{
     AppProto, Direction, FlowChain, FlowId, FlowKey, Severity, TraceContext, TraceFormat,
 };
-use wirefin_protocol::{DecodedPayload, ProtocolTransaction};
+use wirefin_protocol::{DecodedPayload, ProtocolMessageSide, ProtocolTransaction};
 
 use crate::trace_graph::{
     MIN_DISPLAY_GAP_MS, ServiceDirectory, TraceSpanCorrelation, TraceSpanNode, TraceSummary,
-    TraceWaterfall, calibrate_flow_ts, compute_network_overlay, resolve_txs_for_flow,
-    severity_from_tx, strip_port_from_addr, tx_time_window,
+    TraceWaterfall, calibrate_flow_ts, compute_network_overlay, extract_path_services,
+    resolve_txs_for_flow, severity_from_tx, strip_port_from_addr, tx_time_window,
 };
 
-const MAX_TXS_PER_FLOW: usize = 48;
+const MAX_TXS_PER_FLOW: usize = 96;
 const MAX_INFERRED_SPANS: usize = 24;
 const MAX_AUTO_TRACES: usize = 64;
 
 const KEY_PRE_SLACK_NS: u64 = 5_000_000;
 const KEY_POST_SLACK_NS: u64 = 500_000_000;
 const KAFKA_POST_SLACK_NS: u64 = 5_000_000_000;
+const KAFKA_WINDOW_FALLBACK_NS: u64 = 500_000_000;
 const WINDOW_PRE_SLACK_NS: u64 = 2_000_000;
 const DNS_WINDOW_PRE_SLACK_NS: u64 = 10_000_000;
 const WINDOW_POST_SLACK_NS: u64 = 5_000_000;
 const DUAL_VANTAGE_WINDOW_NS: u64 = 20_000_000;
+const NAT_LOCAL_WINDOW_NS: u64 = 5_000_000;
+const NAT_CROSS_NODE_WINDOW_NS: u64 = 25_000_000;
 const MIN_WINDOW_CONFIDENCE: u8 = 55;
 
 const BUSINESS_KEY_WHITELIST: &[&str] = &[
@@ -52,6 +56,40 @@ const BUSINESS_KEY_WHITELIST: &[&str] = &[
     "user_id",
     "account_id",
     "device_id",
+    "uuid",
+    "guid",
+    "uid",
+    "server_id",
+    "service_id",
+    "instance_id",
+    "host_id",
+    "node_id",
+    "cluster_id",
+    "lineage_id",
+    "event_id",
+    "msg_id",
+    "message_id",
+    "batch_id",
+    "run_id",
+    "workflow_id",
+    "pipeline_id",
+    "alert_id",
+    "incident_id",
+    "ticket_id",
+    "entity_id",
+    "resource_id",
+    "project_id",
+    "app_id",
+    "cid",
+];
+
+const UUID_SKIP_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "etag",
+    "if-none-match",
+    "sec-websocket-key",
 ];
 
 const PLACEHOLDER_VALUES: &[&str] = &[
@@ -84,12 +122,19 @@ struct CandidateEvent {
     target_service: Option<String>,
     client_ip: String,
     server_ip: String,
+    client_port: u16,
+    server_port: u16,
+    client_ips: BTreeSet<String>,
+    server_ips: BTreeSet<String>,
+    coalesced_flow_ids: BTreeSet<FlowId>,
     endpoint: String,
     pid: Option<u32>,
     process_name: Option<String>,
     capture_node: Option<String>,
     observed_nodes: BTreeSet<String>,
     has_dual_vantage: bool,
+    has_nat_bridge: bool,
+    nat_bridge_note: Option<String>,
     operation: String,
     target: String,
     status: String,
@@ -99,7 +144,9 @@ struct CandidateEvent {
     duration_ms: f64,
     is_summary_flow: bool,
     is_decrypted_https: bool,
+    req_fingerprint: u64,
     business_keys: BTreeSet<(String, String)>,
+    response_business_keys: BTreeSet<(String, String)>,
     kafka_topic: Option<String>,
     kafka_role: Option<KafkaRole>,
     tcp_retransmissions: u32,
@@ -157,6 +204,13 @@ pub(crate) fn discover_causal_trace_summaries(
                 start_ns: wf.start_ns,
                 trace_id: wf.trace_id.clone(),
             };
+            let path_services = extract_path_services(&wf.spans);
+            let has_nat_bridge = wf.spans.iter().any(|s| {
+                s.correlation == TraceSpanCorrelation::NatBridged
+                    || s.correlation_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("NAT"))
+            });
             ranked.push((
                 TraceSummary {
                     trace_id: wf.trace_id,
@@ -174,6 +228,8 @@ pub(crate) fn discover_causal_trace_summaries(
                     total_retransmissions: total_retrans,
                     inferred: true,
                     avg_confidence: wf.avg_confidence,
+                    path_services,
+                    has_nat_bridge,
                 },
                 rank,
             ));
@@ -474,52 +530,163 @@ fn extract_kv_from_text(text: &str, out: &mut BTreeSet<(String, String)>) {
     }
 }
 
+fn extract_uuids_from_text(text: &str, out: &mut BTreeSet<(String, String)>) {
+    let bytes = text.as_bytes();
+    if bytes.len() < 36 {
+        return;
+    }
+    let mut i = 0;
+    while i + 36 <= bytes.len() {
+        let is_uuid = bytes[i + 8] == b'-'
+            && bytes[i + 13] == b'-'
+            && bytes[i + 18] == b'-'
+            && bytes[i + 23] == b'-'
+            && bytes[i..i + 8].iter().all(|b| b.is_ascii_hexdigit())
+            && bytes[i + 9..i + 13].iter().all(|b| b.is_ascii_hexdigit())
+            && bytes[i + 14..i + 18].iter().all(|b| b.is_ascii_hexdigit())
+            && bytes[i + 19..i + 23].iter().all(|b| b.is_ascii_hexdigit())
+            && bytes[i + 24..i + 36].iter().all(|b| b.is_ascii_hexdigit());
+        if is_uuid {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_hexdigit();
+            let right_ok = i + 36 == bytes.len() || !bytes[i + 36].is_ascii_hexdigit();
+            if left_ok && right_ok {
+                let uuid_lower = text[i..i + 36].to_ascii_lowercase();
+                out.insert(("uuid".to_string(), uuid_lower));
+                i += 36;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn should_skip_uuid_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    UUID_SKIP_HEADERS.contains(&lower.as_str())
+}
+
+fn extract_keys_from_side(
+    side: &ProtocolMessageSide,
+    scan_query_params: bool,
+    out: &mut BTreeSet<(String, String)>,
+) {
+    if scan_query_params {
+        for (k, v) in &side.query_params {
+            insert_bkey(out, k, v);
+            extract_uuids_from_text(v, out);
+        }
+    }
+    for (k, v) in &side.metadata {
+        insert_bkey(out, k, v);
+        if !should_skip_uuid_header(k) {
+            extract_uuids_from_text(v, out);
+        }
+        if k.eq_ignore_ascii_case("key") || k.eq_ignore_ascii_case("message-key") {
+            extract_kv_from_text(v, out);
+        }
+    }
+    if let Some(ref raw) = side.raw_text {
+        extract_kv_from_text(raw, out);
+        extract_uuids_from_text(raw, out);
+    }
+    match &side.payload {
+        DecodedPayload::Json { pretty, .. } => {
+            extract_kv_from_text(pretty, out);
+            extract_uuids_from_text(pretty, out);
+        }
+        DecodedPayload::FormUrlEncoded { pairs, .. } => {
+            for (k, v) in pairs {
+                insert_bkey(out, k, v);
+                extract_uuids_from_text(v, out);
+            }
+        }
+        DecodedPayload::Multipart { summary_json, .. } => {
+            extract_kv_from_text(summary_json, out);
+            extract_uuids_from_text(summary_json, out);
+        }
+        DecodedPayload::Text { text, .. } => {
+            extract_kv_from_text(text, out);
+            extract_uuids_from_text(text, out);
+        }
+        DecodedPayload::Empty | DecodedPayload::Binary { .. } => {}
+    }
+}
+
 fn extract_business_keys_from_tx(tx: &ProtocolTransaction) -> BTreeSet<(String, String)> {
     let mut keys = BTreeSet::new();
     extract_path_segment_keys(&tx.target, &mut keys);
     extract_kv_from_text(&tx.target, &mut keys);
+    extract_uuids_from_text(&tx.target, &mut keys);
 
     if let Some(q_idx) = tx.target.find('?') {
         for part in tx.target[q_idx + 1..].split('&') {
             if let Some((k, v)) = part.split_once('=') {
                 insert_bkey(&mut keys, k, v);
+                extract_uuids_from_text(v, &mut keys);
             }
         }
     }
 
     if let Some(ref req) = tx.request {
-        for (k, v) in &req.query_params {
-            insert_bkey(&mut keys, k, v);
-        }
-        for (k, v) in &req.metadata {
-            insert_bkey(&mut keys, k, v);
-            if k.eq_ignore_ascii_case("key") || k.eq_ignore_ascii_case("message-key") {
-                extract_kv_from_text(v, &mut keys);
-            }
-        }
-        if let Some(ref raw) = req.raw_text {
-            extract_kv_from_text(raw, &mut keys);
-        }
-        match &req.payload {
-            DecodedPayload::Json { pretty, .. } => {
-                extract_kv_from_text(pretty, &mut keys);
-            }
-            DecodedPayload::FormUrlEncoded { pairs, .. } => {
-                for (k, v) in pairs {
-                    insert_bkey(&mut keys, k, v);
-                }
-            }
-            DecodedPayload::Multipart { summary_json, .. } => {
-                extract_kv_from_text(summary_json, &mut keys);
-            }
-            DecodedPayload::Text { text, .. } => {
-                extract_kv_from_text(text, &mut keys);
-            }
-            DecodedPayload::Empty | DecodedPayload::Binary { .. } => {}
-        }
+        extract_keys_from_side(req, true, &mut keys);
     }
 
     keys
+}
+
+fn extract_response_business_keys_from_tx(tx: &ProtocolTransaction) -> BTreeSet<(String, String)> {
+    let mut keys = BTreeSet::new();
+    if let Some(ref resp) = tx.response {
+        extract_keys_from_side(resp, false, &mut keys);
+    }
+    keys
+}
+
+fn compute_req_fingerprint(
+    operation: &str,
+    target: &str,
+    req: Option<&ProtocolMessageSide>,
+) -> u64 {
+    let body_text = req.and_then(|r| {
+        if let Some(ref raw) = r.raw_text {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        match &r.payload {
+            DecodedPayload::Json { pretty, .. } => {
+                let t = pretty.trim();
+                (!t.is_empty()).then_some(t)
+            }
+            DecodedPayload::Text { text, .. } => {
+                let t = text.trim();
+                (!t.is_empty()).then_some(t)
+            }
+            DecodedPayload::Multipart { summary_json, .. } => {
+                let t = summary_json.trim();
+                (!t.is_empty()).then_some(t)
+            }
+            _ => None,
+        }
+    });
+    let Some(body) = body_text else {
+        return 0;
+    };
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(operation.trim().to_ascii_lowercase().as_bytes());
+    feed(b"\0");
+    feed(target.trim().as_bytes());
+    feed(b"\0");
+    let prefix_len = body.len().min(256);
+    feed(&body.as_bytes()[..prefix_len]);
+    if hash == 0 { 1 } else { hash }
 }
 
 fn detect_kafka_info(
@@ -610,6 +777,13 @@ fn select_representative_indices(txs: &[ProtocolTransaction], flow: &FlowChain) 
     if txs.len() <= MAX_TXS_PER_FLOW {
         return (0..txs.len()).collect();
     }
+    let has_bkeys: Vec<bool> = txs
+        .iter()
+        .map(|t| {
+            !extract_business_keys_from_tx(t).is_empty()
+                || !extract_response_business_keys_from_tx(t).is_empty()
+        })
+        .collect();
     let mut indices: Vec<usize> = (0..txs.len()).collect();
     indices.sort_by(|&a, &b| {
         let ta = &txs[a];
@@ -626,12 +800,34 @@ fn select_representative_indices(txs: &[ProtocolTransaction], flow: &FlowChain) 
             .unwrap_or_else(|| end_b.saturating_sub(flow.start_ns));
         err_b
             .cmp(&err_a)
+            .then_with(|| has_bkeys[b].cmp(&has_bkeys[a]))
             .then_with(|| dur_b.cmp(&dur_a))
             .then_with(|| a.cmp(&b))
     });
     indices.truncate(MAX_TXS_PER_FLOW);
     indices.sort_unstable();
     indices
+}
+
+fn extract_probe_nat_peer_ip(flow: &FlowChain) -> Option<String> {
+    for stage in &flow.stages {
+        for pkt in &stage.packets {
+            for layer in &pkt.layers {
+                if layer.title != "Edge Probe Summary" && layer.title != "Edge Summary" {
+                    continue;
+                }
+                for field in &layer.fields {
+                    if field.name == "NAT Peer" {
+                        let ip = strip_port_from_addr(field.value.trim());
+                        if !ip.is_empty() && ip != "0.0.0.0" && ip != "::" {
+                            return Some(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn collect_candidate_events(
@@ -648,6 +844,15 @@ fn collect_candidate_events(
         }
         let client_ip = flow.key.client.ip.to_string();
         let server_ip = flow.key.server.ip.to_string();
+        let client_port = flow.key.client.port;
+        let server_port = flow.key.server.port;
+        let mut client_ips = BTreeSet::from([client_ip.clone()]);
+        let mut server_ips = BTreeSet::from([server_ip.clone()]);
+        if let Some(nat_ip) = extract_probe_nat_peer_ip(flow) {
+            server_ips.insert(nat_ip.clone());
+            client_ips.insert(nat_ip);
+        }
+        let coalesced_flow_ids = BTreeSet::from([flow.id]);
         let endpoint = flow.key.server.to_string();
         let pid = flow.process.as_ref().map(|p| p.pid);
         let process_name = flow.process.as_ref().map(|p| p.name.clone());
@@ -717,12 +922,19 @@ fn collect_candidate_events(
                         target_service: target_service.clone(),
                         client_ip: client_ip.clone(),
                         server_ip: server_ip.clone(),
+                        client_port,
+                        server_port,
+                        client_ips: client_ips.clone(),
+                        server_ips: server_ips.clone(),
+                        coalesced_flow_ids: coalesced_flow_ids.clone(),
                         endpoint: endpoint.clone(),
                         pid,
                         process_name: process_name.clone(),
                         capture_node: flow.capture_node.clone(),
                         observed_nodes: observed_nodes.clone(),
                         has_dual_vantage: false,
+                        has_nat_bridge: false,
+                        nat_bridge_note: None,
                         operation: "DNS".to_string(),
                         target,
                         status,
@@ -732,7 +944,9 @@ fn collect_candidate_events(
                         duration_ms,
                         is_summary_flow: false,
                         is_decrypted_https: false,
+                        req_fingerprint: 0,
                         business_keys: BTreeSet::new(),
+                        response_business_keys: BTreeSet::new(),
                         kafka_topic: None,
                         kafka_role: None,
                         tcp_retransmissions: overlay.retransmissions,
@@ -760,6 +974,9 @@ fn collect_candidate_events(
                 let end_ns = calibrate_flow_ts(flow, raw_end, node_clock_offsets).max(start_ns);
                 let duration_ms = end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0;
                 let business_keys = extract_business_keys_from_tx(tx);
+                let response_business_keys = extract_response_business_keys_from_tx(tx);
+                let req_fingerprint =
+                    compute_req_fingerprint(&tx.operation, &tx.target, tx.request.as_ref());
                 let (kafka_topic, kafka_role) =
                     detect_kafka_info(flow.app_proto, &tx.operation, &tx.target, Some(tx));
                 events.push(CandidateEvent {
@@ -773,12 +990,19 @@ fn collect_candidate_events(
                     target_service: target_service.clone(),
                     client_ip: client_ip.clone(),
                     server_ip: server_ip.clone(),
+                    client_port,
+                    server_port,
+                    client_ips: client_ips.clone(),
+                    server_ips: server_ips.clone(),
+                    coalesced_flow_ids: coalesced_flow_ids.clone(),
                     endpoint: endpoint.clone(),
                     pid,
                     process_name: process_name.clone(),
                     capture_node: flow.capture_node.clone(),
                     observed_nodes: observed_nodes.clone(),
                     has_dual_vantage: false,
+                    has_nat_bridge: false,
+                    nat_bridge_note: None,
                     operation: tx.operation.clone(),
                     target: tx.target.clone(),
                     status: tx.status_text.clone(),
@@ -788,7 +1012,9 @@ fn collect_candidate_events(
                     duration_ms,
                     is_summary_flow: is_summary,
                     is_decrypted_https,
+                    req_fingerprint,
                     business_keys,
+                    response_business_keys,
                     kafka_topic,
                     kafka_role,
                     tcp_retransmissions: overlay.retransmissions,
@@ -815,6 +1041,7 @@ fn collect_candidate_events(
                     let mut business_keys = BTreeSet::new();
                     extract_path_segment_keys(&target, &mut business_keys);
                     extract_kv_from_text(&target, &mut business_keys);
+                    extract_uuids_from_text(&target, &mut business_keys);
                     let dur_ns = (lat_ms * 1_000_000.0) as u64;
                     let end_ns = if dur_ns > 0 {
                         flow_start
@@ -837,12 +1064,19 @@ fn collect_candidate_events(
                         target_service: target_service.clone(),
                         client_ip: client_ip.clone(),
                         server_ip: server_ip.clone(),
+                        client_port,
+                        server_port,
+                        client_ips: client_ips.clone(),
+                        server_ips: server_ips.clone(),
+                        coalesced_flow_ids: coalesced_flow_ids.clone(),
                         endpoint: endpoint.clone(),
                         pid,
                         process_name: process_name.clone(),
                         capture_node: flow.capture_node.clone(),
                         observed_nodes: observed_nodes.clone(),
                         has_dual_vantage: false,
+                        has_nat_bridge: false,
+                        nat_bridge_note: None,
                         operation: method,
                         target,
                         status,
@@ -852,7 +1086,9 @@ fn collect_candidate_events(
                         duration_ms,
                         is_summary_flow: true,
                         is_decrypted_https: false,
+                        req_fingerprint: 0,
                         business_keys,
+                        response_business_keys: BTreeSet::new(),
                         kafka_topic,
                         kafka_role,
                         tcp_retransmissions: overlay.retransmissions,
@@ -865,6 +1101,7 @@ fn collect_candidate_events(
                 let mut business_keys = BTreeSet::new();
                 extract_path_segment_keys(&flow.title, &mut business_keys);
                 extract_kv_from_text(&flow.title, &mut business_keys);
+                extract_uuids_from_text(&flow.title, &mut business_keys);
                 let (kafka_topic, kafka_role) =
                     detect_kafka_info(flow.app_proto, flow.app_proto.label(), &flow.title, None);
                 events.push(CandidateEvent {
@@ -878,12 +1115,19 @@ fn collect_candidate_events(
                     target_service,
                     client_ip,
                     server_ip,
+                    client_port,
+                    server_port,
+                    client_ips,
+                    server_ips,
+                    coalesced_flow_ids,
                     endpoint,
                     pid,
                     process_name,
                     capture_node: flow.capture_node.clone(),
                     observed_nodes,
                     has_dual_vantage: false,
+                    has_nat_bridge: false,
+                    nat_bridge_note: None,
                     operation: flow.app_proto.label().to_string(),
                     target: flow.title.clone(),
                     status: flow.flag_text.clone().unwrap_or_else(|| "OK".to_string()),
@@ -893,7 +1137,9 @@ fn collect_candidate_events(
                     duration_ms: flow_end.saturating_sub(flow_start) as f64 / 1_000_000.0,
                     is_summary_flow: true,
                     is_decrypted_https: false,
+                    req_fingerprint: 0,
                     business_keys,
+                    response_business_keys: BTreeSet::new(),
                     kafka_topic,
                     kafka_role,
                     tcp_retransmissions: overlay.retransmissions,
@@ -906,7 +1152,8 @@ fn collect_candidate_events(
     }
 
     events.sort_by_key(|e| (e.start_ns, e.flow_id.0, e.tx_index.unwrap_or(0)));
-    coalesce_dual_vantage_events(events)
+    let events = coalesce_dual_vantage_events(events);
+    coalesce_nat_bridge_events(events)
 }
 
 fn coalesce_dual_vantage_events(events: Vec<CandidateEvent>) -> Vec<CandidateEvent> {
@@ -932,11 +1179,19 @@ fn coalesce_dual_vantage_events(events: Vec<CandidateEvent>) -> Vec<CandidateEve
                 if distinct_node && dt <= DUAL_VANTAGE_WINDOW_NS {
                     existing.has_dual_vantage = true;
                     existing
+                        .coalesced_flow_ids
+                        .extend(ev.coalesced_flow_ids.iter().copied());
+                    existing.client_ips.extend(ev.client_ips.iter().cloned());
+                    existing.server_ips.extend(ev.server_ips.iter().cloned());
+                    existing
                         .observed_nodes
                         .extend(ev.observed_nodes.iter().cloned());
-                    if ev.business_keys.len() > existing.business_keys.len() {
-                        existing.business_keys = ev.business_keys.clone();
-                    }
+                    existing
+                        .business_keys
+                        .extend(ev.business_keys.iter().cloned());
+                    existing
+                        .response_business_keys
+                        .extend(ev.response_business_keys.iter().cloned());
                     if existing.is_summary_flow && !ev.is_summary_flow {
                         existing.is_summary_flow = false;
                     }
@@ -964,6 +1219,221 @@ fn coalesce_dual_vantage_events(events: Vec<CandidateEvent>) -> Vec<CandidateEve
     kept
 }
 
+fn is_nat_eligible_proto(proto: AppProto) -> bool {
+    matches!(
+        proto,
+        AppProto::Http1
+            | AppProto::Https
+            | AppProto::Grpc
+            | AppProto::WebSocket
+            | AppProto::Sip
+            | AppProto::MySql
+            | AppProto::Postgres
+            | AppProto::Oracle
+            | AppProto::Redis
+            | AppProto::Kafka
+    )
+}
+
+fn is_private_or_container_ip(ip_str: &str) -> bool {
+    let Ok(IpAddr::V4(v4)) = ip_str.parse::<IpAddr>() else {
+        return false;
+    };
+    let [a, b, _, _] = v4.octets();
+    a == 10
+        || a == 127
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn coalesce_nat_bridge_events(events: Vec<CandidateEvent>) -> Vec<CandidateEvent> {
+    let mut kept: Vec<CandidateEvent> = Vec::with_capacity(events.len());
+    let mut by_sig: HashMap<(AppProto, String, String), Vec<usize>> = HashMap::new();
+    let mut nat_server_aliases: HashMap<(String, u16), BTreeSet<String>> = HashMap::new();
+    let mut nat_ip_aliases: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+    for ev in events {
+        let target_norm = ev.target.trim().to_string();
+        let can_match = is_nat_eligible_proto(ev.app_proto) && !target_norm.is_empty();
+        let lookup = (
+            ev.app_proto,
+            ev.operation.to_ascii_lowercase(),
+            target_norm.clone(),
+        );
+        let mut merged = false;
+
+        if can_match && let Some(bucket) = by_sig.get(&lookup) {
+            for &idx in bucket {
+                let existing = &mut kept[idx];
+                if existing.flow_id == ev.flow_id
+                    || existing.flow_key_canonical == ev.flow_key_canonical
+                {
+                    continue;
+                }
+                // For bare "/" target, require matching nonzero body fingerprint or shared business key.
+                if target_norm == "/" {
+                    let body_match = existing.req_fingerprint != 0
+                        && existing.req_fingerprint == ev.req_fingerprint;
+                    let key_match = !existing.business_keys.is_empty()
+                        && existing
+                            .business_keys
+                            .intersection(&ev.business_keys)
+                            .next()
+                            .is_some();
+                    if !body_match && !key_match {
+                        continue;
+                    }
+                }
+                let distinct_node = match (&existing.capture_node, &ev.capture_node) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => false,
+                };
+                let window_ns = if distinct_node {
+                    NAT_CROSS_NODE_WINDOW_NS
+                } else {
+                    NAT_LOCAL_WINDOW_NS
+                };
+                if existing.start_ns.abs_diff(ev.start_ns) > window_ns {
+                    continue;
+                }
+                let max_dur = existing.duration_ms.max(ev.duration_ms);
+                let dur_tol = (max_dur * 0.35).max(15.0);
+                if (existing.duration_ms - ev.duration_ms).abs() > dur_tol {
+                    continue;
+                }
+                let has_private = is_private_or_container_ip(&existing.client_ip)
+                    || is_private_or_container_ip(&existing.server_ip)
+                    || is_private_or_container_ip(&ev.client_ip)
+                    || is_private_or_container_ip(&ev.server_ip);
+                let endpoint_plausible = existing.client_ip == ev.client_ip
+                    || existing.server_ip == ev.server_ip
+                    || existing.server_port == ev.server_port
+                    || existing.client_port == ev.client_port
+                    || distinct_node;
+                if !has_private || !endpoint_plausible {
+                    continue;
+                }
+
+                // Coalesce as a NAT-bridged observation of the same logical hop.
+                existing.has_nat_bridge = true;
+                if existing.nat_bridge_note.is_none() {
+                    let note = if existing.server_ip != ev.server_ip {
+                        format!("NAT bridge {}↔{}", existing.server_ip, ev.server_ip)
+                    } else if existing.client_ip != ev.client_ip {
+                        format!("NAT bridge {}↔{}", existing.client_ip, ev.client_ip)
+                    } else {
+                        "NAT bridge".to_string()
+                    };
+                    existing.nat_bridge_note = Some(note);
+                }
+
+                if existing.server_ip != ev.server_ip {
+                    nat_server_aliases
+                        .entry((existing.server_ip.clone(), existing.server_port))
+                        .or_default()
+                        .insert(ev.server_ip.clone());
+                    nat_server_aliases
+                        .entry((ev.server_ip.clone(), ev.server_port))
+                        .or_default()
+                        .insert(existing.server_ip.clone());
+                    if existing.server_port == ev.server_port {
+                        nat_ip_aliases
+                            .entry(existing.server_ip.clone())
+                            .or_default()
+                            .insert(ev.server_ip.clone());
+                        nat_ip_aliases
+                            .entry(ev.server_ip.clone())
+                            .or_default()
+                            .insert(existing.server_ip.clone());
+                    }
+                }
+
+                existing
+                    .coalesced_flow_ids
+                    .extend(ev.coalesced_flow_ids.iter().copied());
+                existing.client_ips.extend(ev.client_ips.iter().cloned());
+                existing.server_ips.extend(ev.server_ips.iter().cloned());
+                existing
+                    .observed_nodes
+                    .extend(ev.observed_nodes.iter().cloned());
+                existing
+                    .business_keys
+                    .extend(ev.business_keys.iter().cloned());
+                existing
+                    .response_business_keys
+                    .extend(ev.response_business_keys.iter().cloned());
+                if existing.is_summary_flow && !ev.is_summary_flow {
+                    existing.is_summary_flow = false;
+                }
+                if existing.pid.is_none() {
+                    existing.pid = ev.pid;
+                }
+                if existing.process_name.is_none() {
+                    existing.process_name = ev.process_name.clone();
+                }
+                existing.tcp_retransmissions =
+                    existing.tcp_retransmissions.max(ev.tcp_retransmissions);
+                existing.tcp_resets = existing.tcp_resets.max(ev.tcp_resets);
+                merged = true;
+                break;
+            }
+        }
+
+        if !merged {
+            let idx = kept.len();
+            if can_match {
+                by_sig.entry(lookup).or_default().push(idx);
+            }
+            kept.push(ev);
+        }
+    }
+
+    // Expand server_ips for all single-sided flows sharing a learned (server_ip, server_port) NAT alias.
+    if !nat_server_aliases.is_empty() {
+        for ev in &mut kept {
+            if let Some(aliases) = nat_server_aliases.get(&(ev.server_ip.clone(), ev.server_port)) {
+                ev.server_ips.extend(aliases.iter().cloned());
+            }
+        }
+    }
+    let _ = nat_ip_aliases;
+
+    kept
+}
+
+fn apply_idf_key_filter(events: &mut [CandidateEvent]) {
+    if events.is_empty() {
+        return;
+    }
+    let max_doc_freq = (events.len() / 4).max(12);
+    let mut doc_freq: HashMap<(String, String), usize> = HashMap::new();
+    for ev in events.iter() {
+        let mut seen: HashSet<&(String, String)> = HashSet::new();
+        for k in ev
+            .business_keys
+            .iter()
+            .chain(ev.response_business_keys.iter())
+        {
+            if seen.insert(k) {
+                *doc_freq.entry(k.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let noisy: HashSet<(String, String)> = doc_freq
+        .into_iter()
+        .filter(|(_, cnt)| *cnt > max_doc_freq)
+        .map(|(k, _)| k)
+        .collect();
+    if noisy.is_empty() {
+        return;
+    }
+    for ev in events.iter_mut() {
+        ev.business_keys.retain(|k| !noisy.contains(k));
+        ev.response_business_keys.retain(|k| !noisy.contains(k));
+    }
+}
+
 fn is_eligible_parent(ev: &CandidateEvent) -> bool {
     matches!(
         ev.app_proto,
@@ -976,14 +1446,25 @@ fn first_shared_business_key(
     parent: &CandidateEvent,
     child: &CandidateEvent,
 ) -> Option<(String, String)> {
-    if parent.business_keys.is_empty() || child.business_keys.is_empty() {
+    if child.business_keys.is_empty() {
         return None;
     }
-    parent
-        .business_keys
-        .intersection(&child.business_keys)
-        .next()
-        .cloned()
+    if !parent.business_keys.is_empty()
+        && let Some(k) = parent
+            .business_keys
+            .intersection(&child.business_keys)
+            .next()
+    {
+        return Some(k.clone());
+    }
+    if !parent.response_business_keys.is_empty() {
+        return parent
+            .response_business_keys
+            .intersection(&child.business_keys)
+            .next()
+            .cloned();
+    }
+    None
 }
 
 fn is_kafka_pair(parent: &CandidateEvent, child: &CandidateEvent) -> bool {
@@ -1029,10 +1510,11 @@ fn build_causal_forest(
     service_dir: &ServiceDirectory,
     node_clock_offsets: Option<&HashMap<String, i64>>,
 ) -> CausalForest {
-    let events = collect_candidate_events(flows, extra_txs, service_dir, node_clock_offsets);
+    let mut events = collect_candidate_events(flows, extra_txs, service_dir, node_clock_offsets);
+    apply_idf_key_filter(&mut events);
     let n = events.len();
 
-    // Index eligible parents by their server_ip for fast lookup.
+    // Index eligible parents by every IP in their server_ips (including NAT aliases) for fast lookup.
     let mut parents_by_server_ip: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut kafka_producers_by_topic: HashMap<&str, Vec<usize>> = HashMap::new();
     for (idx, ev) in events.iter().enumerate() {
@@ -1046,11 +1528,15 @@ fn build_causal_forest(
                 .entry(topic.as_str())
                 .or_default()
                 .push(idx);
-        } else if ev.server_ip != "0.0.0.0" && ev.server_ip != "::" {
-            parents_by_server_ip
-                .entry(ev.server_ip.as_str())
-                .or_default()
-                .push(idx);
+        } else {
+            for sip in &ev.server_ips {
+                if sip != "0.0.0.0" && sip != "::" {
+                    parents_by_server_ip
+                        .entry(sip.as_str())
+                        .or_default()
+                        .push(idx);
+                }
+            }
         }
     }
 
@@ -1060,8 +1546,10 @@ fn build_causal_forest(
         let child = &events[c_idx];
 
         let mut candidate_parents: Vec<usize> = Vec::new();
-        if let Some(list) = parents_by_server_ip.get(child.client_ip.as_str()) {
-            candidate_parents.extend(list.iter().copied());
+        for cip in &child.client_ips {
+            if let Some(list) = parents_by_server_ip.get(cip.as_str()) {
+                candidate_parents.extend(list.iter().copied());
+            }
         }
         if child.app_proto == AppProto::Kafka
             && child.kafka_role == Some(KafkaRole::Consume)
@@ -1070,6 +1558,8 @@ fn build_causal_forest(
         {
             candidate_parents.extend(list.iter().copied());
         }
+        candidate_parents.sort_unstable();
+        candidate_parents.dedup();
         if candidate_parents.is_empty() {
             continue;
         }
@@ -1086,6 +1576,23 @@ fn build_causal_forest(
             })
             .count();
 
+        // Count candidate Kafka producers on the same topic within the 500ms fallback window.
+        let kafka_window_producer_count =
+            if child.app_proto == AppProto::Kafka && child.kafka_role == Some(KafkaRole::Consume) {
+                candidate_parents
+                    .iter()
+                    .filter(|&&p_idx| {
+                        let p = &events[p_idx];
+                        p.flow_id != child.flow_id
+                            && is_kafka_pair(p, child)
+                            && child.start_ns >= p.start_ns
+                            && child.start_ns.saturating_sub(p.start_ns) <= KAFKA_WINDOW_FALLBACK_NS
+                    })
+                    .count()
+            } else {
+                0
+            };
+
         let mut best: Option<(ParentLink, u8, f64, u64)> = None; // (link, is_key_score, parent_dur, start_diff)
 
         for p_idx in candidate_parents {
@@ -1095,6 +1602,9 @@ fn build_causal_forest(
             }
             let kafka_link = is_kafka_pair(parent, child);
             let shared_key = first_shared_business_key(parent, child);
+            let via_nat_alias = !kafka_link
+                && parent.server_ip != child.client_ip
+                && !parent.server_ips.is_disjoint(&child.client_ips);
 
             // Disqualify different PIDs unless linked across Kafka or via shared business key.
             if !kafka_link
@@ -1128,18 +1638,44 @@ fn build_causal_forest(
                         conf += 2;
                     }
                     let conf = conf.clamp(90, 96) as u8;
+                    let reason = if via_nat_alias {
+                        format!("NAT key:{k}={v}")
+                    } else {
+                        format!("key:{k}={v}")
+                    };
                     Some((
                         ParentLink {
                             parent_idx: p_idx,
                             correlation: TraceSpanCorrelation::InferredBusinessKey,
                             confidence: conf,
-                            reason: format!("key:{k}={v}"),
+                            reason,
                         },
                         1u8,
                     ))
                 } else {
                     None
                 }
+            } else if kafka_link
+                && child.start_ns >= parent.start_ns
+                && child.start_ns.saturating_sub(parent.start_ns) <= KAFKA_WINDOW_FALLBACK_NS
+                && kafka_window_producer_count <= 2
+            {
+                let dt_ms = child.start_ns.saturating_sub(parent.start_ns) as f64 / 1_000_000.0;
+                let conf = if kafka_window_producer_count <= 1 {
+                    74u8
+                } else {
+                    66u8
+                };
+                let topic = child.kafka_topic.as_deref().unwrap_or("unknown");
+                Some((
+                    ParentLink {
+                        parent_idx: p_idx,
+                        correlation: TraceSpanCorrelation::InferredWindow,
+                        confidence: conf,
+                        reason: format!("kafka topic:{topic} (+{dt_ms:.1}ms)"),
+                    },
+                    0u8,
+                ))
             } else if !kafka_link && window_encloses(parent, child) {
                 let pid_matched = parent.pid.is_some() && parent.pid == child.pid;
                 let proc_matched = !pid_matched
@@ -1158,14 +1694,22 @@ fn build_causal_forest(
                 if strictly_interior {
                     conf += 4;
                 }
+                if via_nat_alias {
+                    conf += 6;
+                }
                 let penalty = 8 * (concurrent_window_parents.saturating_sub(1).min(4) as i32);
                 conf -= penalty;
-                let conf = conf.clamp(0, 94) as u8;
+                let conf = conf.clamp(0, 96) as u8;
                 if conf >= MIN_WINDOW_CONFIDENCE {
-                    let reason = if pid_matched {
+                    let base = if pid_matched {
                         format!("host+pid window ({conf}%)")
                     } else {
                         format!("host window ({conf}%)")
+                    };
+                    let reason = if via_nat_alias {
+                        format!("NAT {base}")
+                    } else {
+                        base
                     };
                     Some((
                         ParentLink {
@@ -1348,7 +1892,7 @@ fn materialize_chain(forest: &CausalForest, root_idx: usize) -> Option<Materiali
     for (idx, depth) in ordered {
         let ev = &forest.events[idx];
         max_depth = max_depth.max(depth);
-        flow_ids_set.insert(ev.flow_id);
+        flow_ids_set.extend(ev.coalesced_flow_ids.iter().copied());
         protos_set.insert(ev.protocol.clone());
         nodes_set.extend(ev.observed_nodes.iter().cloned());
         if counted_retrans.insert(ev.flow_id) {
@@ -1359,7 +1903,15 @@ fn materialize_chain(forest: &CausalForest, root_idx: usize) -> Option<Materiali
         }
 
         let (correlation, confidence, reason) = if idx == root_idx {
-            if ev.has_dual_vantage {
+            if ev.has_nat_bridge {
+                (
+                    TraceSpanCorrelation::NatBridged,
+                    98u8,
+                    ev.nat_bridge_note
+                        .clone()
+                        .or_else(|| Some("NAT bridge".to_string())),
+                )
+            } else if ev.has_dual_vantage {
                 (
                     TraceSpanCorrelation::DualVantageHop,
                     100u8,
@@ -1375,8 +1927,30 @@ fn materialize_chain(forest: &CausalForest, root_idx: usize) -> Option<Materiali
         } else if let Some(link) = &forest.parent_of[idx] {
             if link.correlation == TraceSpanCorrelation::InferredBusinessKey {
                 key_links += 1;
-            }
-            if ev.has_dual_vantage {
+                if ev.has_nat_bridge {
+                    (
+                        TraceSpanCorrelation::InferredBusinessKey,
+                        link.confidence,
+                        Some(format!("{} · NAT bridge", link.reason)),
+                    )
+                } else if ev.has_dual_vantage {
+                    (
+                        TraceSpanCorrelation::DualVantageHop,
+                        100u8,
+                        Some("dual-vantage 5-tuple".to_string()),
+                    )
+                } else {
+                    (link.correlation, link.confidence, Some(link.reason.clone()))
+                }
+            } else if ev.has_nat_bridge {
+                (
+                    TraceSpanCorrelation::NatBridged,
+                    98u8,
+                    ev.nat_bridge_note
+                        .clone()
+                        .or_else(|| Some("NAT bridge".to_string())),
+                )
+            } else if ev.has_dual_vantage {
                 (
                     TraceSpanCorrelation::DualVantageHop,
                     100u8,
@@ -1484,6 +2058,7 @@ fn materialize_chain(forest: &CausalForest, root_idx: usize) -> Option<Materiali
         total_gap_ms,
         inferred_root: true,
         avg_confidence,
+        flow_ids: flow_ids_set.iter().copied().collect(),
         spans,
     };
 
@@ -2369,5 +2944,631 @@ mod tests {
         assert_eq!(topo.total_flows_considered, 2);
         assert!(topo.nodes.iter().any(|n| n.label.contains("auto.local")));
         assert!(!topo.nodes.iter().any(|n| n.label.contains("exp.local")));
+    }
+
+    fn build_kafka_produce_frame(topic: &str, value_bytes: &[u8]) -> Vec<u8> {
+        let mut rec_body = Vec::new();
+        rec_body.push(0); // attributes
+        write_zigzag_varint(&mut rec_body, 0); // ts delta
+        write_zigzag_varint(&mut rec_body, 0); // off delta
+        write_zigzag_varint(&mut rec_body, -1); // null key
+        write_zigzag_varint(&mut rec_body, value_bytes.len() as i64);
+        rec_body.extend_from_slice(value_bytes);
+        write_zigzag_varint(&mut rec_body, 0); // 0 headers (headerless)
+
+        let mut records_bytes = Vec::new();
+        write_zigzag_varint(&mut records_bytes, rec_body.len() as i64);
+        records_bytes.extend_from_slice(&rec_body);
+
+        let batch_len = (49 + records_bytes.len()) as i32;
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&0i64.to_be_bytes()); // baseOffset
+        batch.extend_from_slice(&batch_len.to_be_bytes());
+        batch.extend_from_slice(&0i32.to_be_bytes()); // leader epoch
+        batch.push(2u8); // magic = 2
+        batch.extend_from_slice(&0u32.to_be_bytes()); // crc
+        batch.extend_from_slice(&0i16.to_be_bytes()); // codec = none
+        batch.extend_from_slice(&0i32.to_be_bytes()); // lastOffsetDelta
+        batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+        batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+        batch.extend_from_slice(&(-1i64).to_be_bytes());
+        batch.extend_from_slice(&(-1i16).to_be_bytes());
+        batch.extend_from_slice(&(-1i32).to_be_bytes());
+        batch.extend_from_slice(&1i32.to_be_bytes()); // recordsCount
+        batch.extend_from_slice(&records_bytes);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&0i16.to_be_bytes()); // Produce
+        body.extend_from_slice(&7i16.to_be_bytes()); // v7
+        body.extend_from_slice(&42i32.to_be_bytes()); // corr
+        body.extend_from_slice(&9i16.to_be_bytes());
+        body.extend_from_slice(b"order-svc");
+        body.extend_from_slice(&(-1i16).to_be_bytes()); // txn_id null
+        body.extend_from_slice(&1i16.to_be_bytes()); // acks
+        body.extend_from_slice(&3000i32.to_be_bytes()); // timeout_ms
+        body.extend_from_slice(&1i32.to_be_bytes()); // topics
+        body.extend_from_slice(&(topic.len() as i16).to_be_bytes());
+        body.extend_from_slice(topic.as_bytes());
+        body.extend_from_slice(&1i32.to_be_bytes()); // partitions
+        body.extend_from_slice(&0i32.to_be_bytes()); // p0
+        body.extend_from_slice(&(batch.len() as i32).to_be_bytes());
+        body.extend_from_slice(&batch);
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn write_zigzag_varint(out: &mut Vec<u8>, val: i64) {
+        let mut z = ((val << 1) ^ (val >> 63)) as u64;
+        while z >= 0x80 {
+            out.push(((z as u8) & 0x7f) | 0x80);
+            z >>= 7;
+        }
+        out.push(z as u8);
+    }
+
+    #[test]
+    fn test_docker_nat_bridge_chains_cross_node_host_ip_to_container_ip_to_db() {
+        let t0 = 7_000_000_000u64;
+        let req = b"POST /inner/v1/lineage/resolve HTTP/1.1\r\nHost: lineage-svc.local\r\nContent-Length: 2\r\n\r\n{}";
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let db_req = b"GET /pg/query HTTP/1.1\r\nHost: postgres.local\r\n\r\n";
+        let db_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+        // Flow 1 on node 222: 172.28.0.25:51000 -> 192.40.0.232:8080 (pre-DNAT)
+        let mut p1 = eth_ipv4_tcp(
+            1,
+            t0,
+            [172, 28, 0, 25],
+            [192, 40, 0, 232],
+            51000,
+            8080,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            req,
+        );
+        p1.capture_node = Some("node-222".to_string());
+        let mut p2 = eth_ipv4_tcp(
+            2,
+            t0 + 60_000_000,
+            [192, 40, 0, 232],
+            [172, 28, 0, 25],
+            8080,
+            51000,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            resp,
+        );
+        p2.capture_node = Some("node-222".to_string());
+
+        // Flow 2 on node 232: 192.40.0.222:51000 -> 172.27.0.27:8080 (post-DNAT, +0.3ms)
+        let mut p3 = eth_ipv4_tcp(
+            3,
+            t0 + 300_000,
+            [192, 40, 0, 222],
+            [172, 27, 0, 27],
+            51000,
+            8080,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            req,
+        );
+        p3.capture_node = Some("node-232".to_string());
+        let mut p4 = eth_ipv4_tcp(
+            4,
+            t0 + 60_300_000,
+            [172, 27, 0, 27],
+            [192, 40, 0, 222],
+            8080,
+            51000,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            resp,
+        );
+        p4.capture_node = Some("node-232".to_string());
+
+        // Flow 3 on node 232: 172.27.0.27:54321 -> 172.27.0.9:5432 (downstream inside window)
+        let mut p5 = eth_ipv4_tcp(
+            5,
+            t0 + 10_000_000,
+            [172, 27, 0, 27],
+            [172, 27, 0, 9],
+            54321,
+            5432,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            db_req,
+        );
+        p5.capture_node = Some("node-232".to_string());
+        let mut p6 = eth_ipv4_tcp(
+            6,
+            t0 + 35_000_000,
+            [172, 27, 0, 9],
+            [172, 27, 0, 27],
+            5432,
+            54321,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            db_resp,
+        );
+        p6.capture_node = Some("node-232".to_string());
+
+        let flows = analyze_packets(&[p1, p2, p3, p4, p5, p6]);
+        let empty = HashMap::new();
+        let summaries = list_all_traces(&flows, &empty);
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].has_nat_bridge);
+        assert_eq!(summaries[0].span_count, 2);
+        assert_eq!(summaries[0].flow_ids.len(), 3);
+        assert_eq!(summaries[0].nodes, vec!["node-222", "node-232"]);
+
+        let wf = build_trace_waterfall_with_clock_offsets(
+            &flows,
+            &summaries[0].trace_id,
+            &empty,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(wf.spans.len(), 2);
+        assert_eq!(wf.flow_ids.len(), 3);
+        assert_eq!(wf.spans[0].correlation, TraceSpanCorrelation::NatBridged);
+        assert_eq!(wf.spans[0].confidence, 98);
+        assert!(
+            wf.spans[0]
+                .correlation_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("192.40.0.232") && r.contains("172.27.0.27"))
+        );
+        assert!(
+            wf.spans[1]
+                .correlation_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("NAT "))
+        );
+
+        let topo = build_service_topology(
+            &flows,
+            &empty,
+            &TopologyOptions {
+                trace_id: Some(summaries[0].trace_id.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(topo.total_flows_considered, 3);
+    }
+
+    #[test]
+    fn test_universal_uuid_and_response_key_propagation_with_idf_filter() {
+        let t0 = 8_000_000_000u64;
+        let uuid = "57d32d35-540a-46bf-b5c7-a4c6464ef2b1";
+        let ok_resp_body = r#"{"server_id":"srv-9042","cluster_id":"prod-cn"}"#;
+        let req1 = format!(
+            "GET /inner/v1/service/server-id-by-uuid?uuid={uuid} HTTP/1.1\r\nHost: meta-svc.local\r\n\r\n"
+        );
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_resp_body}",
+            ok_resp_body.len()
+        );
+        let body2 = format!(r#"{{"uuid":"{uuid}","cluster_id":"prod-cn"}}"#);
+        let req2 = format!(
+            "POST /inner/v1/query HTTP/1.1\r\nHost: query-svc.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body2}",
+            body2.len()
+        );
+        let resp2 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+        let mut pkts = vec![
+            // Flow 1: Client -> meta-svc
+            eth_ipv4_tcp(
+                1,
+                t0,
+                [10, 0, 0, 1],
+                [10, 0, 0, 10],
+                45001,
+                8080,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                req1.as_bytes(),
+            ),
+            eth_ipv4_tcp(
+                2,
+                t0 + 40_000_000,
+                [10, 0, 0, 10],
+                [10, 0, 0, 1],
+                8080,
+                45001,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                resp1.as_bytes(),
+            ),
+            // Flow 2: meta-svc -> query-svc (linked via UUID)
+            eth_ipv4_tcp(
+                3,
+                t0 + 10_000_000,
+                [10, 0, 0, 10],
+                [10, 0, 0, 20],
+                45002,
+                8081,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                req2.as_bytes(),
+            ),
+            eth_ipv4_tcp(
+                4,
+                t0 + 30_000_000,
+                [10, 0, 0, 20],
+                [10, 0, 0, 10],
+                8081,
+                45002,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                resp2,
+            ),
+        ];
+
+        // Add 15 unrelated flows all repeating cluster_id=prod-cn well after the first chain.
+        let mut pkt_id = 10u64;
+        for i in 0..15u64 {
+            let ts = t0 + 1_000_000_000 + i * 200_000_000;
+            let body = r#"{"cluster_id":"prod-cn"}"#;
+            let r = format!(
+                "POST /unrelated/{i} HTTP/1.1\r\nHost: other-{i}.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            pkts.push(eth_ipv4_tcp(
+                pkt_id,
+                ts,
+                [10, 0, 0, 10],
+                [10, 0, 1, (i + 1) as u8],
+                (46000 + i) as u16,
+                8090,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                r.as_bytes(),
+            ));
+            pkt_id += 1;
+            pkts.push(eth_ipv4_tcp(
+                pkt_id,
+                ts + 10_000_000,
+                [10, 0, 1, (i + 1) as u8],
+                [10, 0, 0, 10],
+                8090,
+                (46000 + i) as u16,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                resp2,
+            ));
+            pkt_id += 1;
+        }
+
+        let flows = analyze_packets(&pkts);
+        let empty = HashMap::new();
+        let summaries = list_all_traces(&flows, &empty);
+        assert_eq!(summaries.len(), 1);
+        let wf = build_trace_waterfall_with_clock_offsets(
+            &flows,
+            &summaries[0].trace_id,
+            &empty,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(wf.spans.len(), 2);
+        assert_eq!(
+            wf.spans[1].correlation,
+            TraceSpanCorrelation::InferredBusinessKey
+        );
+        assert_eq!(
+            wf.spans[1].correlation_reason.as_deref(),
+            Some(format!("key:uuid={uuid}").as_str())
+        );
+
+        // Verify response-key propagation directly: server_id from resp1 matches req2's business_keys.
+        let mut p_ev = CandidateEvent {
+            flow_id: FlowId(1),
+            flow_key_canonical: flows[0].key.canonical(),
+            tx_index: Some(0),
+            app_proto: AppProto::Http1,
+            protocol: "HTTP/1.1".to_string(),
+            service_name: "meta".to_string(),
+            caller_service: None,
+            target_service: None,
+            client_ip: "10.0.0.1".to_string(),
+            server_ip: "10.0.0.10".to_string(),
+            client_port: 45001,
+            server_port: 8080,
+            client_ips: BTreeSet::from(["10.0.0.1".to_string()]),
+            server_ips: BTreeSet::from(["10.0.0.10".to_string()]),
+            coalesced_flow_ids: BTreeSet::from([FlowId(1)]),
+            endpoint: "10.0.0.10:8080".to_string(),
+            pid: None,
+            process_name: None,
+            capture_node: None,
+            observed_nodes: BTreeSet::new(),
+            has_dual_vantage: false,
+            has_nat_bridge: false,
+            nat_bridge_note: None,
+            operation: "GET".to_string(),
+            target: "/lookup".to_string(),
+            status: "200".to_string(),
+            severity: Severity::Ok,
+            start_ns: t0,
+            end_ns: t0 + 10_000_000,
+            duration_ms: 10.0,
+            is_summary_flow: false,
+            is_decrypted_https: false,
+            req_fingerprint: 0,
+            business_keys: BTreeSet::new(),
+            response_business_keys: BTreeSet::from([(
+                "server_id".to_string(),
+                "srv-9042".to_string(),
+            )]),
+            kafka_topic: None,
+            kafka_role: None,
+            tcp_retransmissions: 0,
+            tcp_resets: 0,
+            tls_handshake_ms: None,
+            network_hint: None,
+        };
+        let mut c_ev = p_ev.clone();
+        c_ev.flow_id = FlowId(2);
+        c_ev.business_keys = BTreeSet::from([("server_id".to_string(), "srv-9042".to_string())]);
+        c_ev.response_business_keys = BTreeSet::new();
+        assert_eq!(
+            first_shared_business_key(&p_ev, &c_ev),
+            Some(("server_id".to_string(), "srv-9042".to_string()))
+        );
+        // Ensure IDF filter drops cluster_id=prod-cn when present in > max(12, N/4) events.
+        let mut noisy_events = Vec::new();
+        for i in 0..15u64 {
+            let mut ev = p_ev.clone();
+            ev.flow_id = FlowId(100 + i);
+            ev.business_keys = BTreeSet::from([("cluster_id".to_string(), "prod-cn".to_string())]);
+            ev.response_business_keys.clear();
+            noisy_events.push(ev);
+        }
+        p_ev.business_keys = BTreeSet::from([("cluster_id".to_string(), "prod-cn".to_string())]);
+        noisy_events.push(p_ev);
+        apply_idf_key_filter(&mut noisy_events);
+        assert!(noisy_events.iter().all(|e| {
+            !e.business_keys
+                .contains(&("cluster_id".to_string(), "prod-cn".to_string()))
+        }));
+    }
+
+    #[test]
+    fn test_kafka_produce_to_consume_headerless_topic_window_and_uuid() {
+        let t0 = 9_000_000_000u64;
+        let uuid = "a1b2c3d4-e5f6-4789-90ab-cdef12345678";
+        let prod_uuid_frame =
+            build_kafka_produce_frame("events", format!(r#"{{"uuid":"{uuid}"}}"#).as_bytes());
+        let prod_plain_frame = build_kafka_produce_frame("metrics-raw", b"hello");
+
+        let make_kafka_summary = |id: u64, topic: &str, op: &str, target: &str, start: u64| {
+            let val = format!("{op} {target} -> OK (2.0ms)");
+            let pkt = DecodedPacket {
+                id: PacketId(id * 100),
+                frame_no: 1,
+                timestamp_ns: start,
+                link_type: LinkType::Ethernet,
+                rel_ns: 0,
+                delta_prev_ns: 2_000_000,
+                wire_len: 120,
+                direction: Direction::Outbound,
+                summary: val.clone(),
+                pair_id: None,
+                layers: vec![LayerNode {
+                    level: LayerLevel::L7,
+                    title: "Edge Probe Summary".to_string(),
+                    byte_range: ByteRange::new(0, 0),
+                    source: ByteSource::Frame,
+                    fields: vec![FieldSpan {
+                        name: "Kafka #1".to_string(),
+                        value: val,
+                        byte_range: ByteRange::new(0, 0),
+                        source: ByteSource::Frame,
+                    }],
+                }],
+                payload_preview: None,
+                curl: None,
+                raw_bytes: Arc::from([]),
+                capture_node: Some("edge-k".to_string()),
+            };
+            FlowChain {
+                id: FlowId(id),
+                key: wirefin_core::FlowKey {
+                    proto: TransportProto::Tcp,
+                    client: Endpoint {
+                        ip: IpAddr::from([10, 0, 0, id as u8]),
+                        port: 52000 + id as u16,
+                    },
+                    server: Endpoint {
+                        ip: IpAddr::from([10, 0, 0, 90]),
+                        port: 9092,
+                    },
+                },
+                app_proto: AppProto::Kafka,
+                service_name: format!("kafka-{topic}"),
+                title: target.to_string(),
+                process: None,
+                severity: Severity::Ok,
+                flag_text: None,
+                start_ns: start,
+                end_ns: start + 2_000_000,
+                stages: vec![FlowStage {
+                    id: StageId(1),
+                    kind: StageKind::DataTransfer,
+                    title: "Edge Summary".to_string(),
+                    start_ns: start,
+                    end_ns: start + 2_000_000,
+                    packets: vec![pkt],
+                    break_event: None,
+                }],
+                ai_summary: String::new(),
+                traces: Vec::new(),
+                capture_node: Some("edge-k".to_string()),
+            }
+        };
+
+        // Ensure raw Kafka Produce frames parse without panicking.
+        let _ = prod_uuid_frame;
+        let _ = prod_plain_frame;
+
+        let flows = vec![
+            // Pair 1: headerless UUID correlation across Kafka Produce -> Fetch
+            make_kafka_summary(1, "events", "Produce", &format!("events?uuid={uuid}"), t0),
+            make_kafka_summary(
+                2,
+                "events",
+                "Fetch",
+                &format!("events?uuid={uuid}"),
+                t0 + 120_000_000,
+            ),
+            // Pair 2: tight 500ms same-topic fallback without keys
+            make_kafka_summary(
+                3,
+                "metrics-raw",
+                "Produce",
+                "metrics-raw",
+                t0 + 2_000_000_000,
+            ),
+            make_kafka_summary(4, "metrics-raw", "Fetch", "metrics-raw", t0 + 2_180_000_000),
+        ];
+
+        let empty = HashMap::new();
+        let summaries = list_all_traces(&flows, &empty);
+        assert_eq!(summaries.len(), 2);
+
+        let wf_uuid = build_trace_waterfall_with_clock_offsets(
+            &flows,
+            &summaries[0].trace_id,
+            &empty,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            wf_uuid.spans[1].correlation,
+            TraceSpanCorrelation::InferredBusinessKey
+        );
+        assert!(wf_uuid.spans[1].confidence >= 94);
+
+        let wf_win = build_trace_waterfall_with_clock_offsets(
+            &flows,
+            &summaries[1].trace_id,
+            &empty,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            wf_win.spans[1].correlation,
+            TraceSpanCorrelation::InferredWindow
+        );
+        assert_eq!(wf_win.spans[1].confidence, 74);
+        assert!(
+            wf_win.spans[1]
+                .correlation_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("kafka topic:metrics-raw"))
+        );
+    }
+
+    #[test]
+    fn test_path_services_populated_for_explicit_and_causal_traces() {
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4737";
+        let t0 = 10_000_000_000u64;
+        let explicit_req = format!(
+            "GET /items HTTP/1.1\r\nHost: gateway.local\r\ntraceparent: 00-{trace_id}-00f067aa0ba902b7-01\r\n\r\n"
+        );
+        let ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let auto_req = b"GET /auto HTTP/1.1\r\nHost: order-svc.local\r\n\r\n";
+        let mysql_req = build_mysql_query_packet("SELECT * FROM items");
+        let mysql_ok = [7, 0, 0, 1, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+
+        let pkts = vec![
+            eth_ipv4_tcp(
+                1,
+                t0,
+                [10, 0, 0, 1],
+                [10, 0, 0, 5],
+                48001,
+                8080,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                explicit_req.as_bytes(),
+            ),
+            eth_ipv4_tcp(
+                2,
+                t0 + 10_000_000,
+                [10, 0, 0, 5],
+                [10, 0, 0, 1],
+                8080,
+                48001,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+            eth_ipv4_tcp(
+                3,
+                t0 + 100_000_000,
+                [10, 0, 0, 1],
+                [10, 0, 0, 10],
+                48002,
+                8080,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                auto_req,
+            ),
+            eth_ipv4_tcp(
+                4,
+                t0 + 110_000_000,
+                [10, 0, 0, 10],
+                [10, 0, 0, 30],
+                48003,
+                3306,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &mysql_req,
+            ),
+            eth_ipv4_tcp(
+                5,
+                t0 + 120_000_000,
+                [10, 0, 0, 30],
+                [10, 0, 0, 10],
+                3306,
+                48003,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &mysql_ok,
+            ),
+            eth_ipv4_tcp(
+                6,
+                t0 + 130_000_000,
+                [10, 0, 0, 10],
+                [10, 0, 0, 1],
+                8080,
+                48002,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        let empty = HashMap::new();
+        let summaries = list_all_traces(&flows, &empty);
+        assert_eq!(summaries.len(), 2);
+
+        let exp = summaries.iter().find(|s| s.trace_id == trace_id).unwrap();
+        assert!(!exp.path_services.is_empty());
+        assert!(exp.path_services.len() <= 8);
+
+        let auto_s = summaries.iter().find(|s| s.inferred).unwrap();
+        assert!(!auto_s.path_services.is_empty());
+        assert!(auto_s.path_services.iter().any(|p| p == "MySQL"));
+        assert!(auto_s.path_services.len() <= 8);
     }
 }

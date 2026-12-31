@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -114,6 +114,9 @@ use crate::tls_decrypt::{
     TlsDecryptResult, decrypt_flow_tlcp_with_sm2_keys, decrypt_flow_tls13, format_decrypted_text,
 };
 use crate::topology_view::{TopologyModalTab, TopologyViewState};
+use crate::trace_dag::{
+    build_trace_dag, group_trace_summaries, render_trace_dag_strip, span_matches_dag_filter,
+};
 use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot, wf_help_tooltip};
 use crate::ui_kit::button::{
     action_btn_ghost, action_btn_primary, action_btn_secondary, mac_switch, segmented_item,
@@ -1012,6 +1015,16 @@ struct ColResizeDrag {
     sign: f32,
 }
 
+pub(crate) struct TraceTabParts {
+    pub dag_strip: Option<Div>,
+    pub col_header: Option<Div>,
+    pub body: gpui_kit::Stateful<Div>,
+    pub footer_summary: SharedString,
+    pub wf_header_controls: Option<(String, usize, bool)>,
+    pub trace_total_count: usize,
+    pub wf_header_meta: Option<SharedString>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TraceCtxMenu {
     pos: Point<Pixels>,
@@ -1660,9 +1673,13 @@ pub(crate) struct WirefinApp {
     pub(crate) trace_waterfall_id: Option<String>,
     pub(crate) trace_waterfall_show_inferred: bool,
     pub(crate) trace_waterfall_calibrate_clocks: bool,
+    pub(crate) trace_list_grouped: bool,
+    pub(crate) trace_expanded_groups: HashSet<String>,
+    pub(crate) trace_dag_selected_node: Option<String>,
+    pub(crate) trace_dag_selected_edge: Option<(String, String)>,
     pub(crate) trace_ctx_menu: Option<TraceCtxMenu>,
     pub(crate) cached_trace_list: Option<(u64, usize, usize, bool, Vec<TraceSummary>)>,
-    cached_trace_waterfall: Option<(
+    pub(crate) cached_trace_waterfall: Option<(
         u64,
         usize,
         usize,
@@ -2513,6 +2530,10 @@ impl WirefinApp {
             trace_waterfall_id: None,
             trace_waterfall_show_inferred: true,
             trace_waterfall_calibrate_clocks: true,
+            trace_list_grouped: true,
+            trace_expanded_groups: HashSet::new(),
+            trace_dag_selected_node: None,
+            trace_dag_selected_edge: None,
             trace_ctx_menu: None,
             cached_trace_list: None,
             cached_trace_waterfall: None,
@@ -28970,14 +28991,7 @@ impl WirefinApp {
         mono: SharedString,
         dark: bool,
         cx: &mut Context<Self>,
-    ) -> (
-        Option<Div>,
-        gpui_kit::Stateful<Div>,
-        SharedString,
-        Option<(String, usize, bool)>,
-        usize,
-        Option<SharedString>,
-    ) {
+    ) -> TraceTabParts {
         let is_multi_node = self.is_multi_node_session();
         let active_wf = self.trace_waterfall_id.as_deref().and_then(|tid| {
             self.cached_trace_waterfall
@@ -28998,6 +29012,14 @@ impl WirefinApp {
         } else {
             &[]
         };
+
+        let active_dag = active_wf.map(build_trace_dag);
+        let dag_strip = active_dag.as_ref().and_then(|dag| {
+            (dag.nodes.len() >= 2)
+                .then(|| render_trace_dag_strip(self, dag, pal, mono.clone(), dark, cx))
+        });
+        let has_dag_filter =
+            self.trace_dag_selected_node.is_some() || self.trace_dag_selected_edge.is_some();
 
         let wf_header_meta: Option<SharedString> = active_wf.map(|wf| {
             let fmts: Vec<&str> = wf.formats.iter().map(|f| f.label()).collect();
@@ -29100,7 +29122,7 @@ impl WirefinApp {
                     )
                     .child(
                         div()
-                            .w(px(74.))
+                            .w(px(88.))
                             .flex_shrink_0()
                             .text_right()
                             .child(self.t("trace.list_col.duration")),
@@ -29145,6 +29167,8 @@ impl WirefinApp {
             let inferred_win_badge_lbl = self.t("trace.inferred_win_badge");
             let dual_vantage_badge_lbl = self.t("trace.dual_vantage_badge");
             let dual_vantage_tip_lbl = self.t("trace.dual_vantage_tip");
+            let nat_bridge_badge_lbl = self.t("trace.nat_bridge_badge");
+            let nat_bridge_tip_lbl = self.t("trace.nat_bridge_tip");
             let gap_label_lbl = self.t("trace.gap_label");
             let gap_hint_lbl = self.t("trace.gap_hint");
 
@@ -29237,9 +29261,18 @@ impl WirefinApp {
                 let fid = span.flow_id;
                 let tx_idx = span.tx_index;
                 let is_causal_root = wf.inferred_root && span.depth == 0;
+                let is_nat_bridged = span.correlation == TraceSpanCorrelation::NatBridged;
                 let is_dual_vantage = span.correlation == TraceSpanCorrelation::DualVantageHop;
                 let is_biz_key = span.correlation == TraceSpanCorrelation::InferredBusinessKey;
                 let is_inferred = span.correlation.is_inferred() && !is_causal_root;
+                let dag_matched = active_dag.as_ref().is_none_or(|d| {
+                    span_matches_dag_filter(
+                        d,
+                        idx,
+                        self.trace_dag_selected_node.as_deref(),
+                        self.trace_dag_selected_edge.as_ref(),
+                    )
+                });
                 let indent_px = 14.0 + (span.depth.min(6) as f32) * 18.0;
                 let (st_fg, st_bg, st_bd) = match span.severity {
                     Severity::Error => (pal.red, pal.red_bg, pal.red_bd),
@@ -29259,8 +29292,20 @@ impl WirefinApp {
                         }
                     }
                 };
-                let corr_badge_spec: Option<(String, String, Hsla, Hsla, Hsla)> = if is_dual_vantage
+                let corr_badge_spec: Option<(String, String, Hsla, Hsla, Hsla)> = if is_nat_bridged
                 {
+                    let tip = match span.correlation_reason.as_deref() {
+                        Some(r) => format!("{nat_bridge_tip_lbl}\n{r}"),
+                        None => nat_bridge_tip_lbl.to_string(),
+                    };
+                    Some((
+                        nat_bridge_badge_lbl.to_string(),
+                        tip,
+                        pal.blue,
+                        pal.blue_bg,
+                        pal.blue_bd,
+                    ))
+                } else if is_dual_vantage {
                     let tip = match span.correlation_reason.as_deref() {
                         Some(r) => format!("{dual_vantage_tip_lbl}\n{r}"),
                         None => dual_vantage_tip_lbl.to_string(),
@@ -29368,13 +29413,19 @@ impl WirefinApp {
                         .items_center()
                         .border_b_1()
                         .border_color(pal.border)
-                        .bg(if span.severity == Severity::Error {
+                        .when(has_dag_filter && dag_matched, |el| {
+                            el.border_l_2().border_color(pal.primary)
+                        })
+                        .bg(if has_dag_filter && dag_matched {
+                            pal.primary_bg
+                        } else if span.severity == Severity::Error {
                             pal.red_bg
                         } else if is_inferred {
                             pal.workspace
                         } else {
                             pal.surface
                         })
+                        .when(has_dag_filter && !dag_matched, |el| el.opacity(0.42))
                         .cursor_pointer()
                         .hover(|s| s.bg(pal.surface_hover))
                         .on_mouse_down(
@@ -29598,8 +29649,344 @@ impl WirefinApp {
                             .child(self.t("trace.empty")),
                     ),
             );
+        } else if self.trace_list_grouped {
+            let auto_list_tip = self.t("trace.auto_list_tip");
+            let nat_badge_lbl = self.t("trace.nat_bridge_badge");
+            let count_tmpl = self.t("trace.group.count");
+            let more_tmpl = self.t("trace.group.more");
+            let groups = group_trace_summaries(all_traces);
+
+            for (gidx, grp) in groups.iter().take(120).enumerate() {
+                let count = grp.member_indices.len();
+                let is_expanded = count > 1 && self.trace_expanded_groups.contains(&grp.group_key);
+                let gkey_toggle = grp.group_key.clone();
+                let single_tid =
+                    (count == 1).then(|| all_traces[grp.member_indices[0]].trace_id.clone());
+                let fmts_str = if grp.inferred {
+                    format!("Auto {}%", grp.avg_confidence)
+                } else {
+                    grp.formats
+                        .iter()
+                        .map(|f| f.label())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                };
+                let is_auto_trace = grp.inferred;
+                let has_err = grp.error_traces > 0;
+                let has_retrans = grp.total_retransmissions > 0;
+                let path_line = if grp.path_services.is_empty() {
+                    all_traces[grp.member_indices[0]].protocols.join(" · ")
+                } else {
+                    grp.path_services.join(" → ")
+                };
+                let count_label = count_tmpl.replace("{n}", &count.to_string());
+                let dur_label = if count > 1 {
+                    format!("P95 {:.1}ms", grp.p95_ms)
+                } else {
+                    format!("{:.1}ms", grp.max_ms)
+                };
+
+                body = body.child(
+                    h_flex()
+                        .id(("trace-grp-row", gidx))
+                        .px_4()
+                        .py(tokens::SPACE_2)
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .bg(if has_err { pal.red_bg } else { pal.surface })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.trace_ctx_menu = None;
+                                if let Some(ref tid) = single_tid {
+                                    this.trace_dag_selected_node = None;
+                                    this.trace_dag_selected_edge = None;
+                                    this.trace_waterfall_id = Some(tid.clone());
+                                } else if this.trace_expanded_groups.contains(&gkey_toggle) {
+                                    this.trace_expanded_groups.remove(&gkey_toggle);
+                                } else {
+                                    this.trace_expanded_groups.insert(gkey_toggle.clone());
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .id(("trace-grp-fmt", gidx))
+                                .w(px(84.))
+                                .flex_shrink_0()
+                                .gap(tokens::SPACE_1)
+                                .items_center()
+                                .when(is_auto_trace, |el| {
+                                    el.tooltip(move |window, cx| {
+                                        wf_help_tooltip(auto_list_tip, pal, window, cx)
+                                    })
+                                })
+                                .when(count > 1, |el| {
+                                    el.child(wf_icon(
+                                        if is_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        tokens::ICON_XS,
+                                    ))
+                                })
+                                .child(pill_badge(
+                                    fmts_str,
+                                    if is_auto_trace { pal.amber } else { pal.violet },
+                                    if is_auto_trace {
+                                        pal.amber_bg
+                                    } else {
+                                        pal.violet_bg
+                                    },
+                                    if is_auto_trace {
+                                        pal.amber_bd
+                                    } else {
+                                        pal.violet_bd
+                                    },
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_0_5)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(tokens::SPACE_1_5)
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.fg)
+                                                .child(SharedString::from(
+                                                    grp.root_operation.clone(),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .text_color(pal.fg)
+                                                .child(SharedString::from(
+                                                    grp.normalized_target.clone(),
+                                                )),
+                                        )
+                                        .when(count > 1, |row| {
+                                            row.child(pill_badge(
+                                                count_label,
+                                                pal.primary,
+                                                pal.primary_bg,
+                                                pal.primary_bd,
+                                            ))
+                                        })
+                                        .when(grp.has_nat_bridge, |row| {
+                                            row.child(pill_badge(
+                                                nat_badge_lbl,
+                                                pal.blue,
+                                                pal.blue_bg,
+                                                pal.blue_bd,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(path_line)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w(px(112.))
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                .when(has_err, |el| {
+                                    el.child(pill_badge(
+                                        format!("{} err", grp.error_traces),
+                                        pal.red,
+                                        pal.red_bg,
+                                        pal.red_bd,
+                                    ))
+                                })
+                                .when(has_retrans, |el| {
+                                    el.child(pill_badge(
+                                        format!("{} retrans", grp.total_retransmissions),
+                                        pal.amber,
+                                        pal.amber_bg,
+                                        pal.amber_bd,
+                                    ))
+                                })
+                                .when(!has_err && !has_retrans, |el| {
+                                    el.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.placeholder)
+                                            .child("—"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(88.))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_COMPACT)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(dur_label)),
+                        ),
+                );
+
+                if is_expanded {
+                    let show_n = count.min(12);
+                    for (sub_i, &member_idx) in grp.member_indices.iter().take(show_n).enumerate() {
+                        let summary = &all_traces[member_idx];
+                        let tid_click = summary.trace_id.clone();
+                        let tid_ctx = summary.trace_id.clone();
+                        let sub_err = summary.error_spans > 0;
+                        body = body.child(
+                            h_flex()
+                                .id(("trace-grp-member", gidx * 100 + sub_i))
+                                .pl(px(36.))
+                                .pr_4()
+                                .py(tokens::SPACE_1_5)
+                                .gap_3()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(pal.border)
+                                .bg(if sub_err { pal.red_bg } else { pal.workspace })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.surface_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.trace_ctx_menu = None;
+                                        this.trace_dag_selected_node = None;
+                                        this.trace_dag_selected_edge = None;
+                                        this.trace_waterfall_id = Some(tid_click.clone());
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.trace_ctx_menu = Some(TraceCtxMenu {
+                                            pos: ev.position,
+                                            trace_id: tid_ctx.clone(),
+                                            span_flow_id: None,
+                                            span_tx_index: None,
+                                            span_id: None,
+                                            in_waterfall: false,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(120.))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(summary.trace_id.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(format!(
+                                            "{} flows · {} spans · {} {}",
+                                            summary.flow_ids.len(),
+                                            summary.span_count,
+                                            summary.root_operation,
+                                            summary.root_target
+                                        ))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w(px(112.))
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(sub_err, |el| {
+                                            el.child(pill_badge(
+                                                format!("{} err", summary.error_spans),
+                                                pal.red,
+                                                pal.red_bg,
+                                                pal.red_bd,
+                                            ))
+                                        })
+                                        .when(summary.nodes.len() >= 2, |el| {
+                                            el.child(pill_badge(
+                                                format!("{} nodes", summary.nodes.len()),
+                                                pal.blue,
+                                                pal.blue_bg,
+                                                pal.blue_bd,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(88.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(format!(
+                                            "{:.1}ms",
+                                            summary.total_duration_ms
+                                        ))),
+                                ),
+                        );
+                    }
+                    if count > show_n {
+                        body = body.child(
+                            div()
+                                .pl(px(36.))
+                                .pr_4()
+                                .py(tokens::SPACE_1)
+                                .border_b_1()
+                                .border_color(pal.border)
+                                .bg(pal.workspace)
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.placeholder)
+                                .child(SharedString::from(
+                                    more_tmpl.replace("{n}", &(count - show_n).to_string()),
+                                )),
+                        );
+                    }
+                }
+            }
         } else {
             let auto_list_tip = self.t("trace.auto_list_tip");
+            let nat_badge_lbl = self.t("trace.nat_bridge_badge");
             for (idx, summary) in all_traces.iter().take(200).enumerate() {
                 let tid_click = summary.trace_id.clone();
                 let fmts_str = if summary.inferred {
@@ -29613,7 +30000,11 @@ impl WirefinApp {
                         .join("/")
                 };
                 let is_auto_trace = summary.inferred;
-                let protos_str = summary.protocols.join(" · ");
+                let protos_str = if summary.path_services.is_empty() {
+                    summary.protocols.join(" · ")
+                } else {
+                    summary.path_services.join(" → ")
+                };
                 let has_err = summary.error_spans > 0;
                 let has_retrans = summary.total_retransmissions > 0;
 
@@ -29634,6 +30025,8 @@ impl WirefinApp {
                             cx.listener(move |this, _, _window, cx| {
                                 cx.stop_propagation();
                                 this.trace_ctx_menu = None;
+                                this.trace_dag_selected_node = None;
+                                this.trace_dag_selected_edge = None;
                                 this.trace_waterfall_id = Some(tid_click.clone());
                                 cx.notify();
                             }),
@@ -29731,6 +30124,14 @@ impl WirefinApp {
                                                 pal.blue_bd,
                                             ))
                                         })
+                                        .when(summary.has_nat_bridge, |row| {
+                                            row.child(pill_badge(
+                                                nat_badge_lbl,
+                                                pal.blue,
+                                                pal.blue_bg,
+                                                pal.blue_bd,
+                                            ))
+                                        })
                                         .child(
                                             div()
                                                 .truncate()
@@ -29780,7 +30181,7 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(74.))
+                                .w(px(88.))
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_family(mono.clone())
@@ -29815,14 +30216,15 @@ impl WirefinApp {
             )
         };
 
-        (
+        TraceTabParts {
+            dag_strip,
             col_header,
             body,
             footer_summary,
             wf_header_controls,
             trace_total_count,
             wf_header_meta,
-        )
+        }
     }
 
     fn render_trace_waterfall_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -29830,14 +30232,15 @@ impl WirefinApp {
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
         let is_multi_node = self.is_multi_node_session();
-        let (
+        let TraceTabParts {
+            dag_strip,
             col_header,
             body,
             footer_summary,
             wf_header_controls,
             trace_total_count,
             wf_header_meta,
-        ) = self.render_trace_tab_parts(pal, mono.clone(), dark, cx);
+        } = self.render_trace_tab_parts(pal, mono.clone(), dark, cx);
         let has_active_wf = wf_header_controls.is_some();
         let header_title = if has_active_wf {
             self.t("trace.title")
@@ -29906,6 +30309,8 @@ impl WirefinApp {
                                         cx.listener(|this, _, _window, cx| {
                                             cx.stop_propagation();
                                             this.trace_ctx_menu = None;
+                                            this.trace_dag_selected_node = None;
+                                            this.trace_dag_selected_edge = None;
                                             this.trace_waterfall_id = None;
                                             cx.notify();
                                         }),
@@ -29944,6 +30349,40 @@ impl WirefinApp {
                                     )
                                 }),
                         )
+                        .when(!has_active_wf, |bar| {
+                            bar.child(
+                                segmented_track(pal)
+                                    .flex_shrink_0()
+                                    .child(
+                                        segmented_item(
+                                            "trace-wf-list-grouped",
+                                            self.t("trace.view.grouped"),
+                                            self.trace_list_grouped,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.trace_list_grouped = true;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_item(
+                                            "trace-wf-list-instances",
+                                            self.t("trace.view.instances"),
+                                            !self.trace_list_grouped,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.trace_list_grouped = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
                         .when_some(
                             wf_header_controls,
                             |bar, (_, inferred_avail, inferred_root)| {
@@ -30062,6 +30501,7 @@ impl WirefinApp {
                             ),
                         )
                     })
+                    .when_some(dag_strip, |card, strip| card.child(strip))
                     .when_some(col_header, |card, hdr| card.child(hdr))
                     .child(body)
                     .child(
