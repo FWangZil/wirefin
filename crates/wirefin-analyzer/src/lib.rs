@@ -22,9 +22,11 @@ pub use topology::{
     TopologyOptions, build_service_topology, compute_orthogonal_routes,
 };
 pub use trace_graph::{
-    TraceSpanCorrelation, TraceSpanNode, TraceSummary, TraceWaterfall, build_trace_waterfall,
-    build_trace_waterfall_with_clock_offsets, build_trace_waterfall_with_options,
-    format_short_span_id, list_all_traces, list_all_traces_with_clock_offsets,
+    TraceSpanCorrelation, TraceSpanNode, TraceSummary, TraceWaterfall,
+    apply_container_catalogs_to_summaries, apply_container_catalogs_to_waterfall,
+    build_trace_waterfall, build_trace_waterfall_with_clock_offsets,
+    build_trace_waterfall_with_options, format_short_span_id, list_all_traces,
+    list_all_traces_with_clock_offsets,
 };
 
 #[cfg(test)]

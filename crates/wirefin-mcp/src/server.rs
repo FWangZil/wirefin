@@ -2039,6 +2039,7 @@ impl McpServer {
             trace_id,
             max_nodes,
             node_clock_offsets: (!clock_offsets.is_empty()).then_some(clock_offsets),
+            container_catalogs: None,
         };
         let graph = build_service_topology(&self.flows, &extra_txs, &options);
 

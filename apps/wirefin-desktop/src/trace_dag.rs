@@ -75,7 +75,6 @@ pub(crate) struct TracePatternGroup {
     pub path_services: Vec<String>,
     pub formats: Vec<TraceFormat>,
     pub inferred: bool,
-    pub avg_confidence: u8,
     pub has_nat_bridge: bool,
     pub error_traces: usize,
     pub total_retransmissions: u32,
@@ -120,17 +119,37 @@ fn short_proto_tag(proto: &str) -> &str {
     }
 }
 
-fn short_host_tag(node: &str) -> String {
+fn clean_host_addr(node: &str) -> &str {
     let trimmed = node.trim();
     let without_user = trimmed.rsplit('@').next().unwrap_or(trimmed);
-    if without_user.chars().filter(|&c| c == '.').count() == 3 {
-        without_user
-            .rsplit('.')
+    without_user.split(':').next().unwrap_or(without_user)
+}
+
+fn is_container_or_loopback_ip_str(s: &str) -> bool {
+    let host = s.split(':').next().unwrap_or(s);
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 10 && matches!(o[1], 88 | 244 | 253))
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+fn short_host_tag(node: &str) -> String {
+    let host = clean_host_addr(node);
+    if host.chars().filter(|&c| c == '.').count() == 3 {
+        host.rsplit('.')
             .next()
             .map(|last| format!(".{last}"))
-            .unwrap_or_else(|| without_user.to_string())
+            .unwrap_or_else(|| host.to_string())
     } else {
-        without_user.chars().take(10).collect()
+        host.chars().take(10).collect()
     }
 }
 
@@ -209,7 +228,25 @@ pub(crate) fn build_trace_dag(wf: &TraceWaterfall) -> TraceDag {
     let depth_shift = usize::from(root_caller_id.is_some());
 
     if let Some(ref caller_id) = root_caller_id {
-        let cap = wf.spans.first().and_then(|s| s.capture_node.clone());
+        // Never stamp the receiver's capture host onto a remote physical caller IP
+        // (e.g. `192.40.0.222` captured on `.232` must NOT display a `.232` host badge!).
+        let cap = wf
+            .spans
+            .first()
+            .and_then(|s| s.capture_node.as_deref())
+            .and_then(|cn| {
+                let cap_host = clean_host_addr(cn);
+                let caller_host = caller_id.split(':').next().unwrap_or(caller_id);
+                let caller_is_ip = caller_host.parse::<std::net::IpAddr>().is_ok();
+                if !caller_is_ip
+                    || caller_host == cap_host
+                    || is_container_or_loopback_ip_str(caller_host)
+                {
+                    Some(cn.to_string())
+                } else {
+                    None
+                }
+            });
         ensure_node(caller_id, 0, cap, true, &mut node_order, &mut node_map);
     }
 
@@ -231,7 +268,7 @@ pub(crate) fn build_trace_dag(wf: &TraceWaterfall) -> TraceDag {
             if span.severity == Severity::Error {
                 n.error_count += 1;
             }
-            n.total_ms = n.total_ms.max(span.duration_ms);
+            n.total_ms += span.duration_ms;
             n.span_indices.push(idx);
         }
 
@@ -271,7 +308,7 @@ pub(crate) fn build_trace_dag(wf: &TraceWaterfall) -> TraceDag {
                 && !sn.span_indices.contains(&idx)
             {
                 sn.call_count += 1;
-                sn.total_ms = sn.total_ms.max(span.duration_ms);
+                sn.total_ms += span.duration_ms;
                 sn.span_indices.push(idx);
             }
 
@@ -535,15 +572,6 @@ pub(crate) fn group_trace_summaries(traces: &[TraceSummary]) -> Vec<TracePattern
             .sum();
         let has_nat_bridge = indices.iter().any(|&i| traces[i].has_nat_bridge);
         let inferred = first.inferred;
-        let avg_confidence = if indices.is_empty() {
-            100
-        } else {
-            let sum: u64 = indices
-                .iter()
-                .map(|&i| traces[i].avg_confidence as u64)
-                .sum();
-            ((sum as f64) / (indices.len() as f64)).round() as u8
-        };
 
         let mut fmts: Vec<TraceFormat> = Vec::new();
         for &i in &indices {
@@ -561,7 +589,6 @@ pub(crate) fn group_trace_summaries(traces: &[TraceSummary]) -> Vec<TracePattern
             path_services: first.path_services.clone(),
             formats: fmts,
             inferred,
-            avg_confidence,
             has_nat_bridge,
             error_traces,
             total_retransmissions,
@@ -849,6 +876,8 @@ pub(crate) fn render_trace_dag_strip(
         );
     }
 
+    let is_zh = app.lang() == crate::i18n::UiLang::ZhCn;
+
     // Compact node cards laid out left-to-right.
     for (ni, node) in dag.nodes.iter().enumerate() {
         let is_sel = sel_node == Some(node.id.as_str());
@@ -861,26 +890,46 @@ pub(crate) fn render_trace_dag_strip(
             pal.primary
         };
         let nid = node.id.clone();
+        let dur_part = if node.call_count > 1 && is_zh {
+            format!("共 {:.1}ms", node.total_ms)
+        } else {
+            format!("{:.1}ms", node.total_ms)
+        };
         let sub_text = if node.error_count > 0 {
             format!(
-                "{}× · {} err · {:.1}ms",
-                node.call_count, node.error_count, node.total_ms
+                "{}× · {} {} · {}",
+                node.call_count,
+                node.error_count,
+                if is_zh { "错" } else { "err" },
+                dur_part
             )
         } else {
-            format!("{}× · {:.1}ms", node.call_count, node.total_ms)
+            format!("{}× · {}", node.call_count, dur_part)
         };
+        // Suppress host pill if the node label ALREADY names that host IP (e.g. `192.40.0.222:9200`),
+        // or if the trace is single-host. Only show it on named services/containers across hosts.
+        let distinct_host_info = node.capture_node.as_deref().and_then(|cn| {
+            let cap_host = clean_host_addr(cn);
+            let label_host = node.label.split(':').next().unwrap_or(&node.label);
+            if label_host == cap_host || node.label.contains(cap_host) {
+                None
+            } else {
+                Some((cn, cap_host))
+            }
+        });
         let host_pill = show_host_badges
-            .then(|| node.capture_node.as_deref())
+            .then_some(distinct_host_info)
             .flatten()
-            .map(|cn| {
+            .map(|(cn, _)| {
                 let (nfg, nbg, nbd) = node_badge_colors(node_color_index(cn), dark);
                 (short_host_tag(cn), nfg, nbg, nbd)
             });
-        let node_tip = match node.capture_node.as_deref() {
-            Some(cn) => format!(
-                "{}\n{} · {}",
+        let node_tip = match distinct_host_info {
+            Some((_, cap_host)) => format!(
+                "{}\n{}: {} · {}",
                 node.label,
-                cn.rsplit('@').next().unwrap_or(cn),
+                if is_zh { "宿主机" } else { "Host" },
+                cap_host,
                 sub_text
             ),
             None => format!("{}\n{}", node.label, sub_text),
@@ -923,7 +972,14 @@ pub(crate) fn render_trace_dag_strip(
                         cx.notify();
                     }),
                 )
-                .child(div().w(px(3.)).h_full().flex_shrink_0().bg(accent))
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .rounded_l(tokens::RADIUS_SM)
+                        .bg(accent),
+                )
                 .child(
                     v_flex()
                         .flex_1()
@@ -1183,6 +1239,16 @@ mod tests {
         assert_eq!(pg_edge.call_count, 2);
         assert_eq!(pg_edge.step_order, 2);
         assert!(pg_edge.has_error);
+        let pg_node = dag
+            .nodes
+            .iter()
+            .find(|n| n.id == "postgres")
+            .expect("postgres node");
+        assert!(
+            (pg_node.total_ms - 20.0).abs() < 0.01,
+            "node total_ms should sum spans (8 + 12 = 20ms), got {}",
+            pg_node.total_ms
+        );
         assert!(
             !pg_edge.is_dashed,
             "business-key span upgrades edge to solid"

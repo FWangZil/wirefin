@@ -38,6 +38,7 @@ use wirefin_ai::{
 };
 use wirefin_analyzer::{
     TraceSpanCorrelation, TraceSummary, TraceWaterfall, analyze_packets,
+    apply_container_catalogs_to_summaries, apply_container_catalogs_to_waterfall,
     build_trace_waterfall_with_clock_offsets, estimate_dual_vantage_clock_offsets,
     format_short_span_id, list_all_traces_with_clock_offsets, read_capture_with_secrets,
     tag_packets_with_node, write_pcapng,
@@ -51,16 +52,16 @@ use wirefin_capture::{
     RemoteEbpfConfig, RemoteEdgeProbeCapability, RemoteEdgeProbeConfig, RemotePacketSource,
     RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth, SshTargetConfig,
     check_capture_permission, default_interfaces, discover_local_ebpf_probe,
-    discover_local_edge_probe, install_remote_edge_probe, parse_remote_iface_list,
-    probe_remote_edge_support, probe_remote_host, start_remote_edge_probe_duplex_with_stage,
-    uninstall_remote_edge_probe,
+    discover_local_edge_probe, fetch_remote_container_catalog, install_remote_edge_probe,
+    parse_remote_iface_list, probe_remote_edge_support, probe_remote_host,
+    start_remote_edge_probe_duplex_with_stage, uninstall_remote_edge_probe,
 };
 use wirefin_core::{
     AppProto, AuditRecord, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId,
-    FocusRange, LayerLevel, LayerNode, LogLevel, PacketId, RawPacket, SelectionState, Severity,
-    SortOrder, StageId, TimeDisplayMode, app_log, app_log_path, audit_event, audit_log_path,
-    clear_audit_logs, init_default_logger, log_dir_path, read_recent_app_logs,
-    read_recent_audit_events,
+    FocusRange, HostContainerCatalog, LayerLevel, LayerNode, LogLevel, PacketId, RawPacket,
+    SelectionState, Severity, SortOrder, StageId, TimeDisplayMode, app_log, app_log_path,
+    audit_event, audit_log_path, clear_audit_logs, init_default_logger, log_dir_path,
+    read_recent_app_logs, read_recent_audit_events,
 };
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, McpClientKind, McpClientStatus,
@@ -1736,6 +1737,8 @@ pub(crate) struct WirefinApp {
     active_ebpf_key_count: usize,
     active_ebpf_status: Option<String>,
     capture_probe_events: Arc<Mutex<VecDeque<(String, ProbeClientEvent)>>>,
+    capture_container_catalogs: Arc<Mutex<VecDeque<HostContainerCatalog>>>,
+    pub(crate) container_catalogs: HashMap<String, HostContainerCatalog>,
     capture_probe_senders: Arc<Mutex<HashMap<String, ProbeCommandSender>>>,
     probe_flow_id_map: HashMap<(String, u64), FlowId>,
     probe_reverse_map: HashMap<FlowId, (String, u64)>,
@@ -2585,6 +2588,8 @@ impl WirefinApp {
             active_ebpf_key_count: 0,
             active_ebpf_status: None,
             capture_probe_events: Arc::new(Mutex::new(VecDeque::new())),
+            capture_container_catalogs: Arc::new(Mutex::new(VecDeque::new())),
+            container_catalogs: HashMap::new(),
             capture_probe_senders: Arc::new(Mutex::new(HashMap::new())),
             probe_flow_id_map: HashMap::new(),
             probe_reverse_map: HashMap::new(),
@@ -2956,13 +2961,18 @@ impl WirefinApp {
             if !hit {
                 let extra = extra_txs.get_or_insert_with(|| self.decrypted_txs_for_traces());
                 let offsets = cal_clocks.then(|| self.effective_node_clock_offsets());
-                let wf = build_trace_waterfall_with_clock_offsets(
+                let mut wf = build_trace_waterfall_with_clock_offsets(
                     &self.flows,
                     &tid,
                     extra,
                     show_inf,
                     offsets.as_ref().filter(|m| !m.is_empty()),
                 );
+                if let Some(ref mut w) = wf
+                    && !self.container_catalogs.is_empty()
+                {
+                    apply_container_catalogs_to_waterfall(w, &self.container_catalogs);
+                }
                 self.cached_trace_waterfall =
                     Some((epoch, flow_count, pkt_count, tid, show_inf, cal_clocks, wf));
             }
@@ -2984,11 +2994,14 @@ impl WirefinApp {
             if !hit {
                 let extra = extra_txs.get_or_insert_with(|| self.decrypted_txs_for_traces());
                 let offsets = cal_clocks.then(|| self.effective_node_clock_offsets());
-                let traces = list_all_traces_with_clock_offsets(
+                let mut traces = list_all_traces_with_clock_offsets(
                     &self.flows,
                     extra,
                     offsets.as_ref().filter(|m| !m.is_empty()),
                 );
+                if !self.container_catalogs.is_empty() {
+                    apply_container_catalogs_to_summaries(&mut traces, &self.container_catalogs);
+                }
                 self.cached_trace_list = Some((epoch, flow_count, pkt_count, cal_clocks, traces));
             }
         }
@@ -7195,6 +7208,23 @@ impl WirefinApp {
         }
     }
 
+    fn spawn_remote_container_catalog_fetch(
+        node_label: String,
+        target: SshTargetConfig,
+        auth: SshRuntimeAuth,
+        queue: Arc<Mutex<VecDeque<HostContainerCatalog>>>,
+    ) {
+        std::thread::spawn(move || {
+            let transport = OpenSshCliTransport::new();
+            let catalog = fetch_remote_container_catalog(&transport, &target, &auth, &node_label);
+            if !catalog.is_empty()
+                && let Ok(mut q) = queue.lock()
+            {
+                q.push_back(catalog);
+            }
+        });
+    }
+
     fn spawn_remote_probe_worker(
         label: String,
         cfg: RemoteCaptureConfig,
@@ -7778,6 +7808,12 @@ impl WirefinApp {
                 .and_then(|p| p.capture_tool.as_deref())
                 .is_some_and(|tool| tool.contains("dumpcap"));
             channel_names.push(node_label.clone());
+            Self::spawn_remote_container_catalog_fetch(
+                node_label.clone(),
+                cfg.target.clone(),
+                worker_auth.clone(),
+                Arc::clone(&self.capture_container_catalogs),
+            );
             if slot.probe_enabled {
                 let probe_cfg = RemoteEdgeProbeConfig {
                     enabled: true,
@@ -7928,6 +7964,12 @@ impl WirefinApp {
         };
         self.capture_stop.store(false, Ordering::Relaxed);
         let new_worker = if let Some((cfg, auth, prefer_dumpcap)) = re_remote {
+            Self::spawn_remote_container_catalog_fetch(
+                worker_label.clone(),
+                cfg.target.clone(),
+                auth.clone(),
+                Arc::clone(&self.capture_container_catalogs),
+            );
             if let Some(probe_cfg) = re_probe {
                 Some(Self::spawn_remote_probe_worker(
                     worker_label.clone(),
@@ -8126,6 +8168,12 @@ impl WirefinApp {
         }
         self.live_node_workers.clear();
         self.clear_probe_session_state();
+        Self::spawn_remote_container_catalog_fetch(
+            label.clone(),
+            cfg.target.clone(),
+            auth.clone(),
+            Arc::clone(&self.capture_container_catalogs),
+        );
         if let Ok(mut kl) = self.capture_keylogs.lock() {
             kl.clear();
         }
@@ -8520,28 +8568,77 @@ impl WirefinApp {
     }
 
     fn drain_live_probe_events(&mut self) -> bool {
+        let mut changed = false;
+        let mut catalog_updated = false;
+        let pending_catalogs: Vec<HostContainerCatalog> = self
+            .capture_container_catalogs
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for cat in pending_catalogs {
+            if !cat.is_empty() {
+                app_log(
+                    LogLevel::Info,
+                    "docker.catalog",
+                    &format!(
+                        "Discovered Docker container catalog: {} container IPs, {} published ports",
+                        cat.ip_to_container.len(),
+                        cat.host_port_to_container.len()
+                    ),
+                    &[("node", &cat.capture_node)],
+                );
+                self.container_catalogs
+                    .entry(cat.capture_node.clone())
+                    .or_insert_with(|| HostContainerCatalog {
+                        capture_node: cat.capture_node.clone(),
+                        ..HostContainerCatalog::default()
+                    })
+                    .merge_from(cat);
+                catalog_updated = true;
+                changed = true;
+            }
+        }
+
         let events: Vec<(String, ProbeClientEvent)> = self
             .capture_probe_events
             .lock()
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default();
         if events.is_empty() {
-            return false;
+            if catalog_updated {
+                self.invalidate_deep_flow_cache();
+            }
+            return changed;
         }
-        let mut changed = false;
         let mut flow_list_dirty = false;
         for (node, evt) in events {
             match evt {
                 ProbeClientEvent::Hello(hello) => {
+                    if !hello.container_ips.is_empty() || !hello.host_port_containers.is_empty() {
+                        let cat = HostContainerCatalog {
+                            capture_node: node.clone(),
+                            ip_to_container: hello.container_ips.clone(),
+                            host_port_to_container: hello.host_port_containers.clone(),
+                        };
+                        self.container_catalogs
+                            .entry(node.clone())
+                            .or_insert_with(|| HostContainerCatalog {
+                                capture_node: node.clone(),
+                                ..HostContainerCatalog::default()
+                            })
+                            .merge_from(cat);
+                        catalog_updated = true;
+                    }
                     app_log(
                         LogLevel::Info,
                         "probe.hello",
                         &format!(
-                            "Edge probe connected: mode={:?} ring={}MB max_flows={} oom_adj={}",
+                            "Edge probe connected: mode={:?} ring={}MB max_flows={} oom_adj={} containers={}",
                             hello.effective_mode,
                             hello.ring_cap_bytes / (1024 * 1024),
                             hello.max_flows,
-                            hello.oom_adj_applied
+                            hello.oom_adj_applied,
+                            hello.container_ips.len()
                         ),
                         &[("node", &node)],
                     );
@@ -8687,6 +8784,9 @@ impl WirefinApp {
                 )
             };
         }
+        if catalog_updated && !flow_list_dirty {
+            self.invalidate_deep_flow_cache();
+        }
         changed
     }
 
@@ -8694,6 +8794,10 @@ impl WirefinApp {
         if let Ok(mut q) = self.capture_probe_events.lock() {
             q.clear();
         }
+        if let Ok(mut q) = self.capture_container_catalogs.lock() {
+            q.clear();
+        }
+        self.container_catalogs.clear();
         if let Ok(mut m) = self.capture_probe_senders.lock() {
             for (_, s) in m.drain() {
                 s.stop();
@@ -29049,15 +29153,19 @@ impl WirefinApp {
         let is_zh = self.lang() == crate::i18n::UiLang::ZhCn;
 
         // Clean human-readable APM summary bar for the active Trace waterfall
-        // (leads with business entrypoint, hops, and duration; hides raw IDs & `0 err` noise).
+        // (leads with business entrypoint without query/token clutter, hops, and duration;
+        // hides raw IDs, confidence percentages, and `0 err` noise).
         let wf_summary_bar: Option<Div> = active_wf.map(|wf| {
             let root_op = wf.spans.first().map(|s| s.operation.as_str()).unwrap_or("");
             let root_tgt = wf.spans.first().map(|s| s.target.as_str()).unwrap_or("");
-            let entry_title = if root_op.is_empty() && root_tgt.is_empty() {
+            let clean_tgt = root_tgt.split('?').next().unwrap_or(root_tgt).trim();
+            let entry_title = if root_op.is_empty() && clean_tgt.is_empty() {
                 wf.trace_id.clone()
             } else {
-                format!("{root_op} {root_tgt}").trim().to_string()
+                format!("{root_op} {clean_tgt}").trim().to_string()
             };
+            let full_entry_tip = (root_tgt != clean_tgt && !root_tgt.is_empty())
+                .then(|| format!("{root_op} {root_tgt}").trim().to_string());
             let hops_lbl = self
                 .t("trace.unit.hops")
                 .replace("{n}", &wf.total_spans.to_string());
@@ -29068,22 +29176,13 @@ impl WirefinApp {
                 .collect::<Vec<_>>()
                 .join("/");
             let src_chip_lbl = if wf.inferred_root {
-                self.t("trace.source.auto_pct")
-                    .replace("{p}", &wf.avg_confidence.to_string())
+                self.t("trace.source.auto").to_string()
             } else {
                 fmts_lbl.clone()
             };
             let tech_tip = format!(
-                "Trace ID: {}\n{} · {} flows · {} spans{}",
-                wf.trace_id,
-                fmts_lbl,
-                wf.total_flows,
-                wf.total_spans,
-                if wf.inferred_root {
-                    format!(" · ~{}%", wf.avg_confidence)
-                } else {
-                    String::new()
-                }
+                "Trace ID: {}\n{} · {} flows · {} spans",
+                wf.trace_id, fmts_lbl, wf.total_flows, wf.total_spans
             );
             let tid_copy = wf.trace_id.clone();
             let copy_tip = self.t("trace.copy_id");
@@ -29113,6 +29212,7 @@ impl WirefinApp {
                         .items_center()
                         .child(
                             div()
+                                .id("trace-wf-entry-title")
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
@@ -29120,6 +29220,11 @@ impl WirefinApp {
                                 .text_size(tokens::FONT_COMPACT)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pal.fg)
+                                .when_some(full_entry_tip, |el, tip| {
+                                    el.tooltip(move |window, cx| {
+                                        wf_help_tooltip(tip.clone(), pal, window, cx)
+                                    })
+                                })
                                 .child(SharedString::from(entry_title)),
                         ),
                 )
@@ -29323,6 +29428,7 @@ impl WirefinApp {
                 .len();
             let show_span_host = is_multi_node && trace_host_count >= 2;
 
+            let inferred_badge_lbl = self.t("trace.inferred_badge");
             let inferred_tip_lbl = self.t("trace.inferred_tip");
             let inferred_key_badge_lbl = self.t("trace.inferred_key_badge");
             let inferred_key_tip_lbl = self.t("trace.inferred_key_tip");
@@ -29451,8 +29557,9 @@ impl WirefinApp {
                         }
                     }
                 };
-                // Keep row provenance ultra-quiet: omit root/NAT/dual-vantage badges (keep details
-                // in hover tooltip) and show only a compact `~82%` or `~键` pill for heuristic hops.
+                // Keep row provenance ultra-quiet: omit root/NAT/dual-vantage badges and never
+                // display bare confidence percentages (easily misread as latency %); show only
+                // plain-language `推测` / `~键` with full provenance in the hover tooltip.
                 let corr_badge_spec: Option<(String, String, Hsla, Hsla, Hsla)> = if is_biz_key {
                     let tip = match span.correlation_reason.as_deref() {
                         Some(r) => format!("{inferred_key_tip_lbl}\n{r}"),
@@ -29466,12 +29573,17 @@ impl WirefinApp {
                         pal.green_bd,
                     ))
                 } else if is_inferred && !is_nat_bridged && !is_dual_vantage {
-                    let label = format!("~{}%", span.confidence);
                     let tip = match span.correlation_reason.as_deref() {
                         Some(r) => format!("{inferred_tip_lbl}\n{r}"),
                         None => inferred_tip_lbl.to_string(),
                     };
-                    Some((label, tip, pal.muted, pal.shell, pal.border))
+                    Some((
+                        inferred_badge_lbl.to_string(),
+                        tip,
+                        pal.muted,
+                        pal.shell,
+                        pal.border,
+                    ))
                 } else {
                     None
                 };
@@ -29675,7 +29787,27 @@ impl WirefinApp {
                                                 } else {
                                                     pal.fg
                                                 })
-                                                .child(SharedString::from(span.target.clone())),
+                                                .child(SharedString::from({
+                                                    let raw_t = span.target.as_str();
+                                                    let has_sensitive_or_long_q = raw_t
+                                                        .split_once('?')
+                                                        .is_some_and(|(_, q)| {
+                                                            q.len() > 28
+                                                                || q.to_ascii_lowercase()
+                                                                    .contains("token=")
+                                                                || q.to_ascii_lowercase()
+                                                                    .contains("secret=")
+                                                        });
+                                                    if has_sensitive_or_long_q {
+                                                        raw_t
+                                                            .split('?')
+                                                            .next()
+                                                            .unwrap_or(raw_t)
+                                                            .to_string()
+                                                    } else {
+                                                        span.target.clone()
+                                                    }
+                                                })),
                                         )
                                         .when_some(
                                             corr_badge_spec,
@@ -29830,8 +29962,7 @@ impl WirefinApp {
                 let single_tid =
                     (count == 1).then(|| all_traces[grp.member_indices[0]].trace_id.clone());
                 let src_meta = if grp.inferred {
-                    self.t("trace.source.auto_pct")
-                        .replace("{p}", &grp.avg_confidence.to_string())
+                    self.t("trace.source.auto").to_string()
                 } else {
                     grp.formats
                         .iter()
@@ -30216,8 +30347,7 @@ impl WirefinApp {
             for (idx, summary) in all_traces.iter().take(200).enumerate() {
                 let tid_click = summary.trace_id.clone();
                 let src_meta = if summary.inferred {
-                    self.t("trace.source.auto_pct")
-                        .replace("{p}", &summary.avg_confidence.to_string())
+                    self.t("trace.source.auto").to_string()
                 } else {
                     summary
                         .formats
@@ -30226,6 +30356,12 @@ impl WirefinApp {
                         .collect::<Vec<_>>()
                         .join("/")
                 };
+                let clean_root_target = summary
+                    .root_target
+                    .split('?')
+                    .next()
+                    .unwrap_or(&summary.root_target)
+                    .to_string();
                 let is_auto_trace = summary.inferred;
                 let protos_str = if summary.path_services.is_empty() {
                     summary.protocols.join(" · ")
@@ -30320,9 +30456,7 @@ impl WirefinApp {
                                                 .text_size(tokens::FONT_COMPACT)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.fg)
-                                                .child(SharedString::from(
-                                                    summary.root_target.clone(),
-                                                )),
+                                                .child(SharedString::from(clean_root_target)),
                                         )
                                         .when(summary.nodes.len() >= 2, |row| {
                                             row.child(pill_badge(

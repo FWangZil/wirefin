@@ -19,7 +19,8 @@ pub use flow::{
 };
 pub use model::{
     ByteRange, ByteSource, CaptureNodeMeta, DecodedPacket, Direction, FieldSpan, FlowId, HexHit,
-    LayerLevel, LayerNode, LinkType, PacketId, ProcessInfo, RawPacket, StageId,
+    HostContainerCatalog, LayerLevel, LayerNode, LinkType, PacketId, ProcessInfo, RawPacket,
+    StageId,
 };
 pub use store::{
     DEFAULT_PACKET_CAPACITY, FlowFilter, FocusRange, PacketStore, SelectionState, SortOrder,

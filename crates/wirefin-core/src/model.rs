@@ -1,5 +1,6 @@
 //! Core domain types for packets, protocol layers, and byte-offset spans.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -291,5 +292,31 @@ impl DecodedPacket {
             }
         }
         None
+    }
+}
+
+/// Host-scoped Docker/container IP and published host-port mappings discovered from a capture host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostContainerCatalog {
+    /// Capture node label (e.g. `root@192.40.0.232`).
+    pub capture_node: String,
+    /// Container bridge/overlay IP address -> container name (e.g. `172.27.0.3` -> `nacos`).
+    pub ip_to_container: HashMap<String, String>,
+    /// Published host port -> `(container_name, container_port)` (e.g. `9848` -> `("nacos", 9848)`).
+    pub host_port_to_container: HashMap<u16, (String, u16)>,
+}
+
+impl HostContainerCatalog {
+    pub fn is_empty(&self) -> bool {
+        self.ip_to_container.is_empty() && self.host_port_to_container.is_empty()
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        if self.capture_node.is_empty() {
+            self.capture_node = other.capture_node;
+        }
+        self.ip_to_container.extend(other.ip_to_container);
+        self.host_port_to_container
+            .extend(other.host_port_to_container);
     }
 }

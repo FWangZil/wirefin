@@ -65,6 +65,8 @@ pub struct HostContextCollector {
     port_cache: HashMap<(TransportProto, u16), FlowProcessContext>,
     container_id_cache: HashMap<String, String>,
     pid_container_cache: HashMap<u32, Option<String>>,
+    container_ips: HashMap<String, String>,
+    host_port_containers: HashMap<u16, (String, u16)>,
     nat_entries: HashMap<(TransportProto, Endpoint, Endpoint), String>,
     last_proc_scan: Option<Instant>,
     last_conntrack_scan: Option<Instant>,
@@ -94,6 +96,11 @@ impl HostContextCollector {
             (ContextBackendKind::None, None)
         };
 
+        #[cfg(target_os = "linux")]
+        let (container_ips, host_port_containers) = scan_docker_container_catalog();
+        #[cfg(not(target_os = "linux"))]
+        let (container_ips, host_port_containers) = (HashMap::new(), HashMap::new());
+
         Self {
             backend,
             ebpf,
@@ -101,6 +108,8 @@ impl HostContextCollector {
             port_cache: HashMap::new(),
             container_id_cache: HashMap::new(),
             pid_container_cache: HashMap::new(),
+            container_ips,
+            host_port_containers,
             nat_entries: HashMap::new(),
             last_proc_scan: None,
             last_conntrack_scan: None,
@@ -110,6 +119,16 @@ impl HostContextCollector {
     /// Returns the active context collection backend.
     pub fn backend(&self) -> ContextBackendKind {
         self.backend
+    }
+
+    /// Returns discovered local Docker container IP -> container name mappings.
+    pub fn container_ips(&self) -> &HashMap<String, String> {
+        &self.container_ips
+    }
+
+    /// Returns discovered published host port -> `(container_name, container_port)` mappings.
+    pub fn host_port_containers(&self) -> &HashMap<u16, (String, u16)> {
+        &self.host_port_containers
     }
 
     /// Looks up process, container, and NAT context for `key`.
@@ -159,20 +178,45 @@ impl HostContextCollector {
             }
         }
 
+        let fallback_container = self
+            .container_ips
+            .get(&key.server.ip.to_string())
+            .or_else(|| self.container_ips.get(&key.client.ip.to_string()))
+            .or_else(|| {
+                self.host_port_containers
+                    .get(&key.server.port)
+                    .map(|(name, _)| name)
+            })
+            .cloned();
+
         match (ctx, nat_peer) {
             (Some(mut c), Some(nat)) => {
+                if c.container_name.is_none() {
+                    c.container_name = fallback_container;
+                }
                 c.nat_peer_endpoint = Some(nat);
                 Some(c)
             }
-            (Some(c), None) => Some(c),
+            (Some(mut c), None) => {
+                if c.container_name.is_none() {
+                    c.container_name = fallback_container;
+                }
+                Some(c)
+            }
             (None, Some(nat)) => Some(FlowProcessContext {
                 pid: 0,
                 tid: None,
                 process_name: String::new(),
-                container_name: None,
+                container_name: fallback_container,
                 nat_peer_endpoint: Some(nat),
             }),
-            (None, None) => None,
+            (None, None) => fallback_container.map(|cname| FlowProcessContext {
+                pid: 0,
+                tid: None,
+                process_name: String::new(),
+                container_name: Some(cname),
+                nat_peer_endpoint: None,
+            }),
         }
     }
 
@@ -578,6 +622,105 @@ pub fn parse_nf_conntrack_line(line: &str) -> Option<ConntrackNatEntry> {
     })
 }
 
+/// Extracts container name, active bridge/overlay IPs, and published `(host_port, container_port)`
+/// bindings from a Docker `config.v2.json` file. Returns `None` for non-running containers.
+pub fn parse_docker_config_v2_catalog(
+    json: &str,
+) -> Option<(String, Vec<String>, Vec<(u16, u16)>)> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let running = val
+        .get("State")
+        .and_then(|s| s.get("Running"))
+        .and_then(|r| r.as_bool())
+        .unwrap_or(true);
+    if !running {
+        return None;
+    }
+    let raw_name = val.get("Name")?.as_str()?.trim().trim_start_matches('/');
+    if raw_name.is_empty() {
+        return None;
+    }
+    let name = raw_name.to_string();
+    let mut ips: Vec<String> = Vec::new();
+    let mut port_bindings: Vec<(u16, u16)> = Vec::new();
+
+    if let Some(ns) = val.get("NetworkSettings") {
+        if let Some(nets) = ns.get("Networks").and_then(|n| n.as_object()) {
+            for net in nets.values() {
+                if let Some(ip) = net.get("IPAddress").and_then(|v| v.as_str()) {
+                    let ip = ip.trim();
+                    if !ip.is_empty() && !ips.iter().any(|x| x == ip) {
+                        ips.push(ip.to_string());
+                    }
+                }
+                if let Some(ip6) = net.get("GlobalIPv6Address").and_then(|v| v.as_str()) {
+                    let ip6 = ip6.trim();
+                    if !ip6.is_empty() && !ips.iter().any(|x| x == ip6) {
+                        ips.push(ip6.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(ports) = ns.get("Ports").and_then(|p| p.as_object()) {
+            for (cport_key, host_list) in ports {
+                let cport: u16 = cport_key
+                    .split('/')
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(0);
+                if cport == 0 {
+                    continue;
+                }
+                if let Some(arr) = host_list.as_array() {
+                    for binding in arr {
+                        if let Some(hport) = binding
+                            .get("HostPort")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.trim().parse::<u16>().ok())
+                            && hport > 0
+                        {
+                            port_bindings.push((hport, cport));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ips.is_empty() && port_bindings.is_empty() {
+        return None;
+    }
+    Some((name, ips, port_bindings))
+}
+
+/// Scans `/var/lib/docker/containers/*/config.v2.json` directly (zero subprocesses) to build
+/// host-local `ip -> container_name` and `host_port -> (container_name, container_port)` tables.
+#[cfg(target_os = "linux")]
+pub fn scan_docker_container_catalog() -> (HashMap<String, String>, HashMap<u16, (String, u16)>) {
+    let mut ip_map = HashMap::new();
+    let mut port_map = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/var/lib/docker/containers") else {
+        return (ip_map, port_map);
+    };
+    for entry in entries.flatten().take(512) {
+        let cfg_path = entry.path().join("config.v2.json");
+        let Ok(json) = std::fs::read_to_string(cfg_path) else {
+            continue;
+        };
+        if let Some((name, ips, ports)) = parse_docker_config_v2_catalog(&json) {
+            for ip in ips {
+                ip_map.entry(ip).or_insert_with(|| name.clone());
+            }
+            for (hport, cport) in ports {
+                port_map
+                    .entry(hport)
+                    .or_insert_with(|| (name.clone(), cport));
+            }
+        }
+    }
+    (ip_map, port_map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,6 +796,35 @@ mod tests {
         );
         assert_eq!(extract_docker_container_name_from_config("{}"), None);
         assert_eq!(extract_docker_container_name_from_config("not json"), None);
+    }
+
+    #[test]
+    fn parse_docker_config_v2_catalog_extracts_ips_and_ports() {
+        let running = r#"{
+            "Name": "/nacos-server",
+            "State": { "Running": true },
+            "NetworkSettings": {
+                "Networks": {
+                    "ops_net": { "IPAddress": "172.27.0.3" }
+                },
+                "Ports": {
+                    "8848/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8848"}],
+                    "9848/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9848"}]
+                }
+            }
+        }"#;
+        let (name, ips, ports) = parse_docker_config_v2_catalog(running).expect("running");
+        assert_eq!(name, "nacos-server");
+        assert_eq!(ips, vec!["172.27.0.3"]);
+        assert!(ports.contains(&(8848, 8848)));
+        assert!(ports.contains(&(9848, 9848)));
+
+        let stopped = r#"{
+            "Name": "/old-nacos",
+            "State": { "Running": false },
+            "NetworkSettings": { "Networks": { "ops_net": { "IPAddress": "172.27.0.3" } } }
+        }"#;
+        assert!(parse_docker_config_v2_catalog(stopped).is_none());
     }
 
     #[test]

@@ -995,6 +995,8 @@ impl WirefinApp {
             trace_id,
             max_nodes: self.topology_state.max_nodes,
             node_clock_offsets: (!offsets.is_empty()).then_some(offsets),
+            container_catalogs: (!self.container_catalogs.is_empty())
+                .then(|| self.container_catalogs.clone()),
         };
         let graph = build_service_topology(&input_flows, &extra_txs, &opts);
         if self.topology_state.needs_fit {
@@ -1105,7 +1107,13 @@ impl WirefinApp {
         if let Some((_, _, _, _, list)) = self.cached_trace_list.as_ref()
             && let Some(sum) = list.iter().find(|t| t.trace_id == tid)
         {
-            let ep = format!("{} {}", sum.root_operation, sum.root_target);
+            let clean_tgt = sum
+                .root_target
+                .split('?')
+                .next()
+                .unwrap_or(&sum.root_target)
+                .trim();
+            let ep = format!("{} {}", sum.root_operation, clean_tgt);
             let trimmed = ep.trim();
             if !trimmed.is_empty() {
                 return if trimmed.chars().count() > 42 {
@@ -2976,161 +2984,186 @@ impl WirefinApp {
                 None
             };
 
-            card =
-                card.when_some(breadcrumb_bar, |c, bar| c.child(bar))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .items_stretch()
-                            .overflow_hidden()
-                            .child(canvas_layer)
-                            .when_some(detail_drawer, |row, drawer| row.child(drawer)),
-                    )
-                    .child(
-                        modal_footer_bar(pal)
-                            .child(
-                                h_flex()
-                                    .gap(tokens::SPACE_2)
-                                    .items_center()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .text_color(pal.muted)
-                                            .truncate()
-                                            .child(SharedString::from(footer_summary)),
-                                    )
-                                    .when(collapsed_count > 0, |row| {
-                                        let expand_lbl = self
-                                            .t("topo.btn.expand_folded")
-                                            .replace("{n}", &collapsed_count.to_string());
-                                        row.child(
-                                            h_flex()
-                                                .id("topo-expand-folded")
-                                                .h(px(22.))
-                                                .px(tokens::SPACE_2)
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .items_center()
-                                                .rounded(tokens::RADIUS_SM)
-                                                .border_1()
-                                                .border_color(pal.border)
-                                                .bg(pal.surface)
-                                                .cursor_pointer()
-                                                .text_size(tokens::FONT_MICRO)
-                                                .text_color(pal.primary)
-                                                .hover(|s| {
-                                                    s.bg(pal.primary_bg)
-                                                        .border_color(pal.primary_bd)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.max_nodes =
-                                                        if this.topology_state.max_nodes < 48 {
-                                                            48
-                                                        } else {
-                                                            200
-                                                        };
-                                                    this.topology_state.reset_viewport();
-                                                    cx.notify();
-                                                }))
-                                                .child(SharedString::from(expand_lbl)),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(tokens::SPACE_2)
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    // Multi-select scope & capture-node dropdown (`拉选框`)
-                                    .child(
-                                        action_btn_secondary(
-                                            "topo-scope-dropdown-btn",
-                                            scope_btn_label,
-                                            false,
-                                            pal,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.topology_state.scope_menu_open =
-                                                    !this.topology_state.scope_menu_open;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
+            card = card
+                .when_some(breadcrumb_bar, |c, bar| c.child(bar))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .items_stretch()
+                        .overflow_hidden()
+                        .child(canvas_layer)
+                        .when_some(detail_drawer, |row, drawer| row.child(drawer)),
+                )
+                .child(
+                    modal_footer_bar(pal)
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.muted)
+                                        .truncate()
+                                        .child(SharedString::from(footer_summary)),
+                                )
+                                .when(collapsed_count > 0, |row| {
+                                    let expand_lbl = self
+                                        .t("topo.btn.expand_folded")
+                                        .replace("{n}", &collapsed_count.to_string());
+                                    let hidden_tip = graph.and_then(|g| {
+                                        if g.collapsed_members.is_empty() {
+                                            return None;
+                                        }
+                                        let preview: Vec<String> = g
+                                            .collapsed_members
+                                            .iter()
+                                            .take(10)
+                                            .map(|m| {
+                                                format!(
+                                                    "• {} ({} req · {})",
+                                                    m.label,
+                                                    m.requests,
+                                                    format_bytes(m.total_bytes)
+                                                )
+                                            })
+                                            .collect();
+                                        Some(preview.join("\n"))
+                                    });
+                                    row.child(
                                         h_flex()
-                                            .gap(tokens::SPACE_0_5)
+                                            .id("topo-expand-folded")
+                                            .h(px(22.))
+                                            .px(tokens::SPACE_2)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .items_center()
-                                            .child(
-                                                action_btn_ghost("topo-zoom-out", "−", pal)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.topology_state.zoom =
-                                                            (this.topology_state.zoom - 0.15)
-                                                                .clamp(ZOOM_MIN, ZOOM_MAX);
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(40.))
-                                                    .text_center()
-                                                    .font_family(mono.clone())
-                                                    .text_size(tokens::FONT_MICRO)
-                                                    .text_color(pal.muted)
-                                                    .child(SharedString::from(zoom_pct)),
-                                            )
-                                            .child(
-                                                action_btn_ghost("topo-zoom-in", "+", pal)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.topology_state.zoom =
-                                                            (this.topology_state.zoom + 0.15)
-                                                                .clamp(ZOOM_MIN, ZOOM_MAX);
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    // Adaptive bordered Reset button hugging its text cleanly
-                                    .child(
-                                        action_btn_secondary(
-                                            "topo-reset-view",
-                                            self.t("topo.btn.reset"),
-                                            false,
-                                            pal,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.topology_state.max_nodes = 24;
+                                            .rounded(tokens::RADIUS_SM)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .bg(pal.surface)
+                                            .cursor_pointer()
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.primary)
+                                            .hover(|s| {
+                                                s.bg(pal.primary_bg).border_color(pal.primary_bd)
+                                            })
+                                            .when_some(hidden_tip, |el, tip| {
+                                                el.tooltip(move |window, cx| {
+                                                    wf_help_tooltip(tip.clone(), pal, window, cx)
+                                                })
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.topology_state.max_nodes =
+                                                    if this.topology_state.max_nodes < 48 {
+                                                        48
+                                                    } else {
+                                                        200
+                                                    };
                                                 this.topology_state.reset_viewport();
                                                 cx.notify();
-                                            }),
-                                        ),
+                                            }))
+                                            .child(SharedString::from(expand_lbl)),
                                     )
-                                    .child(
-                                        action_btn_secondary(
-                                            "topo-copy-mermaid",
-                                            self.t("topo.btn.copy_mermaid"),
-                                            mermaid_text.is_empty(),
-                                            pal,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _window, cx| {
-                                                if !mermaid_text.is_empty() {
-                                                    copy_text_to_clipboard(&mermaid_text, cx);
-                                                    this.update_status = crate::i18n::tr(
-                                                        "已复制拓扑 Mermaid 源码到剪贴板",
-                                                    )
-                                                    .to_string();
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .flex_shrink_0()
+                                // Multi-select scope & capture-node dropdown (`拉选框`)
+                                .child(
+                                    action_btn_secondary(
+                                        "topo-scope-dropdown-btn",
+                                        scope_btn_label,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.topology_state.scope_menu_open =
+                                                !this.topology_state.scope_menu_open;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(tokens::SPACE_0_5)
+                                        .items_center()
+                                        .child(
+                                            action_btn_ghost("topo-zoom-out", "−", pal).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.zoom =
+                                                        (this.topology_state.zoom - 0.15)
+                                                            .clamp(ZOOM_MIN, ZOOM_MAX);
                                                     cx.notify();
-                                                }
-                                            }),
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(40.))
+                                                .text_center()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(zoom_pct)),
+                                        )
+                                        .child(
+                                            action_btn_ghost("topo-zoom-in", "+", pal).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.zoom =
+                                                        (this.topology_state.zoom + 0.15)
+                                                            .clamp(ZOOM_MIN, ZOOM_MAX);
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         ),
-                                    ),
-                            ),
-                    );
+                                )
+                                // Adaptive bordered Reset button hugging its text cleanly
+                                .child(
+                                    action_btn_secondary(
+                                        "topo-reset-view",
+                                        self.t("topo.btn.reset"),
+                                        false,
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.topology_state.max_nodes = 24;
+                                            this.topology_state.reset_viewport();
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    action_btn_secondary(
+                                        "topo-copy-mermaid",
+                                        self.t("topo.btn.copy_mermaid"),
+                                        mermaid_text.is_empty(),
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _window, cx| {
+                                            if !mermaid_text.is_empty() {
+                                                copy_text_to_clipboard(&mermaid_text, cx);
+                                                this.update_status = crate::i18n::tr(
+                                                    "已复制拓扑 Mermaid 源码到剪贴板",
+                                                )
+                                                .to_string();
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
         }
 
         // 8-direction invisible resize handles (corner grip icon removed per UX request)
@@ -3965,7 +3998,8 @@ impl WirefinApp {
             for (ti, tr) in related_traces.iter().enumerate() {
                 let tid = tr.trace_id.clone();
                 let has_err = tr.error_spans > 0;
-                let entry_lbl = format!("{} {}", tr.root_operation, tr.root_target);
+                let clean_tgt = tr.root_target.split('?').next().unwrap_or(&tr.root_target);
+                let entry_lbl = format!("{} {clean_tgt}", tr.root_operation);
                 tlist = tlist.child(
                     h_flex()
                         .id(("topo-edge-trace-item", ti))
@@ -4388,7 +4422,8 @@ impl WirefinApp {
             for (ti, tr) in related_traces.iter().enumerate() {
                 let tid = tr.trace_id.clone();
                 let has_err = tr.error_spans > 0;
-                let entry_lbl = format!("{} {}", tr.root_operation, tr.root_target);
+                let clean_tgt = tr.root_target.split('?').next().unwrap_or(&tr.root_target);
+                let entry_lbl = format!("{} {clean_tgt}", tr.root_operation);
                 tlist = tlist.child(
                     h_flex()
                         .id(("topo-node-trace-item", ti))

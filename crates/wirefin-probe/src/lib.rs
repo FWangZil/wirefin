@@ -67,6 +67,8 @@ mod tests {
             pid: 1234,
             oom_adj_applied: false,
             context_backend: "procfs".to_string(),
+            container_ips: std::collections::HashMap::new(),
+            host_port_containers: std::collections::HashMap::new(),
         };
         let payload = serde_json::to_vec(&hello).unwrap();
         let written = write_frame(&mut buf, FRAME_HELLO, &payload).unwrap();

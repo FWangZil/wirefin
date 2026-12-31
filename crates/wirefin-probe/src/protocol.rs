@@ -1,5 +1,6 @@
 //! WFP1 wire framing and serialization types for `wirefin-probe`.
 
+use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 
 use flate2::Compression;
@@ -81,6 +82,10 @@ pub struct ProbeHello {
     pub oom_adj_applied: bool,
     #[serde(default)]
     pub context_backend: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub container_ips: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub host_port_containers: HashMap<u16, (String, u16)>,
 }
 
 /// Periodic telemetry counters reported via [`FRAME_STATS`].

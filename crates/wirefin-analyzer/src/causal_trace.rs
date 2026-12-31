@@ -32,7 +32,7 @@ const KAFKA_WINDOW_FALLBACK_NS: u64 = 500_000_000;
 const WINDOW_PRE_SLACK_NS: u64 = 2_000_000;
 const DNS_WINDOW_PRE_SLACK_NS: u64 = 10_000_000;
 const WINDOW_POST_SLACK_NS: u64 = 5_000_000;
-const DUAL_VANTAGE_WINDOW_NS: u64 = 20_000_000;
+const DUAL_VANTAGE_WINDOW_NS: u64 = 50_000_000;
 const NAT_LOCAL_WINDOW_NS: u64 = 5_000_000;
 const NAT_CROSS_NODE_WINDOW_NS: u64 = 25_000_000;
 const MIN_WINDOW_CONFIDENCE: u8 = 55;
@@ -1284,6 +1284,14 @@ fn coalesce_nat_bridge_events(events: Vec<CandidateEvent>) -> Vec<CandidateEvent
                         target_norm.to_ascii_lowercase().as_str(),
                         "extended" | "execute" | "query" | "ping" | "ok" | "parse" | "bind"
                     );
+                let exact_dnat_tuple = existing.client_ip == ev.client_ip
+                    && existing.client_port == ev.client_port
+                    && existing.server_port == ev.server_port
+                    && existing.server_ip != ev.server_ip;
+                let exact_snat_tuple = existing.server_ip == ev.server_ip
+                    && existing.server_port == ev.server_port
+                    && existing.client_port == ev.client_port
+                    && existing.client_ip != ev.client_ip;
                 if is_generic_target {
                     let body_match = existing.req_fingerprint != 0
                         && existing.req_fingerprint == ev.req_fingerprint;
@@ -1293,7 +1301,7 @@ fn coalesce_nat_bridge_events(events: Vec<CandidateEvent>) -> Vec<CandidateEvent
                             .intersection(&ev.business_keys)
                             .next()
                             .is_some();
-                    if !body_match && !key_match {
+                    if !body_match && !key_match && !exact_dnat_tuple && !exact_snat_tuple {
                         continue;
                     }
                 }
@@ -1377,6 +1385,23 @@ fn coalesce_nat_bridge_events(events: Vec<CandidateEvent>) -> Vec<CandidateEvent
                     .extend(ev.response_business_keys.iter().cloned());
                 if existing.is_summary_flow && !ev.is_summary_flow {
                     existing.is_summary_flow = false;
+                }
+                // Prefer the container/service-named side over a bare IP/protocol fallback when
+                // coalescing Docker NAT pre/post hops (e.g. `192.40.0.222:9200` + `elasticsearch`).
+                let existing_is_generic = existing.service_name.parse::<IpAddr>().is_ok()
+                    || matches!(
+                        existing.service_name.to_ascii_lowercase().as_str(),
+                        "" | "unknown" | "http" | "http/1.1" | "http/2" | "https" | "tcp" | "udp"
+                    );
+                let ev_is_named = !ev.service_name.is_empty()
+                    && ev.service_name.parse::<IpAddr>().is_err()
+                    && !matches!(
+                        ev.service_name.to_ascii_lowercase().as_str(),
+                        "unknown" | "http" | "http/1.1" | "http/2" | "https" | "tcp" | "udp"
+                    );
+                if existing_is_generic && ev_is_named {
+                    existing.service_name = ev.service_name.clone();
+                    existing.endpoint = ev.endpoint.clone();
                 }
                 if existing.pid.is_none() {
                     existing.pid = ev.pid;

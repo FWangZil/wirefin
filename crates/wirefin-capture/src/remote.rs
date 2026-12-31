@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use wirefin_core::{CoreError, RawPacket};
+use wirefin_core::{CoreError, HostContainerCatalog, RawPacket};
 
 #[cfg(feature = "ebpf-remote")]
 use crate::ebpf_remote::{
@@ -27,6 +27,7 @@ use crate::source::{CaptureStatus, PacketSource};
 
 const MAX_QUEUE_PACKETS: usize = 65_536;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTAINER_CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Optional jump host (bastion) SSH connection parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -842,6 +843,84 @@ fn current_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Builds a lightweight, read-only POSIX shell command that discovers running Docker
+/// containers, their bridge/overlay IP addresses, and published host ports on a remote host.
+/// Silently succeeds with empty stdout when Docker is absent or inaccessible.
+pub fn build_remote_container_catalog_command() -> String {
+    r#"DCMD=""; if command -v docker >/dev/null 2>&1; then if docker ps -q >/dev/null 2>&1; then DCMD="docker"; elif sudo -n docker ps -q >/dev/null 2>&1; then DCMD="sudo -n docker"; fi; fi; if [ -n "$DCMD" ]; then IDS=$($DCMD ps -q 2>/dev/null); if [ -n "$IDS" ]; then $DCMD inspect --format '{{.Name}}|{{range .NetworkSettings.Networks}}{{.IPAddress}},{{end}}|{{range $p, $conf := .NetworkSettings.Ports}}{{if $conf}}{{range $conf}}{{$p}}={{.HostPort}},{{end}}{{end}}{{end}}' $IDS 2>/dev/null; fi; fi; true"#.to_string()
+}
+
+/// Parses stdout from [`build_remote_container_catalog_command`] into a [`HostContainerCatalog`].
+pub fn parse_docker_inspect_catalog_output(node_label: &str, stdout: &str) -> HostContainerCatalog {
+    let mut catalog = HostContainerCatalog {
+        capture_node: node_label.to_string(),
+        ..HostContainerCatalog::default()
+    };
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '|');
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let name = raw_name.trim().trim_start_matches('/');
+        if name.is_empty() {
+            continue;
+        }
+        let ips_part = parts.next().unwrap_or("");
+        let ports_part = parts.next().unwrap_or("");
+
+        for ip_raw in ips_part.split(',') {
+            let ip = ip_raw.trim();
+            if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
+                catalog
+                    .ip_to_container
+                    .entry(ip.to_string())
+                    .or_insert_with(|| name.to_string());
+            }
+        }
+        for binding in ports_part.split(',') {
+            let b = binding.trim();
+            let Some((cport_proto, hport_str)) = b.split_once('=') else {
+                continue;
+            };
+            let cport: u16 = cport_proto
+                .split('/')
+                .next()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            let hport: u16 = hport_str.trim().parse().unwrap_or(0);
+            if cport > 0 && hport > 0 {
+                catalog
+                    .host_port_to_container
+                    .entry(hport)
+                    .or_insert_with(|| (name.to_string(), cport));
+            }
+        }
+    }
+    catalog
+}
+
+/// Fetches running Docker container IP and host-port mappings from a remote host over SSH.
+/// Returns an empty catalog on timeout, permission denial, or when Docker is not installed.
+pub fn fetch_remote_container_catalog(
+    transport: &dyn RemoteExecTransport,
+    target: &SshTargetConfig,
+    auth: &SshRuntimeAuth,
+    node_label: &str,
+) -> HostContainerCatalog {
+    let cmd = build_remote_container_catalog_command();
+    match transport.exec_once(target, auth, &cmd, CONTAINER_CATALOG_TIMEOUT) {
+        Ok((_, stdout, _)) => parse_docker_inspect_catalog_output(node_label, &stdout),
+        Err(_) => HostContainerCatalog {
+            capture_node: node_label.to_string(),
+            ..HostContainerCatalog::default()
+        },
+    }
 }
 
 /// Probes a remote host over the provided transport.
@@ -1896,5 +1975,36 @@ WF_UID:0
         assert!(cmd.contains("--comm 'nginx'"));
 
         src.stop();
+    }
+
+    #[test]
+    fn parse_docker_inspect_catalog_output_extracts_ips_and_published_ports() {
+        let sample = "\
+/nacos-server|172.27.0.3,|8848/tcp=8848,9848/tcp=9848,
+/redis-cache|172.27.0.26,|6379/tcp=6379,
+/uniops-worker|172.27.0.27,172.28.0.9,|
+";
+        let cat = parse_docker_inspect_catalog_output("root@192.40.0.232", sample);
+        assert_eq!(cat.capture_node, "root@192.40.0.232");
+        assert_eq!(
+            cat.ip_to_container.get("172.27.0.3").map(String::as_str),
+            Some("nacos-server")
+        );
+        assert_eq!(
+            cat.ip_to_container.get("172.27.0.27").map(String::as_str),
+            Some("uniops-worker")
+        );
+        assert_eq!(
+            cat.ip_to_container.get("172.28.0.9").map(String::as_str),
+            Some("uniops-worker")
+        );
+        assert_eq!(
+            cat.host_port_to_container.get(&9848),
+            Some(&("nacos-server".to_string(), 9848))
+        );
+        assert_eq!(
+            cat.host_port_to_container.get(&6379),
+            Some(&("redis-cache".to_string(), 6379))
+        );
     }
 }

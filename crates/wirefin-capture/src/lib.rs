@@ -50,8 +50,10 @@ pub use proc_macos::ProcessIndex;
 pub use remote::{
     RemoteCaptureConfig, RemoteCaptureStream, RemoteDuplexStream, RemoteExecTransport,
     RemotePacketSource, RemotePrivilegeMode, RemoteProbeResult, SshJumpConfig, SshRuntimeAuth,
-    SshTargetConfig, build_remote_capture_command, build_remote_probe_command,
-    parse_remote_iface_list, parse_remote_probe_output, probe_remote_host,
+    SshTargetConfig, build_remote_capture_command, build_remote_container_catalog_command,
+    build_remote_probe_command, fetch_remote_container_catalog,
+    parse_docker_inspect_catalog_output, parse_remote_iface_list, parse_remote_probe_output,
+    probe_remote_host,
 };
 pub use replay::ReplaySource;
 pub use source::{

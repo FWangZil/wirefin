@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use wirefin_core::{
-    AppProto, Direction, FlowChain, FlowId, FlowKey, Severity, StageKind, TraceContext, TraceFormat,
+    AppProto, Direction, FlowChain, FlowId, FlowKey, HostContainerCatalog, Severity, StageKind,
+    TraceContext, TraceFormat,
 };
 use wirefin_protocol::{
     ProtocolTransaction, TxSeverity, dissect_protocol_streams, extract_caller_service_from_headers,
@@ -20,8 +21,6 @@ const PAD_X: f32 = 40.0;
 const PAD_Y: f32 = 44.0;
 const GROUP_PAD: f32 = 18.0;
 const GROUP_HEADER_H: f32 = 32.0;
-
-const COLLAPSED_NODE_ID: &str = "__collapsed__";
 
 /// Aggregation granularity for building a [`TopologyGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -90,6 +89,7 @@ pub struct TopologyOptions {
     pub trace_id: Option<String>,
     pub max_nodes: usize,
     pub node_clock_offsets: Option<HashMap<String, i64>>,
+    pub container_catalogs: Option<HashMap<String, HostContainerCatalog>>,
 }
 
 impl Default for TopologyOptions {
@@ -101,6 +101,7 @@ impl Default for TopologyOptions {
             trace_id: None,
             max_nodes: 24,
             node_clock_offsets: None,
+            container_catalogs: None,
         }
     }
 }
@@ -222,6 +223,7 @@ pub struct TopologyGraph {
     pub total_flows_considered: usize,
     pub filtered_noise_flows: usize,
     pub collapsed_node_count: usize,
+    pub collapsed_members: Vec<CollapsedMemberBrief>,
     pub distinct_capture_nodes: Vec<String>,
     pub canvas_width: f32,
     pub canvas_height: f32,
@@ -472,7 +474,12 @@ pub fn build_service_topology(
         }
     }
 
-    let dir = TopoServiceDir::learn(flows, &resolved_txs, options.node_clock_offsets.as_ref());
+    let dir = TopoServiceDir::learn(
+        flows,
+        &resolved_txs,
+        options.node_clock_offsets.as_ref(),
+        options.container_catalogs.as_ref(),
+    );
 
     let auto_trace_flow_ids: Option<HashSet<FlowId>> = trace_filter.as_deref().and_then(|tf| {
         if crate::causal_trace::is_auto_inferred_trace_id(tf) {
@@ -540,6 +547,7 @@ pub fn build_service_topology(
         ips: BTreeSet<String>,
         protocols: BTreeSet<String>,
         hosted_services: BTreeSet<String>,
+        exposed_ports: BTreeSet<u16>,
         observed_on_nodes: BTreeSet<String>,
         capture_node_counts: HashMap<String, usize>,
         kind_hint: Option<TopologyNodeKind>,
@@ -626,8 +634,10 @@ pub fn build_service_topology(
                     client_ip.clone()
                 };
                 let (cid, clbl, _) = resolve_caller_node(flow, first_trace, &dir);
-                let svc_hint =
-                    (cid.starts_with("svc:") || cid.starts_with("proc:")).then_some(clbl);
+                let svc_hint = (cid.starts_with("ctr:")
+                    || cid.starts_with("svc:")
+                    || cid.starts_with("proc:"))
+                .then_some(clbl);
                 (host.clone(), host, None, svc_hint)
             }
             TopologyGranularity::Service | TopologyGranularity::Hybrid => {
@@ -635,35 +645,44 @@ pub fn build_service_topology(
                 (id, lbl, hint, None)
             }
         };
-        let (dst_id, dst_label, dst_kind_hint, dst_hosted_svc) = match options.granularity {
-            TopologyGranularity::Host => {
-                let host = if rollup_container_hosts {
-                    resolve_physical_host_for_ip(
-                        &server_ip,
-                        flow.capture_node.as_deref(),
-                        &capture_host_map,
-                        &capture_host_ips,
-                    )
-                } else {
-                    server_ip.clone()
-                };
-                let (did, dlbl, _) = resolve_callee_node(flow, first_trace, &dir, server_port);
-                let svc_hint = if did.starts_with("infra:") {
-                    Some(flow.app_proto.label().to_string())
-                } else if did.starts_with("svc:") || did.starts_with("otlp:") {
-                    Some(dlbl)
-                } else if server_port > 0 {
-                    Some(dlbl)
-                } else {
-                    None
-                };
-                (host.clone(), host, None, svc_hint)
-            }
-            TopologyGranularity::Service | TopologyGranularity::Hybrid => {
-                let (id, lbl, hint) = resolve_callee_node(flow, first_trace, &dir, server_port);
-                (id, lbl, hint, None)
-            }
-        };
+        let (dst_id, dst_label, dst_kind_hint, dst_exposed_port, dst_hosted_svc) =
+            match options.granularity {
+                TopologyGranularity::Host => {
+                    let host = if rollup_container_hosts {
+                        resolve_physical_host_for_ip(
+                            &server_ip,
+                            flow.capture_node.as_deref(),
+                            &capture_host_map,
+                            &capture_host_ips,
+                        )
+                    } else {
+                        server_ip.clone()
+                    };
+                    let (did, dlbl, _, eff_port) =
+                        resolve_callee_node(flow, first_trace, &dir, server_port);
+                    let svc_hint = if did.starts_with("ctr:") {
+                        if eff_port > 0 {
+                            Some(format!("{dlbl}:{eff_port}"))
+                        } else {
+                            Some(dlbl)
+                        }
+                    } else if did.starts_with("infra:") {
+                        Some(flow.app_proto.label().to_string())
+                    } else if did.starts_with("svc:") || did.starts_with("otlp:") {
+                        Some(dlbl)
+                    } else if server_port > 0 {
+                        Some(dlbl)
+                    } else {
+                        None
+                    };
+                    (host.clone(), host, None, 0, svc_hint)
+                }
+                TopologyGranularity::Service | TopologyGranularity::Hybrid => {
+                    let (id, lbl, hint, eff_port) =
+                        resolve_callee_node(flow, first_trace, &dir, server_port);
+                    (id, lbl, hint, eff_port, None)
+                }
+            };
 
         // Avoid degenerate self-loops unless both sides are identical in host mode.
         let proto_label = flow.app_proto.label().to_string();
@@ -861,7 +880,8 @@ pub fn build_service_topology(
             edge_entry.observed_on_nodes.insert(cn.clone());
         }
 
-        let is_intra_host_rollup = rollup_container_hosts && src_id == dst_id;
+        let is_intra_host_rollup =
+            (rollup_container_hosts || src_id.starts_with("ctr:")) && src_id == dst_id;
 
         // Update source node accumulator (skip when rolled up onto the exact same host so
         // intra-host bytes/flows are not double-counted).
@@ -910,6 +930,9 @@ pub fn build_service_topology(
             if let Some(svc) = dst_hosted_svc {
                 dnode.hosted_services.insert(svc);
             }
+            if dst_exposed_port > 0 {
+                dnode.exposed_ports.insert(dst_exposed_port);
+            }
             dnode.inbound_flows += 1;
             dnode.inbound_requests += req_count;
             dnode.total_bytes += byte_count;
@@ -940,11 +963,13 @@ pub fn build_service_topology(
         }
     }
 
-    // In multi-node physical Host mode, omit intra-host self-loop wires (container-to-container
-    // traffic inside the same server belongs to L2 Service drill-down, not L1 Host edges).
-    if rollup_container_hosts {
-        edges_map.retain(|(src, dst), _| src != dst);
-    }
+    // Omit degenerate self-loops after physical-host rollup or container NAT unification.
+    edges_map.retain(|(src, dst), _| {
+        if src != dst {
+            return true;
+        }
+        !rollup_container_hosts && !src.starts_with("ctr:")
+    });
 
     // Materialize initial edges with metrics & dual-vantage analysis.
     let edge_keys: HashSet<(String, String)> = edges_map.keys().cloned().collect();
@@ -1128,6 +1153,7 @@ pub fn build_service_topology(
             let ips: Vec<String> = acc.ips.into_iter().collect();
             let protocols: Vec<String> = acc.protocols.into_iter().collect();
             let hosted_services: Vec<String> = acc.hosted_services.into_iter().collect();
+            let exposed_ports: Vec<u16> = acc.exposed_ports.into_iter().collect();
             let observed_on_nodes: Vec<String> = acc.observed_on_nodes.into_iter().collect();
 
             let capture_node = if options.granularity == TopologyGranularity::Hybrid
@@ -1150,7 +1176,25 @@ pub fn build_service_topology(
                 &internal_v4_prefixes,
             );
 
-            let subtitle = if !ips.is_empty() && ips.len() == 1 && acc.label != ips[0] {
+            // For discovered Docker containers:
+            // - Pure callers display clean `container_name`.
+            // - Containers called on a single port display `container_name:port`.
+            // - Containers called on multiple ports display `container_name` with ports in subtitle.
+            let is_container = acc.id.starts_with("ctr:");
+            let label = if is_container && exposed_ports.len() == 1 {
+                format!("{}:{}", acc.label, exposed_ports[0])
+            } else {
+                acc.label.clone()
+            };
+
+            let subtitle = if is_container && exposed_ports.len() >= 2 {
+                exposed_ports
+                    .iter()
+                    .take(4)
+                    .map(|p| format!(":{p}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else if !ips.is_empty() && ips.len() == 1 && label != ips[0] {
                 ips[0].clone()
             } else if !protocols.is_empty() {
                 protocols
@@ -1165,7 +1209,7 @@ pub fn build_service_topology(
 
             TopologyNode {
                 id: acc.id,
-                label: acc.label,
+                label,
                 subtitle,
                 kind,
                 capture_node,
@@ -1194,12 +1238,14 @@ pub fn build_service_topology(
         .collect();
 
     shorten_infra_node_labels(&mut nodes);
+    disambiguate_duplicate_container_labels(&mut nodes);
 
-    // Anti-hairball node folding.
-    // Core business nodes always keep their top-N budget so toggling DNS on acts as a true
-    // non-destructive overlay (up to 8 bonus DNS slots) instead of evicting business services.
+    // Anti-hairball tail pruning: keep top-N high-signal business nodes (plus up to 8 DNS overlay
+    // nodes) and surface hidden low-traffic tail members on `TopologyGraph::collapsed_members`
+    // rather than injecting a synthetic super-hub node that causes outer-bus wire tangles.
     let max_nodes = options.max_nodes.max(4);
     let mut collapsed_node_count = 0usize;
+    let mut collapsed_members: Vec<CollapsedMemberBrief> = Vec::new();
     let is_pure_dns = |n: &TopologyNode| {
         n.kind == TopologyNodeKind::Dns || (n.protocols.len() == 1 && n.protocols[0] == "DNS")
     };
@@ -1246,14 +1292,8 @@ pub fn build_service_topology(
                 .then_with(|| nodes[a.0].id.cmp(&nodes[b.0].id))
         });
 
-        let has_extra_dns_fold = options.include_dns_and_control && dns_ranked.len() > 8;
-        let biz_keep_limit = if business_count > max_nodes || has_extra_dns_fold {
-            max_nodes.saturating_sub(1).max(1)
-        } else {
-            max_nodes
-        };
         let mut keep_ids: HashSet<String> = HashSet::new();
-        for (idx, _, _) in biz_ranked.iter().take(biz_keep_limit) {
+        for (idx, _, _) in biz_ranked.iter().take(max_nodes) {
             keep_ids.insert(nodes[*idx].id.clone());
         }
         if options.include_dns_and_control {
@@ -1268,21 +1308,9 @@ pub fn build_service_topology(
             .collect();
         if !fold_ids.is_empty() {
             collapsed_node_count = fold_ids.len();
-            let folded_nodes: Vec<TopologyNode> = nodes
+            collapsed_members = nodes
                 .iter()
                 .filter(|n| fold_ids.contains(&n.id))
-                .cloned()
-                .collect();
-            nodes.retain(|n| keep_ids.contains(&n.id));
-
-            let mut collapsed_reasons: Vec<TopologyAnomalyItem> = Vec::new();
-            for n in &folded_nodes {
-                if !n.error_reasons.is_empty() {
-                    merge_anomaly_vecs(&mut collapsed_reasons, n.error_reasons.clone());
-                }
-            }
-            let mut collapsed_members: Vec<CollapsedMemberBrief> = folded_nodes
-                .iter()
                 .map(|n| CollapsedMemberBrief {
                     id: n.id.clone(),
                     label: n.label.clone(),
@@ -1300,76 +1328,12 @@ pub fn build_service_topology(
             });
             collapsed_members.truncate(60);
 
-            let collapsed_node = TopologyNode {
-                id: COLLAPSED_NODE_ID.to_string(),
-                label: format!("Other Nodes ({collapsed_node_count})"),
-                subtitle: format!("{collapsed_node_count} folded"),
-                kind: TopologyNodeKind::CollapsedGroup,
-                capture_node: None,
-                observed_on_nodes: folded_nodes
-                    .iter()
-                    .flat_map(|n| n.observed_on_nodes.iter().cloned())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                ips: Vec::new(),
-                protocols: folded_nodes
-                    .iter()
-                    .flat_map(|n| n.protocols.iter().cloned())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                hosted_services: Vec::new(),
-                inbound_flows: folded_nodes.iter().map(|n| n.inbound_flows).sum(),
-                outbound_flows: folded_nodes.iter().map(|n| n.outbound_flows).sum(),
-                inbound_requests: folded_nodes.iter().map(|n| n.inbound_requests).sum(),
-                outbound_requests: folded_nodes.iter().map(|n| n.outbound_requests).sum(),
-                total_bytes: folded_nodes.iter().map(|n| n.total_bytes).sum(),
-                error_count: folded_nodes.iter().map(|n| n.error_count).sum(),
-                warn_count: folded_nodes.iter().map(|n| n.warn_count).sum(),
-                severity: folded_nodes
-                    .iter()
-                    .map(|n| n.severity)
-                    .max_by_key(|s| severity_rank(*s))
-                    .unwrap_or(Severity::Ok),
-                p95_ms: folded_nodes
-                    .iter()
-                    .filter_map(|n| n.p95_ms)
-                    .fold(None, |acc: Option<f64>, v| {
-                        Some(acc.map_or(v, |a| a.max(v)))
-                    }),
-                error_reasons: collapsed_reasons,
-                collapsed_member_count: collapsed_node_count,
-                collapsed_members,
-                layer: 0,
-                order_in_layer: 0,
-                x: 0.0,
-                y: 0.0,
-            };
-            nodes.push(collapsed_node);
-
-            // Re-route & merge edges pointing to/from folded nodes.
-            let mut merged_edges: BTreeMap<(String, String), TopologyEdge> = BTreeMap::new();
-            for mut e in edges {
-                if fold_ids.contains(&e.source) {
-                    e.source = COLLAPSED_NODE_ID.to_string();
-                }
-                if fold_ids.contains(&e.target) {
-                    e.target = COLLAPSED_NODE_ID.to_string();
-                }
-                if e.source == e.target && e.source == COLLAPSED_NODE_ID {
-                    continue;
-                }
-                let key = (e.source.clone(), e.target.clone());
-                if let Some(existing) = merged_edges.get_mut(&key) {
-                    merge_edge_into(existing, e);
-                } else {
-                    e.id = format!("{}->{}", e.source, e.target);
-                    merged_edges.insert(key, e);
-                }
-            }
-            let new_keys: HashSet<(String, String)> = merged_edges.keys().cloned().collect();
-            edges = merged_edges.into_values().collect();
+            nodes.retain(|n| keep_ids.contains(&n.id));
+            edges.retain(|e| keep_ids.contains(&e.source) && keep_ids.contains(&e.target));
+            let new_keys: HashSet<(String, String)> = edges
+                .iter()
+                .map(|e| (e.source.clone(), e.target.clone()))
+                .collect();
             for e in &mut edges {
                 e.bidirectional = e.source != e.target
                     && new_keys.contains(&(e.target.clone(), e.source.clone()));
@@ -1430,65 +1394,10 @@ pub fn build_service_topology(
         total_flows_considered,
         filtered_noise_flows,
         collapsed_node_count,
+        collapsed_members,
         distinct_capture_nodes,
         canvas_width,
         canvas_height,
-    }
-}
-
-fn merge_edge_into(dst: &mut TopologyEdge, src: TopologyEdge) {
-    let mut proto_set: BTreeSet<String> = dst.protocols.iter().cloned().collect();
-    proto_set.extend(src.protocols);
-    dst.protocols = proto_set.into_iter().collect();
-
-    let mut fid_set: BTreeSet<FlowId> = dst.flow_ids.iter().copied().collect();
-    fid_set.extend(src.flow_ids);
-    dst.flow_ids = fid_set.into_iter().collect();
-    dst.flow_count = dst.flow_ids.len();
-
-    dst.request_count += src.request_count;
-    dst.packet_count += src.packet_count;
-    dst.total_bytes += src.total_bytes;
-    dst.error_count += src.error_count;
-    dst.warn_count += src.warn_count;
-    let denom = if dst.request_count > 0 {
-        dst.request_count
-    } else {
-        dst.flow_count.max(1)
-    };
-    dst.error_rate_pct = (dst.error_count as f64 / denom as f64) * 100.0;
-    dst.tcp_retransmissions += src.tcp_retransmissions;
-    dst.tcp_resets += src.tcp_resets;
-    dst.packet_drop_suspected |= src.packet_drop_suspected;
-    if severity_rank(src.severity) > severity_rank(dst.severity) {
-        dst.severity = src.severity;
-    }
-    dst.p95_ms = match (dst.p95_ms, src.p95_ms) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    dst.p99_ms = match (dst.p99_ms, src.p99_ms) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    dst.p50_ms = match (dst.p50_ms, src.p50_ms) {
-        (Some(a), Some(b)) => Some((a + b) * 0.5),
-        (a, b) => a.or(b),
-    };
-    dst.avg_ms = match (dst.avg_ms, src.avg_ms) {
-        (Some(a), Some(b)) => Some((a + b) * 0.5),
-        (a, b) => a.or(b),
-    };
-    let mut tids: BTreeSet<String> = dst.trace_ids.iter().cloned().collect();
-    tids.extend(src.trace_ids);
-    dst.trace_ids = tids.into_iter().collect();
-
-    let mut obs: BTreeSet<String> = dst.observed_on_nodes.iter().cloned().collect();
-    obs.extend(src.observed_on_nodes);
-    dst.observed_on_nodes = obs.into_iter().collect();
-
-    if !src.error_reasons.is_empty() {
-        merge_anomaly_vecs(&mut dst.error_reasons, src.error_reasons);
     }
 }
 
@@ -1528,29 +1437,6 @@ fn finalize_anomalies(
     });
     items.truncate(6);
     items
-}
-
-fn merge_anomaly_vecs(dst: &mut Vec<TopologyAnomalyItem>, src: Vec<TopologyAnomalyItem>) {
-    let mut map: HashMap<(String, Severity), (usize, Option<FlowId>)> = HashMap::new();
-    for item in dst.drain(..) {
-        record_anomaly(
-            &mut map,
-            item.reason,
-            item.severity,
-            item.sample_flow_id,
-            item.count,
-        );
-    }
-    for item in src {
-        record_anomaly(
-            &mut map,
-            item.reason,
-            item.severity,
-            item.sample_flow_id,
-            item.count,
-        );
-    }
-    *dst = finalize_anomalies(map);
 }
 
 /// Computes deterministic orthogonal Manhattan channel routing coordinates for every edge.
@@ -2531,6 +2417,16 @@ struct TopoServiceDir {
     ip_to_services: HashMap<String, BTreeSet<String>>,
     flow_caller_service: HashMap<FlowId, String>,
     otlp_collectors: HashSet<String>,
+    /// `(clean_capture_host, container_ip) -> container_name`
+    host_ip_to_container: HashMap<(String, String), String>,
+    /// Cluster-unique `container_ip -> (clean_capture_host, container_name)` fallback
+    unique_ip_to_container: HashMap<String, (String, String)>,
+    /// `(clean_host_ip, published_host_port) -> (container_name, container_port)`
+    host_port_to_container: HashMap<(String, u16), (String, u16)>,
+    /// Non-Docker middle-tier IP unification: when an IP acts as both caller and a single
+    /// non-infra callee identity (e.g. `172.27.0.4` -> `svc:job`, `172.27.0.27` -> `172.27.0.27:9999`),
+    /// unify caller and callee IDs so multi-hop service chains never break into 2 columns.
+    ip_to_unified_callee: HashMap<String, (String, String, Option<TopologyNodeKind>)>,
 }
 
 impl TopoServiceDir {
@@ -2538,8 +2434,50 @@ impl TopoServiceDir {
         flows: &[FlowChain],
         resolved_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
         node_clock_offsets: Option<&HashMap<String, i64>>,
+        container_catalogs: Option<&HashMap<String, HostContainerCatalog>>,
     ) -> Self {
         let mut dir = Self::default();
+
+        // Pass 0: ingest discovered Docker/container catalogs (IP -> container & HostPort -> container).
+        if let Some(catalogs) = container_catalogs {
+            let mut ip_candidates: HashMap<String, BTreeSet<(String, String)>> = HashMap::new();
+            for (raw_node, cat) in catalogs {
+                let host = clean_capture_host_name(if cat.capture_node.is_empty() {
+                    raw_node.as_str()
+                } else {
+                    cat.capture_node.as_str()
+                });
+                if host.is_empty() {
+                    continue;
+                }
+                for (ip, cname) in &cat.ip_to_container {
+                    let clean_name = cname.trim().trim_start_matches('/');
+                    if ip.is_empty() || clean_name.is_empty() {
+                        continue;
+                    }
+                    dir.host_ip_to_container
+                        .insert((host.clone(), ip.clone()), clean_name.to_string());
+                    ip_candidates
+                        .entry(ip.clone())
+                        .or_default()
+                        .insert((host.clone(), clean_name.to_string()));
+                }
+                for (&hport, (cname, cport)) in &cat.host_port_to_container {
+                    let clean_name = cname.trim().trim_start_matches('/');
+                    if hport > 0 && !clean_name.is_empty() {
+                        dir.host_port_to_container
+                            .insert((host.clone(), hport), (clean_name.to_string(), *cport));
+                    }
+                }
+            }
+            for (ip, pairs) in ip_candidates {
+                if pairs.len() == 1
+                    && let Some(only) = pairs.into_iter().next()
+                {
+                    dir.unique_ip_to_container.insert(ip, only);
+                }
+            }
+        }
 
         // Pass 1: learn from HTTP Host / TLS SNI / DNS, sw8 parent_service/target,
         // W3C baggage / gateway caller headers, and passive OTLP export payloads.
@@ -2762,7 +2700,83 @@ impl TopoServiceDir {
             }
         }
 
+        // Pass 3: Unify non-Docker middle-tier IPs that act as BOTH caller and callee on a
+        // single non-infra endpoint so `A -> B -> C` connects across layers instead of breaking
+        // into disconnected `A -> B:port` and `B -> C` pairs.
+        let mut caller_ips: HashSet<String> = HashSet::new();
+        let mut callee_by_ip: HashMap<String, HashMap<String, (String, Option<TopologyNodeKind>)>> =
+            HashMap::new();
+        for flow in flows {
+            if is_control_or_broadcast_noise(flow) || is_dns_flow(flow) {
+                continue;
+            }
+            let cip = flow.key.client.ip.to_string();
+            let sip = flow.key.server.ip.to_string();
+            if cip == sip {
+                continue;
+            }
+            caller_ips.insert(cip);
+            let first_trace = flow.traces.first().or_else(|| {
+                resolved_txs
+                    .get(&flow.id)
+                    .and_then(|txs| txs.iter().find_map(|t| t.traces.first()))
+            });
+            let (did, dlbl, dhint, _) =
+                resolve_callee_node(flow, first_trace, &dir, flow.key.server.port);
+            if !did.starts_with("infra:") && !did.starts_with("otlp:") && !did.starts_with("ctr:") {
+                callee_by_ip
+                    .entry(sip)
+                    .or_default()
+                    .entry(did)
+                    .or_insert((dlbl, dhint));
+            }
+        }
+        for (ip, targets) in callee_by_ip {
+            if caller_ips.contains(&ip)
+                && targets.len() == 1
+                && let Some((did, (dlbl, dhint))) = targets.into_iter().next()
+            {
+                dir.ip_to_unified_callee.insert(ip, (did, dlbl, dhint));
+            }
+        }
+
         dir
+    }
+
+    fn resolve_container_for_ip(
+        &self,
+        ip: &str,
+        capture_node: Option<&str>,
+    ) -> Option<(String, String)> {
+        if let Some(cn) = capture_node {
+            let host = clean_capture_host_name(cn);
+            if let Some(cname) = self
+                .host_ip_to_container
+                .get(&(host.clone(), ip.to_string()))
+            {
+                return Some((host, cname.clone()));
+            }
+        }
+        self.unique_ip_to_container.get(ip).cloned()
+    }
+
+    fn resolve_container_for_host_port(
+        &self,
+        server_ip: &str,
+        server_port: u16,
+    ) -> Option<(String, String, u16)> {
+        if server_port == 0 {
+            return None;
+        }
+        let host = strip_port(server_ip);
+        let (cname, cport) = self
+            .host_port_to_container
+            .get(&(host.to_string(), server_port))?;
+        Some((
+            host.to_string(),
+            cname.clone(),
+            if *cport > 0 { *cport } else { server_port },
+        ))
     }
 
     fn single_service_for_ip(&self, ip: &str) -> Option<String> {
@@ -2775,11 +2789,65 @@ impl TopoServiceDir {
     }
 }
 
+fn is_generic_runtime_proc(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "java" | "python" | "python3" | "node" | "nodejs" | "ruby" | "sh" | "bash" | "dash"
+    )
+}
+
+fn container_name_kind_hint(name: &str) -> Option<TopologyNodeKind> {
+    let lower = name.to_ascii_lowercase();
+    if [
+        "postgres",
+        "pgsql",
+        "mysql",
+        "mariadb",
+        "oracle",
+        "mongo",
+        "elasticsearch",
+        "clickhouse",
+        "tidb",
+        "doris",
+        "neo4j",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return Some(TopologyNodeKind::Database);
+    }
+    if ["redis", "memcache", "valkey"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return Some(TopologyNodeKind::Cache);
+    }
+    if [
+        "kafka", "rabbitmq", "rocketmq", "pulsar", "nats", "activemq",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return Some(TopologyNodeKind::Queue);
+    }
+    gateway_hint(&lower)
+}
+
 fn resolve_caller_node(
     flow: &FlowChain,
     trace: Option<&TraceContext>,
     dir: &TopoServiceDir,
 ) -> (String, String, Option<TopologyNodeKind>) {
+    let client_ip = flow.key.client.ip.to_string();
+    if let Some((host, cname)) =
+        dir.resolve_container_for_ip(&client_ip, flow.capture_node.as_deref())
+    {
+        return (
+            format!("ctr:{host}:{cname}"),
+            cname.clone(),
+            container_name_kind_hint(&cname),
+        );
+    }
     if let Some(tr) = trace
         && let Some(ref psvc) = tr.parent_service
         && is_meaningful_name(psvc)
@@ -2789,19 +2857,21 @@ fn resolve_caller_node(
     if let Some(svc) = dir.flow_caller_service.get(&flow.id) {
         return (format!("svc:{svc}"), svc.clone(), gateway_hint(svc));
     }
-    let client_ip = flow.key.client.ip.to_string();
     if let Some(svc) = dir.single_service_for_ip(&client_ip) {
         return (format!("svc:{svc}"), svc.clone(), gateway_hint(&svc));
     }
-    if let Some(ref proc) = flow.process
-        && !proc.name.trim().is_empty()
-    {
+    if let Some((uid, ulbl, uhint)) = dir.ip_to_unified_callee.get(&client_ip) {
+        return (uid.clone(), ulbl.clone(), *uhint);
+    }
+    if let Some(ref proc) = flow.process {
         let pname = proc.name.trim();
-        return (
-            format!("proc:{pname}"),
-            pname.to_string(),
-            gateway_hint(pname),
-        );
+        if !pname.is_empty() && !is_generic_runtime_proc(pname) {
+            return (
+                format!("proc:{pname}"),
+                pname.to_string(),
+                gateway_hint(pname),
+            );
+        }
     }
     (client_ip.clone(), client_ip, None)
 }
@@ -2811,24 +2881,42 @@ fn resolve_callee_node(
     trace: Option<&TraceContext>,
     dir: &TopoServiceDir,
     server_port: u16,
-) -> (String, String, Option<TopologyNodeKind>) {
+) -> (String, String, Option<TopologyNodeKind>, u16) {
     let server_ep = flow.key.server.to_string();
     let server_ip = flow.key.server.ip.to_string();
 
+    // 1. Direct container IP match (e.g. `172.27.0.3:9848` -> `ctr:192.40.0.232:nacos`, port 9848).
+    if let Some((host, cname)) =
+        dir.resolve_container_for_ip(&server_ip, flow.capture_node.as_deref())
+    {
+        let hint = infra_kind_for_proto(flow.app_proto)
+            .or_else(|| container_name_kind_hint(&cname))
+            .or_else(|| infra_kind_for_port(server_port));
+        return (format!("ctr:{host}:{cname}"), cname, hint, server_port);
+    }
+    // 2. Docker published HostPort match (merges NAT host port e.g. `192.40.0.232:9848` with
+    //    `172.27.0.3:9848` into the exact same `ctr:192.40.0.232:nacos` logical container node!).
+    if let Some((host, cname, cport)) = dir.resolve_container_for_host_port(&server_ip, server_port)
+    {
+        let hint = infra_kind_for_proto(flow.app_proto)
+            .or_else(|| container_name_kind_hint(&cname))
+            .or_else(|| infra_kind_for_port(cport));
+        return (format!("ctr:{host}:{cname}"), cname, hint, cport);
+    }
     if let Some(tr) = trace
         && let Some(svc) = parse_sw8_target(tr)
     {
         let hint = infra_kind_for_proto(flow.app_proto).or_else(|| gateway_hint(&svc));
-        return (format!("svc:{svc}"), svc, hint);
+        return (format!("svc:{svc}"), svc, hint, server_port);
     }
     if let Some(svc) = dir.endpoint_to_service.get(&server_ep) {
         let hint = infra_kind_for_proto(flow.app_proto).or_else(|| gateway_hint(svc));
-        return (format!("svc:{svc}"), svc.clone(), hint);
+        return (format!("svc:{svc}"), svc.clone(), hint, server_port);
     }
     if is_meaningful_name(&flow.service_name) {
         let svc = strip_port(&flow.service_name).to_string();
         let hint = infra_kind_for_proto(flow.app_proto).or_else(|| gateway_hint(&svc));
-        return (format!("svc:{svc}"), svc, hint);
+        return (format!("svc:{svc}"), svc, hint, server_port);
     }
     if dir.otlp_collectors.contains(&server_ep) {
         let label = format!("OTLP Collector ({server_ip}:{server_port})");
@@ -2836,6 +2924,7 @@ fn resolve_callee_node(
             format!("otlp:{server_ip}:{server_port}"),
             label,
             Some(TopologyNodeKind::Service),
+            server_port,
         );
     }
     if let Some(infra) = infra_kind_for_proto(flow.app_proto) {
@@ -2844,6 +2933,7 @@ fn resolve_callee_node(
             format!("infra:{server_ip}:{server_port}"),
             label,
             Some(infra),
+            server_port,
         );
     }
     let label = if server_port > 0 {
@@ -2852,7 +2942,34 @@ fn resolve_callee_node(
         server_ip.clone()
     };
     let port_hint = infra_kind_for_port(server_port);
-    (label.clone(), label, port_hint)
+    (label.clone(), label, port_hint, server_port)
+}
+
+/// If two containers on different hosts share the exact same container name (and label),
+/// append a compact host suffix (e.g. `redis:6379 (.222)` / `redis:6379 (.232)`).
+fn disambiguate_duplicate_container_labels(nodes: &mut [TopologyNode]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for n in nodes.iter() {
+        if n.id.starts_with("ctr:") {
+            *counts.entry(n.label.clone()).or_insert(0) += 1;
+        }
+    }
+    for n in nodes.iter_mut() {
+        if let Some(rest) = n.id.strip_prefix("ctr:")
+            && counts.get(&n.label).copied().unwrap_or(0) >= 2
+            && let Some((host, _)) = rest.split_once(':')
+        {
+            let suffix = if host.chars().filter(|&c| c == '.').count() == 3 {
+                host.rsplit('.')
+                    .next()
+                    .map(|last| format!(".{last}"))
+                    .unwrap_or_else(|| host.to_string())
+            } else {
+                host.to_string()
+            };
+            n.label = format!("{} ({suffix})", n.label);
+        }
+    }
 }
 
 fn clean_capture_host_name(capture_node: &str) -> String {
@@ -3474,7 +3591,13 @@ mod tests {
         );
         assert!(folded.nodes.len() <= 5);
         assert!(folded.collapsed_node_count >= 1);
-        assert!(folded.nodes.iter().any(|n| n.id == COLLAPSED_NODE_ID));
+        assert_eq!(folded.collapsed_members.len(), folded.collapsed_node_count);
+        assert!(
+            folded
+                .nodes
+                .iter()
+                .all(|n| n.kind != TopologyNodeKind::CollapsedGroup)
+        );
 
         let anom = build_service_topology(
             &flows,
@@ -3953,7 +4076,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_node_populates_sorted_collapsed_members() {
+    fn collapsed_members_are_sorted_on_graph_without_super_hub_node() {
         let mut flows = Vec::new();
         for i in 1..=10u64 {
             flows.push(make_flow(
@@ -3979,29 +4102,19 @@ mod tests {
                 ..Default::default()
             },
         );
-        let collapsed = graph
-            .nodes
-            .iter()
-            .find(|n| n.id == COLLAPSED_NODE_ID)
-            .expect("collapsed node");
-        assert_eq!(collapsed.collapsed_member_count, graph.collapsed_node_count);
-        assert_eq!(
-            collapsed.collapsed_members.len(),
-            graph.collapsed_node_count
+        assert!(graph.collapsed_node_count >= 1);
+        assert_eq!(graph.collapsed_members.len(), graph.collapsed_node_count);
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .all(|n| n.kind != TopologyNodeKind::CollapsedGroup)
         );
-        assert_eq!(
-            collapsed.label,
-            format!("Other Nodes ({})", graph.collapsed_node_count)
-        );
-        for pair in collapsed.collapsed_members.windows(2) {
+        for pair in graph.collapsed_members.windows(2) {
             assert!(
                 (pair[0].error_count, pair[0].total_bytes)
                     >= (pair[1].error_count, pair[1].total_bytes)
             );
-        }
-        // Normal nodes must have empty collapsed_members.
-        for n in graph.nodes.iter().filter(|n| n.id != COLLAPSED_NODE_ID) {
-            assert!(n.collapsed_members.is_empty());
         }
     }
 
@@ -4381,5 +4494,119 @@ mod tests {
         assert!(svc_graph.nodes.iter().any(|n| n.label == "PG"));
         assert!(svc_graph.nodes.iter().any(|n| n.label == "Kafka :9092"));
         assert!(svc_graph.nodes.iter().any(|n| n.label == "Kafka :9093"));
+    }
+
+    #[test]
+    fn container_catalog_unifies_nat_and_builds_multilayer_service_chain() {
+        let mut cat232 = HostContainerCatalog {
+            capture_node: "root@192.40.0.232".to_string(),
+            ..HostContainerCatalog::default()
+        };
+        cat232
+            .ip_to_container
+            .insert("172.27.0.27".to_string(), "uniops-monitor".to_string());
+        cat232
+            .ip_to_container
+            .insert("172.27.0.3".to_string(), "nacos".to_string());
+        cat232
+            .ip_to_container
+            .insert("172.27.0.26".to_string(), "redis".to_string());
+        cat232
+            .host_port_to_container
+            .insert(9848, ("nacos".to_string(), 9848));
+        cat232
+            .host_port_to_container
+            .insert(6379, ("redis".to_string(), 6379));
+
+        let mut catalogs = HashMap::new();
+        catalogs.insert("root@192.40.0.232".to_string(), cat232);
+
+        // External caller -> host-mapped Nacos port (192.40.0.232:9848)
+        let f_ext_nacos = make_flow(
+            1,
+            [192, 40, 0, 222],
+            51000,
+            [192, 40, 0, 232],
+            9848,
+            AppProto::Grpc,
+            "192.40.0.232",
+            1_000_000,
+            6_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.232"),
+        );
+        // Internal container uniops-monitor -> container Nacos IP (172.27.0.3:9848)
+        let f_mon_nacos = make_flow(
+            2,
+            [172, 27, 0, 27],
+            52000,
+            [172, 27, 0, 3],
+            9848,
+            AppProto::Grpc,
+            "172.27.0.3",
+            2_000_000,
+            4_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.232"),
+        );
+        // Nacos container (172.27.0.3) -> Redis container (172.27.0.26:6379)
+        let f_nacos_redis = make_flow(
+            3,
+            [172, 27, 0, 3],
+            53000,
+            [172, 27, 0, 26],
+            6379,
+            AppProto::Redis,
+            "172.27.0.26",
+            3_000_000,
+            2_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.232"),
+        );
+        // Host-mapped Redis (192.40.0.232:6379) should also merge into the same redis:6379 node.
+        let f_ext_redis = make_flow(
+            4,
+            [192, 40, 0, 222],
+            54000,
+            [192, 40, 0, 232],
+            6379,
+            AppProto::Redis,
+            "192.40.0.232",
+            4_000_000,
+            2_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.232"),
+        );
+
+        let graph = build_service_topology(
+            &[f_ext_nacos, f_mon_nacos, f_nacos_redis, f_ext_redis],
+            &HashMap::new(),
+            &TopologyOptions {
+                container_catalogs: Some(catalogs),
+                ..Default::default()
+            },
+        );
+
+        // Expect exactly 4 unified nodes: 192.40.0.222, uniops-monitor, nacos:9848, redis:6379!
+        assert_eq!(graph.nodes.len(), 4, "got nodes: {:?}", graph.nodes);
+        let mon = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "uniops-monitor")
+            .expect("pure caller shows container name");
+        let nacos = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "nacos:9848")
+            .expect("NAT host port + container IP merged into nacos:9848");
+        let redis = graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "redis:6379")
+            .expect("NAT host port + container IP merged into redis:6379");
+        assert_eq!(redis.kind, TopologyNodeKind::Cache);
+        // Must form a 3-layer progression: caller (layer 0) -> nacos (layer 1) -> redis (layer 2)!
+        assert!(mon.layer < nacos.layer);
+        assert!(nacos.layer < redis.layer);
     }
 }

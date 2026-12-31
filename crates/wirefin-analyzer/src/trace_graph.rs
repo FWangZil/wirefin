@@ -4,7 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use wirefin_core::{
-    AppProto, Direction, FlowChain, FlowId, Severity, StageKind, TraceContext, TraceFormat,
+    AppProto, Direction, FlowChain, FlowId, HostContainerCatalog, Severity, StageKind,
+    TraceContext, TraceFormat,
 };
 use wirefin_protocol::{
     ProtocolTransaction, TxSeverity, dissect_protocol_streams, extract_caller_service_from_headers,
@@ -1515,6 +1516,129 @@ pub fn list_all_traces_with_clock_offsets(
             .then_with(|| a.trace_id.cmp(&b.trace_id))
     });
     summaries
+}
+
+fn clean_catalog_host(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let without_user = trimmed.rsplit('@').next().unwrap_or(trimmed);
+    strip_port_from_addr(without_user)
+}
+
+fn resolve_container_ip_in_catalogs(
+    ip: &str,
+    capture_node: Option<&str>,
+    catalogs: &HashMap<String, HostContainerCatalog>,
+) -> Option<String> {
+    if let Some(cn) = capture_node {
+        if let Some(cat) = catalogs.get(cn)
+            && let Some(name) = cat.ip_to_container.get(ip)
+        {
+            return Some(name.clone());
+        }
+        let clean_cn = clean_catalog_host(cn);
+        for (k, cat) in catalogs {
+            let cat_host = clean_catalog_host(if cat.capture_node.is_empty() {
+                k.as_str()
+            } else {
+                cat.capture_node.as_str()
+            });
+            if cat_host == clean_cn
+                && let Some(name) = cat.ip_to_container.get(ip)
+            {
+                return Some(name.clone());
+            }
+        }
+    }
+    let mut unique: Option<&str> = None;
+    for cat in catalogs.values() {
+        if let Some(name) = cat.ip_to_container.get(ip) {
+            match unique {
+                None => unique = Some(name.as_str()),
+                Some(prev) if prev == name.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    unique.map(str::to_string)
+}
+
+fn resolve_container_endpoint_in_catalogs(
+    endpoint: &str,
+    capture_node: Option<&str>,
+    catalogs: &HashMap<String, HostContainerCatalog>,
+) -> Option<String> {
+    let (ip, port) = endpoint
+        .rsplit_once(':')
+        .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
+        .unwrap_or((endpoint, 0));
+    if let Some(cname) = resolve_container_ip_in_catalogs(ip, capture_node, catalogs) {
+        return Some(if port > 0 {
+            format!("{cname}:{port}")
+        } else {
+            cname
+        });
+    }
+    if port > 0 {
+        for (k, cat) in catalogs {
+            let cat_host = clean_catalog_host(if cat.capture_node.is_empty() {
+                k.as_str()
+            } else {
+                cat.capture_node.as_str()
+            });
+            if cat_host == ip
+                && let Some((cname, cport)) = cat.host_port_to_container.get(&port)
+            {
+                let eff_port = if *cport > 0 { *cport } else { port };
+                return Some(format!("{cname}:{eff_port}"));
+            }
+        }
+    }
+    None
+}
+
+/// Enriches every span inside a [`TraceWaterfall`] with discovered Docker container names
+/// (`container` for callers, `container:port` for callees / NAT host-port mappings).
+pub fn apply_container_catalogs_to_waterfall(
+    wf: &mut TraceWaterfall,
+    catalogs: &HashMap<String, HostContainerCatalog>,
+) {
+    if catalogs.is_empty() {
+        return;
+    }
+    for span in &mut wf.spans {
+        let cap = span.capture_node.as_deref();
+        if let Some(caller_ctr) = resolve_container_ip_in_catalogs(&span.client_ip, cap, catalogs) {
+            span.caller_service = Some(caller_ctr);
+        }
+        if let Some(target_ctr) =
+            resolve_container_endpoint_in_catalogs(&span.endpoint, cap, catalogs)
+        {
+            span.target_service = Some(target_ctr.clone());
+            span.service_name = target_ctr;
+        }
+    }
+}
+
+/// Enriches `path_services` on [`TraceSummary`] items using discovered Docker container catalogs.
+pub fn apply_container_catalogs_to_summaries(
+    summaries: &mut [TraceSummary],
+    catalogs: &HashMap<String, HostContainerCatalog>,
+) {
+    if catalogs.is_empty() {
+        return;
+    }
+    for sum in summaries.iter_mut() {
+        let cap = (sum.nodes.len() == 1).then(|| sum.nodes[0].as_str());
+        let mut updated: Vec<String> = Vec::with_capacity(sum.path_services.len());
+        for seg in &sum.path_services {
+            let replaced = resolve_container_endpoint_in_catalogs(seg, cap, catalogs)
+                .unwrap_or_else(|| seg.clone());
+            if updated.last().is_none_or(|prev| prev != &replaced) {
+                updated.push(replaced);
+            }
+        }
+        sum.path_services = updated;
+    }
 }
 
 #[cfg(test)]

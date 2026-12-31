@@ -224,6 +224,8 @@ impl ProbeEngine {
             pid,
             oom_adj_applied,
             context_backend: self.context.backend().as_str().to_string(),
+            container_ips: self.context.container_ips().clone(),
+            host_port_containers: self.context.host_port_containers().clone(),
         }
     }
 
