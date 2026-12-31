@@ -473,6 +473,23 @@ pub fn build_service_topology(
 
     let dir = TopoServiceDir::learn(flows, &resolved_txs, options.node_clock_offsets.as_ref());
 
+    let auto_trace_flow_ids: Option<HashSet<FlowId>> = trace_filter.as_deref().and_then(|tf| {
+        if crate::causal_trace::is_auto_inferred_trace_id(tf) {
+            let ids = crate::trace_graph::build_trace_waterfall_with_clock_offsets(
+                flows,
+                tf,
+                extra_txs,
+                true,
+                options.node_clock_offsets.as_ref(),
+            )
+            .map(|wf| wf.spans.into_iter().map(|s| s.flow_id).collect())
+            .unwrap_or_default();
+            Some(ids)
+        } else {
+            None
+        }
+    });
+
     let mut filtered_noise_flows = 0usize;
     let mut considered_flows: Vec<&FlowChain> = Vec::new();
     for flow in flows {
@@ -486,10 +503,14 @@ pub fn build_service_topology(
             filtered_noise_flows += 1;
             continue;
         }
-        if let Some(ref tf) = trace_filter
-            && !flow_matches_trace(flow, extra_txs.get(&flow.id), tf)
-        {
-            continue;
+        if let Some(ref tf) = trace_filter {
+            let matched = match auto_trace_flow_ids {
+                Some(ref ids) => ids.contains(&flow.id),
+                None => flow_matches_trace(flow, extra_txs.get(&flow.id), tf),
+            };
+            if !matched {
+                continue;
+            }
         }
         considered_flows.push(flow);
     }

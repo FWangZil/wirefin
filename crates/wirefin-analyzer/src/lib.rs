@@ -1,5 +1,6 @@
 //! Flow aggregation, request/response pairing, break-event diagnostics, and pcap/pcapng I/O.
 
+pub mod causal_trace;
 pub mod demo_topology;
 pub mod engine;
 pub mod pcap;
@@ -7,6 +8,7 @@ pub mod report;
 pub mod topology;
 pub mod trace_graph;
 
+pub use causal_trace::is_auto_inferred_trace_id;
 pub use demo_topology::build_demo_topology_packets;
 pub use engine::{analyze_packets, apply_clock_offset_ns, estimate_dual_vantage_clock_offsets};
 pub use pcap::{
@@ -22,7 +24,7 @@ pub use topology::{
 pub use trace_graph::{
     TraceSpanCorrelation, TraceSpanNode, TraceSummary, TraceWaterfall, build_trace_waterfall,
     build_trace_waterfall_with_clock_offsets, build_trace_waterfall_with_options,
-    format_short_span_id, list_all_traces,
+    format_short_span_id, list_all_traces, list_all_traces_with_clock_offsets,
 };
 
 #[cfg(test)]

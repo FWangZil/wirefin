@@ -358,6 +358,7 @@ fn dto_to_trace_context(dto: &ProbeTraceDto) -> TraceContext {
         "sqlcommenter" => TraceFormat::SqlCommenter,
         "request-id" => TraceFormat::RequestId,
         "sip" => TraceFormat::SipCallId,
+        "inferred" => TraceFormat::InferredCausal,
         _ => TraceFormat::W3c,
     };
     TraceContext {

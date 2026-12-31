@@ -267,8 +267,8 @@ pub fn build_forensic_tool_system_prompt(
              可用工具（参数均为 JSON 对象，无参可传 {}）：\n\
              - get_capture_summary {}: 获取当前抓包总览（总帧数、流数、错误/警告数、协议分布、最慢流 Top 列表）。\n\
              - list_flows {\"limit\":20,\"protocol\":\"\",\"trace_id\":\"\",\"node\":\"\",\"query\":\"\",\"only_errors\":false,\"sort_by\":\"time|duration|packets|errors\"}: 按协议/Trace ID/采集节点/关键词筛选并排序流列表。\n\
-             - list_traces {\"format\":\"\",\"only_errors\":false,\"limit\":30}: 列出抓包中自动识别出的全部分布式 Trace ID（W3C traceparent / Zipkin B3 / SkyWalking sw8 / Jaeger / AWS X-Ray / X-Request-Id / Kafka RecordBatch v2 Header / SQL sqlcommenter / SIP Call-ID）。\n\
-             - get_trace_waterfall {\"trace_id\":\"...\"}: 按 parent_span_id 层级与时间偏移还原指定 Trace ID 的跨流调用瀑布树，并叠加每跳的 TCP 重传/RST/TLS 握手耗时网络诊断。\n\
+             - list_traces {\"format\":\"\",\"only_errors\":false,\"limit\":30}: 列出抓包中自动识别出的全部分布式 Trace（显式 W3C traceparent / Zipkin B3 / SkyWalking sw8 / Jaeger / AWS X-Ray / X-Request-Id / Kafka RecordBatch v2 Header / SQL sqlcommenter / SIP Call-ID，以及无头场景下基于业务键、同主机时间窗、进程亲和与多节点双视角自动串联的 `auto-*` 因果调用链，`format:\"inferred\"`）。\n\
+             - get_trace_waterfall {\"trace_id\":\"...\"}: 按 parent_span_id 或因果父子层级与时间偏移还原指定显式 Trace ID 或无头 `auto-*` 调用链的跨流瀑布树（含关联类型、置信度与原因），并叠加每跳的 TCP 重传/RST/TLS 握手耗时网络诊断。\n\
              - get_service_topology {\"granularity\":\"service|host|hybrid\",\"include_dns\":false,\"only_anomalies\":false,\"trace_id\":\"\",\"format\":\"json|mermaid\",\"max_nodes\":24}: 构建服务/主机调用拓扑图（含依赖关系、P50/P95/P99 延迟、错误率、TCP 重传/RST、Top 接口与多节点双视角传输延迟），适合回答服务依赖、架构拓扑、跨服务瓶颈与多节点抓包问题。\n\
              - get_flow_transactions {\"flow_id\":1,\"limit\":20}: 获取指定流的解码事务摘要（HTTP/gRPC/WebSocket/SIP·SDP/RTP·RTCP/Redis/MySQL/PostgreSQL/Kafka/Oracle 请求、响应、状态码、Trace Context、SQL/key/topic/Call-ID/SSRC、耗时）。\n\
              - get_flow_timeline {\"flow_id\":1,\"max_packets\":40}: 获取指定流的时间线阶段、报文间隔与异常断点。\n\

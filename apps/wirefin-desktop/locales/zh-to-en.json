@@ -582,7 +582,7 @@
   "筛选含 W3C / B3 / SW8 / Request-Id 的追踪会话": "Filter flows carrying W3C / B3 / SW8 / Request-Id",
   "跨流 Trace 瀑布": "Cross-Flow Trace Waterfall",
   "已暴露工具（18）": "Exposed Tools (18)",
-  "• list_traces           列出全抓包分布式 Trace ID（W3C/B3/SW8/ReqID/Kafka/SQL/SIP）": "• list_traces           List all distributed Trace IDs (W3C/B3/SW8/ReqID/Kafka/SQL/SIP)",
+  "• list_traces           列出全抓包分布式 Trace 与无头自动推断调用链（W3C/SW8/B3/Auto）": "• list_traces           List distributed traces & headerless auto-inferred chains (W3C/SW8/B3/Auto)",
   "• get_trace_waterfall   还原指定 Trace ID 跨流调用瀑布与 TCP/TLS 网络诊断": "• get_trace_waterfall   Build cross-flow Trace waterfall with TCP/TLS network overlays",
   "远程 SSH 抓包": "Remote SSH Capture",
   "请先填写远端主机地址或 SSH 别名": "Please enter a remote host or SSH alias first",

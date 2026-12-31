@@ -39,8 +39,8 @@ use wirefin_ai::{
 use wirefin_analyzer::{
     TraceSpanCorrelation, TraceSummary, TraceWaterfall, analyze_packets,
     build_trace_waterfall_with_clock_offsets, estimate_dual_vantage_clock_offsets,
-    format_short_span_id, list_all_traces, read_capture_with_secrets, tag_packets_with_node,
-    write_pcapng,
+    format_short_span_id, list_all_traces_with_clock_offsets, read_capture_with_secrets,
+    tag_packets_with_node, write_pcapng,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
@@ -1661,7 +1661,7 @@ pub(crate) struct WirefinApp {
     pub(crate) trace_waterfall_show_inferred: bool,
     pub(crate) trace_waterfall_calibrate_clocks: bool,
     pub(crate) trace_ctx_menu: Option<TraceCtxMenu>,
-    cached_trace_list: Option<(u64, usize, usize, Vec<TraceSummary>)>,
+    pub(crate) cached_trace_list: Option<(u64, usize, usize, bool, Vec<TraceSummary>)>,
     cached_trace_waterfall: Option<(
         u64,
         usize,
@@ -2900,8 +2900,7 @@ impl WirefinApp {
     }
 
     fn ensure_trace_modal_cached(&mut self) {
-        let trace_visible = self.trace_waterfall_open
-            || (self.topology_open && self.topology_state.active_tab == TopologyModalTab::Trace);
+        let trace_visible = self.trace_waterfall_open || self.topology_open;
         if !trace_visible {
             return;
         }
@@ -2918,11 +2917,11 @@ impl WirefinApp {
                     .map(|s| s.raw_packets_in as usize)
                     .sum::<usize>(),
             );
+        let cal_clocks = self.trace_waterfall_calibrate_clocks;
         let mut extra_txs: Option<HashMap<FlowId, Vec<ProtocolTransaction>>> = None;
 
         if let Some(tid) = self.trace_waterfall_id.clone() {
             let show_inf = self.trace_waterfall_show_inferred;
-            let cal_clocks = self.trace_waterfall_calibrate_clocks;
             let hit = self.cached_trace_waterfall.as_ref().is_some_and(
                 |(ce, cf, cp, ctid, cinf, ccal, _)| {
                     *ce == epoch
@@ -2948,7 +2947,8 @@ impl WirefinApp {
             }
         }
 
-        let need_list = self.trace_waterfall_id.is_none()
+        let need_list = self.topology_open
+            || self.trace_waterfall_id.is_none()
             || self
                 .cached_trace_waterfall
                 .as_ref()
@@ -2957,13 +2957,18 @@ impl WirefinApp {
             let hit = self
                 .cached_trace_list
                 .as_ref()
-                .is_some_and(|(ce, cf, cp, _)| {
-                    *ce == epoch && *cf == flow_count && *cp == pkt_count
+                .is_some_and(|(ce, cf, cp, ccal, _)| {
+                    *ce == epoch && *cf == flow_count && *cp == pkt_count && *ccal == cal_clocks
                 });
             if !hit {
                 let extra = extra_txs.get_or_insert_with(|| self.decrypted_txs_for_traces());
-                let traces = list_all_traces(&self.flows, extra);
-                self.cached_trace_list = Some((epoch, flow_count, pkt_count, traces));
+                let offsets = cal_clocks.then(|| self.effective_node_clock_offsets());
+                let traces = list_all_traces_with_clock_offsets(
+                    &self.flows,
+                    extra,
+                    offsets.as_ref().filter(|m| !m.is_empty()),
+                );
+                self.cached_trace_list = Some((epoch, flow_count, pkt_count, cal_clocks, traces));
             }
         }
     }
@@ -5147,6 +5152,53 @@ impl WirefinApp {
         cx.notify();
     }
 
+    fn auto_trace_membership_for_filter(&self) -> HashMap<FlowId, Vec<String>> {
+        let epoch = self.decrypt_cache_epoch;
+        let flow_count = self.flows.len();
+        let pkt_count: usize = self
+            .flows
+            .iter()
+            .map(|f| f.packet_count())
+            .sum::<usize>()
+            .saturating_add(
+                self.probe_stats
+                    .values()
+                    .map(|s| s.raw_packets_in as usize)
+                    .sum::<usize>(),
+            );
+        let cal_clocks = self.trace_waterfall_calibrate_clocks;
+        let cached_slice = self
+            .cached_trace_list
+            .as_ref()
+            .and_then(|(ce, cf, cp, ccal, list)| {
+                (*ce == epoch && *cf == flow_count && *cp == pkt_count && *ccal == cal_clocks)
+                    .then_some(list.as_slice())
+            });
+        let owned_fallback;
+        let summaries: &[TraceSummary] = if let Some(list) = cached_slice {
+            list
+        } else {
+            let extra = self.decrypted_txs_for_traces();
+            let offsets = cal_clocks.then(|| self.effective_node_clock_offsets());
+            owned_fallback = list_all_traces_with_clock_offsets(
+                &self.flows,
+                &extra,
+                offsets.as_ref().filter(|m| !m.is_empty()),
+            );
+            owned_fallback.as_slice()
+        };
+        let mut map: HashMap<FlowId, Vec<String>> = HashMap::new();
+        for s in summaries {
+            if !s.inferred {
+                continue;
+            }
+            for &fid in &s.flow_ids {
+                map.entry(fid).or_default().push(s.trace_id.clone());
+            }
+        }
+        map
+    }
+
     pub(crate) fn compute_visible_flows(&self) -> (Vec<&FlowChain>, DisplayFilterStatus) {
         match evaluate_combined_filter(&self.applied_filter_chips, &self.filter.search_text) {
             CombinedFilterPlan::Expr {
@@ -5156,6 +5208,9 @@ impl WirefinApp {
             } => {
                 let mut base_filter = self.filter.clone();
                 base_filter.search_text = extra_plain_text.unwrap_or_default();
+                let auto_traces = expr
+                    .references_trace()
+                    .then(|| self.auto_trace_membership_for_filter());
                 let list = visible_flows(
                     &self.flows,
                     &base_filter,
@@ -5163,7 +5218,7 @@ impl WirefinApp {
                     self.sort_order,
                 )
                 .into_iter()
-                .filter(|f| expr.matches(f))
+                .filter(|f| expr.matches_with_auto_traces(f, auto_traces.as_ref()))
                 .collect();
                 (list, DisplayFilterStatus::Expr(expr))
             }
@@ -13332,7 +13387,7 @@ impl WirefinApp {
                                                 .child(crate::i18n::tr("• follow_stream         导出重组流（json / text / hex）"))
                                                 .child(crate::i18n::tr("• get_dns_correlations  查询前置 DNS 解析或下游关联流"))
                                                 .child(crate::i18n::tr("• compare_flows         对比两条会话延迟、重传与事务差异"))
-                                                .child(crate::i18n::tr("• list_traces           列出全抓包分布式 Trace ID（W3C/B3/SW8/ReqID/Kafka/SQL/SIP）"))
+                                                .child(crate::i18n::tr("• list_traces           列出全抓包分布式 Trace 与无头自动推断调用链（W3C/SW8/B3/Auto）"))
                                                 .child(crate::i18n::tr("• get_trace_waterfall   还原指定 Trace ID 跨流调用瀑布与 TCP/TLS 网络诊断"))
                                                 .child(crate::i18n::tr("• get_service_topology  生成服务/节点调用拓扑图（JSON / Mermaid，含延迟与错误率）"))
                                                 .child(crate::i18n::tr("• list_interfaces       列出本机网卡与 BPF 抓包权限状态"))
@@ -28919,7 +28974,7 @@ impl WirefinApp {
         Option<Div>,
         gpui_kit::Stateful<Div>,
         SharedString,
-        Option<(String, usize)>,
+        Option<(String, usize, bool)>,
         usize,
         Option<SharedString>,
     ) {
@@ -28938,7 +28993,7 @@ impl WirefinApp {
         let all_traces: &[TraceSummary] = if active_wf.is_none() {
             self.cached_trace_list
                 .as_ref()
-                .map(|(_, _, _, list)| list.as_slice())
+                .map(|(_, _, _, _, list)| list.as_slice())
                 .unwrap_or(&[])
         } else {
             &[]
@@ -28947,7 +29002,9 @@ impl WirefinApp {
         let wf_header_meta: Option<SharedString> = active_wf.map(|wf| {
             let fmts: Vec<&str> = wf.formats.iter().map(|f| f.label()).collect();
             let mut extra = String::new();
-            if wf.inferred_spans > 0 {
+            if wf.inferred_root {
+                extra.push_str(&format!(" · ~{}%", wf.avg_confidence));
+            } else if wf.inferred_spans > 0 {
                 extra.push_str(&format!(" (+{} ~)", wf.inferred_spans));
             }
             if wf.total_gap_ms >= 2.0 {
@@ -28957,12 +29014,17 @@ impl WirefinApp {
                     wf.total_gap_ms
                 ));
             }
+            let primary_spans = if wf.inferred_root {
+                wf.total_spans
+            } else {
+                wf.explicit_spans
+            };
             SharedString::from(format!(
                 "{} · [{}] · {} flows · {} spans{} · {} err · {:.1}ms",
                 wf.trace_id,
                 fmts.join("/"),
                 wf.total_flows,
-                wf.explicit_spans,
+                primary_spans,
                 extra,
                 wf.error_spans,
                 wf.total_duration_ms
@@ -29020,7 +29082,7 @@ impl WirefinApp {
                     .text_color(pal.muted)
                     .child(
                         div()
-                            .w(px(56.))
+                            .w(px(84.))
                             .flex_shrink_0()
                             .child(self.t("trace.list_col.format")),
                     )
@@ -29076,6 +29138,13 @@ impl WirefinApp {
 
             let inferred_badge_lbl = self.t("trace.inferred_badge");
             let inferred_tip_lbl = self.t("trace.inferred_tip");
+            let auto_root_badge_lbl = self.t("trace.auto_root_badge");
+            let auto_root_tip_lbl = self.t("trace.auto_root_tip");
+            let inferred_key_badge_lbl = self.t("trace.inferred_key_badge");
+            let inferred_key_tip_lbl = self.t("trace.inferred_key_tip");
+            let inferred_win_badge_lbl = self.t("trace.inferred_win_badge");
+            let dual_vantage_badge_lbl = self.t("trace.dual_vantage_badge");
+            let dual_vantage_tip_lbl = self.t("trace.dual_vantage_tip");
             let gap_label_lbl = self.t("trace.gap_label");
             let gap_hint_lbl = self.t("trace.gap_hint");
 
@@ -29167,7 +29236,10 @@ impl WirefinApp {
 
                 let fid = span.flow_id;
                 let tx_idx = span.tx_index;
-                let is_inferred = span.correlation == TraceSpanCorrelation::InferredWindow;
+                let is_causal_root = wf.inferred_root && span.depth == 0;
+                let is_dual_vantage = span.correlation == TraceSpanCorrelation::DualVantageHop;
+                let is_biz_key = span.correlation == TraceSpanCorrelation::InferredBusinessKey;
+                let is_inferred = span.correlation.is_inferred() && !is_causal_root;
                 let indent_px = 14.0 + (span.depth.min(6) as f32) * 18.0;
                 let (st_fg, st_bg, st_bd) = match span.severity {
                     Severity::Error => (pal.red, pal.red_bg, pal.red_bd),
@@ -29178,12 +29250,61 @@ impl WirefinApp {
                     Severity::Error => pal.red,
                     Severity::Warn => pal.amber,
                     Severity::Ok => {
-                        if is_inferred {
+                        if is_biz_key {
+                            pal.green
+                        } else if is_inferred {
                             pal.violet
                         } else {
                             pal.blue
                         }
                     }
+                };
+                let corr_badge_spec: Option<(String, String, Hsla, Hsla, Hsla)> = if is_dual_vantage
+                {
+                    let tip = match span.correlation_reason.as_deref() {
+                        Some(r) => format!("{dual_vantage_tip_lbl}\n{r}"),
+                        None => dual_vantage_tip_lbl.to_string(),
+                    };
+                    Some((
+                        dual_vantage_badge_lbl.to_string(),
+                        tip,
+                        pal.blue,
+                        pal.blue_bg,
+                        pal.blue_bd,
+                    ))
+                } else if is_causal_root {
+                    Some((
+                        auto_root_badge_lbl.to_string(),
+                        auto_root_tip_lbl.to_string(),
+                        pal.amber,
+                        pal.amber_bg,
+                        pal.amber_bd,
+                    ))
+                } else if is_biz_key {
+                    let tip = match span.correlation_reason.as_deref() {
+                        Some(r) => format!("{inferred_key_tip_lbl}\n{r}"),
+                        None => inferred_key_tip_lbl.to_string(),
+                    };
+                    Some((
+                        format!("{inferred_key_badge_lbl} {}%", span.confidence),
+                        tip,
+                        pal.green,
+                        pal.green_bg,
+                        pal.green_bd,
+                    ))
+                } else if is_inferred {
+                    let label = if wf.inferred_root {
+                        format!("{inferred_win_badge_lbl} {}%", span.confidence)
+                    } else {
+                        inferred_badge_lbl.to_string()
+                    };
+                    let tip = match span.correlation_reason.as_deref() {
+                        Some(r) => format!("{inferred_tip_lbl}\n{r}"),
+                        None => inferred_tip_lbl.to_string(),
+                    };
+                    Some((label, tip, pal.muted, pal.shell, pal.border_strong))
+                } else {
+                    None
                 };
                 let left_ratio = (span.offset_ms / total_ms).clamp(0.0, 0.96) as f32;
                 let width_ratio =
@@ -29324,27 +29445,27 @@ impl WirefinApp {
                                                 pal.violet_bd
                                             },
                                         ))
-                                        .when(is_inferred, |row| {
-                                            row.child(
-                                                div()
-                                                    .id(("trace-inferred-badge", idx))
-                                                    .flex_shrink_0()
-                                                    .tooltip(move |window, cx| {
-                                                        wf_help_tooltip(
-                                                            inferred_tip_lbl,
-                                                            pal,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .child(pill_badge(
-                                                        inferred_badge_lbl,
-                                                        pal.muted,
-                                                        pal.shell,
-                                                        pal.border_strong,
-                                                    )),
-                                            )
-                                        })
+                                        .when_some(
+                                            corr_badge_spec,
+                                            |row, (badge_txt, tip_txt, bfg, bbg, bbd)| {
+                                                row.child(
+                                                    div()
+                                                        .id(("trace-inferred-badge", idx))
+                                                        .flex_shrink_0()
+                                                        .tooltip(move |window, cx| {
+                                                            wf_help_tooltip(
+                                                                tip_txt.clone(),
+                                                                pal,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .child(pill_badge(
+                                                            badge_txt, bfg, bbg, bbd,
+                                                        )),
+                                                )
+                                            },
+                                        )
                                         .child(
                                             div()
                                                 .flex_shrink_0()
@@ -29478,14 +29599,20 @@ impl WirefinApp {
                     ),
             );
         } else {
+            let auto_list_tip = self.t("trace.auto_list_tip");
             for (idx, summary) in all_traces.iter().take(200).enumerate() {
                 let tid_click = summary.trace_id.clone();
-                let fmts_str = summary
-                    .formats
-                    .iter()
-                    .map(|f| f.label())
-                    .collect::<Vec<_>>()
-                    .join("/");
+                let fmts_str = if summary.inferred {
+                    format!("Auto {}%", summary.avg_confidence)
+                } else {
+                    summary
+                        .formats
+                        .iter()
+                        .map(|f| f.label())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                };
+                let is_auto_trace = summary.inferred;
                 let protos_str = summary.protocols.join(" · ");
                 let has_err = summary.error_spans > 0;
                 let has_retrans = summary.total_retransmissions > 0;
@@ -29531,15 +29658,29 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(56.))
+                                .id(("trace-list-fmt", idx))
+                                .w(px(84.))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
+                                .when(is_auto_trace, |el| {
+                                    el.tooltip(move |window, cx| {
+                                        wf_help_tooltip(auto_list_tip, pal, window, cx)
+                                    })
+                                })
                                 .child(pill_badge(
                                     fmts_str,
-                                    pal.violet,
-                                    pal.violet_bg,
-                                    pal.violet_bd,
+                                    if is_auto_trace { pal.amber } else { pal.violet },
+                                    if is_auto_trace {
+                                        pal.amber_bg
+                                    } else {
+                                        pal.violet_bg
+                                    },
+                                    if is_auto_trace {
+                                        pal.amber_bd
+                                    } else {
+                                        pal.violet_bd
+                                    },
                                 )),
                         )
                         .child(
@@ -29654,7 +29795,8 @@ impl WirefinApp {
             }
         }
 
-        let wf_header_controls = active_wf.map(|w| (w.trace_id.clone(), w.inferred_available));
+        let wf_header_controls =
+            active_wf.map(|w| (w.trace_id.clone(), w.inferred_available, w.inferred_root));
         let trace_total_count = all_traces.len();
         let footer_summary: SharedString = if let Some(wf) = active_wf {
             SharedString::from(format!(
@@ -29724,7 +29866,7 @@ impl WirefinApp {
                 modal_card("trace-wf-card", ModalTier::Wide, pal)
                     .child({
                         let mut hdr = modal_header_bar(pal);
-                        if let Some((ref tid, _)) = wf_header_controls {
+                        if let Some((ref tid, _, _)) = wf_header_controls {
                             let tid_hdr_ctx = tid.clone();
                             hdr = hdr.on_mouse_down(
                                 MouseButton::Right,
@@ -29802,96 +29944,112 @@ impl WirefinApp {
                                     )
                                 }),
                         )
-                        .when_some(wf_header_controls, |bar, (_, inferred_avail)| {
-                            let label_text = if inferred_avail > 0 {
-                                format!("{inferred_toggle_lbl} ({inferred_avail})")
-                            } else {
-                                inferred_toggle_lbl.to_string()
-                            };
-                            bar.when(is_multi_node, |b| {
-                                b.child(
-                                    h_flex()
-                                        .id("trace-wf-clock-cal-toggle")
-                                        .flex_shrink_0()
-                                        .h(tokens::CONTROL_H_SM)
-                                        .px(tokens::SPACE_2)
-                                        .gap(tokens::SPACE_1_5)
-                                        .items_center()
-                                        .rounded(tokens::RADIUS_MD)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(pal.surface_hover))
-                                        .tooltip(move |window, cx| {
-                                            wf_help_tooltip(cal_clocks_tip, pal, window, cx)
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _window, cx| {
-                                                cx.stop_propagation();
-                                                this.trace_waterfall_calibrate_clocks =
-                                                    !this.trace_waterfall_calibrate_clocks;
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(tokens::FONT_CAPTION)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if cal_clocks {
-                                                    pal.fg
-                                                } else {
-                                                    pal.muted
-                                                })
-                                                .child(cal_clocks_lbl),
-                                        )
-                                        .child(mac_switch(
-                                            "trace-wf-clock-cal-switch",
-                                            cal_clocks,
-                                            pal,
-                                        )),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .id("trace-wf-inferred-toggle")
-                                    .flex_shrink_0()
-                                    .h(tokens::CONTROL_H_SM)
-                                    .px(tokens::SPACE_2)
-                                    .gap(tokens::SPACE_1_5)
-                                    .items_center()
-                                    .rounded(tokens::RADIUS_MD)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(pal.surface_hover))
-                                    .tooltip(move |window, cx| {
-                                        wf_help_tooltip(inferred_tip, pal, window, cx)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.trace_waterfall_show_inferred =
-                                                !this.trace_waterfall_show_inferred;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if show_inferred {
-                                                pal.fg
-                                            } else {
-                                                pal.muted
+                        .when_some(
+                            wf_header_controls,
+                            |bar, (_, inferred_avail, inferred_root)| {
+                                let label_text = if inferred_avail > 0 {
+                                    format!("{inferred_toggle_lbl} ({inferred_avail})")
+                                } else {
+                                    inferred_toggle_lbl.to_string()
+                                };
+                                bar.when(is_multi_node, |b| {
+                                    b.child(
+                                        h_flex()
+                                            .id("trace-wf-clock-cal-toggle")
+                                            .flex_shrink_0()
+                                            .h(tokens::CONTROL_H_SM)
+                                            .px(tokens::SPACE_2)
+                                            .gap(tokens::SPACE_1_5)
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(pal.surface_hover))
+                                            .tooltip(move |window, cx| {
+                                                wf_help_tooltip(cal_clocks_tip, pal, window, cx)
                                             })
-                                            .child(SharedString::from(label_text)),
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.trace_waterfall_calibrate_clocks =
+                                                        !this.trace_waterfall_calibrate_clocks;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if cal_clocks {
+                                                        pal.fg
+                                                    } else {
+                                                        pal.muted
+                                                    })
+                                                    .child(cal_clocks_lbl),
+                                            )
+                                            .child(mac_switch(
+                                                "trace-wf-clock-cal-switch",
+                                                cal_clocks,
+                                                pal,
+                                            )),
                                     )
-                                    .child(mac_switch(
-                                        "trace-wf-inferred-switch",
-                                        show_inferred,
-                                        pal,
-                                    )),
-                            )
-                            .child(div().w(px(1.)).h(px(14.)).flex_shrink_0().bg(pal.border))
-                        })
+                                })
+                                .when(!inferred_root, |b| {
+                                    b.child(
+                                        h_flex()
+                                            .id("trace-wf-inferred-toggle")
+                                            .flex_shrink_0()
+                                            .h(tokens::CONTROL_H_SM)
+                                            .px(tokens::SPACE_2)
+                                            .gap(tokens::SPACE_1_5)
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(pal.surface_hover))
+                                            .tooltip(move |window, cx| {
+                                                wf_help_tooltip(inferred_tip, pal, window, cx)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.trace_waterfall_show_inferred =
+                                                        !this.trace_waterfall_show_inferred;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if show_inferred {
+                                                        pal.fg
+                                                    } else {
+                                                        pal.muted
+                                                    })
+                                                    .child(SharedString::from(label_text)),
+                                            )
+                                            .child(mac_switch(
+                                                "trace-wf-inferred-switch",
+                                                show_inferred,
+                                                pal,
+                                            )),
+                                    )
+                                })
+                                .when(
+                                    is_multi_node || !inferred_root,
+                                    |b| {
+                                        b.child(
+                                            div()
+                                                .w(px(1.))
+                                                .h(px(14.))
+                                                .flex_shrink_0()
+                                                .bg(pal.border),
+                                        )
+                                    },
+                                )
+                            },
+                        )
                         .child(
                             modal_close_btn("trace-wf-close", pal).on_mouse_down(
                                 MouseButton::Left,

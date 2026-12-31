@@ -13,6 +13,7 @@ pub enum TraceFormat {
     SqlCommenter,
     RequestId,
     SipCallId,
+    InferredCausal,
 }
 
 impl TraceFormat {
@@ -27,6 +28,7 @@ impl TraceFormat {
             Self::SqlCommenter => "sqlcommenter",
             Self::RequestId => "request-id",
             Self::SipCallId => "sip",
+            Self::InferredCausal => "inferred",
         }
     }
 
@@ -41,6 +43,7 @@ impl TraceFormat {
             Self::SqlCommenter => "SQL",
             Self::RequestId => "ReqID",
             Self::SipCallId => "SIP",
+            Self::InferredCausal => "Auto",
         }
     }
 }

@@ -12,24 +12,34 @@ use wirefin_protocol::{
 };
 
 const MAX_INFERRED_SPANS: usize = 24;
-const MIN_DISPLAY_GAP_MS: f64 = 2.0;
+pub(crate) const MIN_DISPLAY_GAP_MS: f64 = 2.0;
 
 /// How a span was correlated into a [`TraceWaterfall`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceSpanCorrelation {
     /// Explicitly matched via a distributed trace header (`traceparent`, `sw8`, `X-B3-*`, etc.).
     Explicit,
+    /// Heuristically linked via a shared business key (e.g. `order_id`, `request_id`, Redis key).
+    InferredBusinessKey,
     /// Heuristically matched headless downstream call (MySQL/PostgreSQL/Redis/DNS/Oracle/Kafka)
     /// initiated by a participating host inside this trace's active time window.
     InferredWindow,
+    /// Same logical 5-tuple hop observed across distinct capture vantage nodes.
+    DualVantageHop,
 }
 
 impl TraceSpanCorrelation {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Explicit => "explicit",
+            Self::InferredBusinessKey => "inferred_key",
             Self::InferredWindow => "inferred_window",
+            Self::DualVantageHop => "dual_vantage",
         }
+    }
+
+    pub const fn is_inferred(self) -> bool {
+        matches!(self, Self::InferredBusinessKey | Self::InferredWindow)
     }
 }
 
@@ -73,6 +83,8 @@ pub struct TraceSummary {
     pub end_ns: u64,
     pub total_duration_ms: f64,
     pub total_retransmissions: u32,
+    pub inferred: bool,
+    pub avg_confidence: u8,
 }
 
 /// One span row inside a cross-flow [`TraceWaterfall`].
@@ -83,6 +95,8 @@ pub struct TraceSpanNode {
     /// Capture vantage node where this span's packets were observed (if multi-node / labeled).
     pub capture_node: Option<String>,
     pub correlation: TraceSpanCorrelation,
+    pub confidence: u8,
+    pub correlation_reason: Option<String>,
     pub protocol: String,
     pub service_name: String,
     pub caller_service: Option<String>,
@@ -123,17 +137,19 @@ pub struct TraceWaterfall {
     pub end_ns: u64,
     pub total_duration_ms: f64,
     pub total_gap_ms: f64,
+    pub inferred_root: bool,
+    pub avg_confidence: u8,
     pub spans: Vec<TraceSpanNode>,
 }
 
-struct FlowNetOverlay {
-    retransmissions: u32,
-    resets: u32,
-    tls_handshake_ms: Option<f64>,
-    hint: Option<String>,
+pub(crate) struct FlowNetOverlay {
+    pub(crate) retransmissions: u32,
+    pub(crate) resets: u32,
+    pub(crate) tls_handshake_ms: Option<f64>,
+    pub(crate) hint: Option<String>,
 }
 
-fn compute_network_overlay(flow: &FlowChain) -> FlowNetOverlay {
+pub(crate) fn compute_network_overlay(flow: &FlowChain) -> FlowNetOverlay {
     let mut retransmissions = 0u32;
     let mut resets = 0u32;
     let mut tls_handshake_ms: Option<f64> = None;
@@ -183,7 +199,7 @@ fn compute_network_overlay(flow: &FlowChain) -> FlowNetOverlay {
     }
 }
 
-fn resolve_txs_for_flow(
+pub(crate) fn resolve_txs_for_flow(
     flow: &FlowChain,
     extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
 ) -> Vec<ProtocolTransaction> {
@@ -200,7 +216,7 @@ fn resolve_txs_for_flow(
     dissect_protocol_streams(&streams.outbound, &streams.inbound, scheme, hint_h2).transactions
 }
 
-fn tx_time_window(flow: &FlowChain, tx: &ProtocolTransaction) -> (u64, u64) {
+pub(crate) fn tx_time_window(flow: &FlowChain, tx: &ProtocolTransaction) -> (u64, u64) {
     let mut min_ts: Option<u64> = None;
     let mut max_ts: Option<u64> = None;
     for side in [&tx.request, &tx.response].into_iter().flatten() {
@@ -220,7 +236,7 @@ fn tx_time_window(flow: &FlowChain, tx: &ProtocolTransaction) -> (u64, u64) {
     (start, end)
 }
 
-fn severity_from_tx(sev: TxSeverity) -> Severity {
+pub(crate) fn severity_from_tx(sev: TxSeverity) -> Severity {
     match sev {
         TxSeverity::Error => Severity::Error,
         TxSeverity::Warn => Severity::Warn,
@@ -279,7 +295,7 @@ fn parse_sw8_target_service(trace: &TraceContext) -> Option<String> {
     }
 }
 
-fn strip_port_from_addr(addr: &str) -> &str {
+pub(crate) fn strip_port_from_addr(addr: &str) -> &str {
     let trimmed = addr.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((v6, _)) = rest.split_once(']') {
@@ -362,13 +378,16 @@ fn routes_match(parent_endpoint: Option<&str>, target: &str) -> bool {
 }
 
 #[derive(Default, Clone)]
-struct ServiceDirectory {
+pub(crate) struct ServiceDirectory {
     endpoint_to_service: HashMap<String, String>,
     ip_to_services: HashMap<String, BTreeSet<String>>,
 }
 
 impl ServiceDirectory {
-    fn learn(flows: &[FlowChain], extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>) -> Self {
+    pub(crate) fn learn(
+        flows: &[FlowChain],
+        extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+    ) -> Self {
         let mut dir = Self::default();
         for flow in flows {
             let server_ep = flow.key.server.to_string();
@@ -499,7 +518,7 @@ impl ServiceDirectory {
         }
     }
 
-    fn resolve_target_service(
+    pub(crate) fn resolve_target_service(
         &self,
         flow: &FlowChain,
         trace: Option<&TraceContext>,
@@ -527,7 +546,7 @@ impl ServiceDirectory {
         }
     }
 
-    fn single_service_for_ip(&self, ip: &str) -> Option<String> {
+    pub(crate) fn single_service_for_ip(&self, ip: &str) -> Option<String> {
         let svcs = self.ip_to_services.get(ip)?;
         if svcs.len() == 1 {
             svcs.iter().next().cloned()
@@ -564,7 +583,7 @@ fn synthetic_inferred_trace(trace_id: &str, proto: &str) -> TraceContext {
     }
 }
 
-fn calibrate_flow_ts(
+pub(crate) fn calibrate_flow_ts(
     flow: &FlowChain,
     ts_ns: u64,
     node_clock_offsets: Option<&HashMap<String, i64>>,
@@ -678,6 +697,8 @@ fn collect_inferred_downstream_spans(
                         tx_index: None,
                         capture_node: flow.capture_node.clone(),
                         correlation: TraceSpanCorrelation::InferredWindow,
+                        confidence: 75,
+                        correlation_reason: Some("same-host window".to_string()),
                         protocol: "DNS".to_string(),
                         service_name: flow.service_name.clone(),
                         caller_service: caller_service.clone(),
@@ -731,6 +752,8 @@ fn collect_inferred_downstream_spans(
                 tx_index: Some(tx_idx),
                 capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::InferredWindow,
+                confidence: 75,
+                correlation_reason: Some("same-host window".to_string()),
                 protocol: tx.kind.label().to_string(),
                 service_name: flow.service_name.clone(),
                 caller_service: caller_service.clone(),
@@ -764,6 +787,8 @@ fn collect_inferred_downstream_spans(
                 tx_index: None,
                 capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::InferredWindow,
+                confidence: 75,
+                correlation_reason: Some("same-host window".to_string()),
                 protocol: flow.app_proto.label().to_string(),
                 service_name: flow.service_name.clone(),
                 caller_service,
@@ -837,6 +862,14 @@ pub fn build_trace_waterfall_with_clock_offsets(
     include_inferred: bool,
     node_clock_offsets: Option<&HashMap<String, i64>>,
 ) -> Option<TraceWaterfall> {
+    if crate::causal_trace::is_auto_inferred_trace_id(trace_id) {
+        return crate::causal_trace::build_causal_trace_waterfall(
+            flows,
+            trace_id,
+            extra_txs,
+            node_clock_offsets,
+        );
+    }
     build_trace_waterfall_inner(
         flows,
         trace_id,
@@ -947,6 +980,8 @@ fn build_trace_waterfall_inner(
                 tx_index: Some(tx_idx),
                 capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::Explicit,
+                confidence: 100,
+                correlation_reason: None,
                 protocol: tx.kind.label().to_string(),
                 service_name: flow.service_name.clone(),
                 caller_service,
@@ -1002,6 +1037,8 @@ fn build_trace_waterfall_inner(
                 tx_index: None,
                 capture_node: flow.capture_node.clone(),
                 correlation: TraceSpanCorrelation::Explicit,
+                confidence: 100,
+                correlation_reason: None,
                 protocol: flow.app_proto.label().to_string(),
                 service_name: flow.service_name.clone(),
                 caller_service,
@@ -1280,6 +1317,8 @@ fn build_trace_waterfall_inner(
         end_ns,
         total_duration_ms,
         total_gap_ms,
+        inferred_root: false,
+        avg_confidence: 100,
         spans,
     })
 }
@@ -1289,6 +1328,16 @@ fn build_trace_waterfall_inner(
 pub fn list_all_traces(
     flows: &[FlowChain],
     extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+) -> Vec<TraceSummary> {
+    list_all_traces_with_clock_offsets(flows, extra_txs, None)
+}
+
+/// Aggregates explicit distributed traces and headerless auto-inferred causal call chains
+/// across `flows` and `extra_txs`, applying optional per-node clock offsets.
+pub fn list_all_traces_with_clock_offsets(
+    flows: &[FlowChain],
+    extra_txs: &HashMap<FlowId, Vec<ProtocolTransaction>>,
+    node_clock_offsets: Option<&HashMap<String, i64>>,
 ) -> Vec<TraceSummary> {
     // Single-pass index: trace_id_lower -> (original_casing, candidate flow indices).
     let mut trace_index: HashMap<String, (String, Vec<usize>)> = HashMap::new();
@@ -1322,10 +1371,6 @@ pub fn list_all_traces(
         }
     }
 
-    if trace_index.is_empty() {
-        return Vec::new();
-    }
-
     // Dissect each traced flow at most once across all traces (O(F) instead of O(T * F)).
     let mut merged_txs: HashMap<FlowId, Vec<ProtocolTransaction>> =
         HashMap::with_capacity(traced_flow_indices.len());
@@ -1347,7 +1392,7 @@ pub fn list_all_traces(
             false,
             Some(&service_dir),
             Some(&candidate_indices),
-            None,
+            node_clock_offsets,
         ) {
             let mut flow_ids: BTreeSet<FlowId> = BTreeSet::new();
             let mut protos: BTreeSet<String> = BTreeSet::new();
@@ -1386,13 +1431,25 @@ pub fn list_all_traces(
                 end_ns: wf.end_ns,
                 total_duration_ms: wf.total_duration_ms,
                 total_retransmissions,
+                inferred: false,
+                avg_confidence: 100,
             });
         }
     }
 
+    // Synthesize headerless causal call chains for flows/txs without explicit trace headers.
+    let causal = crate::causal_trace::discover_causal_trace_summaries(
+        flows,
+        extra_txs,
+        &service_dir,
+        node_clock_offsets,
+    );
+    summaries.extend(causal);
+
     summaries.sort_by(|a, b| {
         a.start_ns
             .cmp(&b.start_ns)
+            .then_with(|| a.inferred.cmp(&b.inferred))
             .then_with(|| a.trace_id.cmp(&b.trace_id))
     });
     summaries

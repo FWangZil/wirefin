@@ -155,11 +155,36 @@ impl CmpOp {
 }
 
 impl FilterExpr {
-    pub fn matches(&self, flow: &FlowChain) -> bool {
+    /// Returns `true` if this filter expression references trace metadata (`trace`, `trace.id`, `trace.format`).
+    pub fn references_trace(&self) -> bool {
         match self {
-            Self::And(a, b) => a.matches(flow) && b.matches(flow),
-            Self::Or(a, b) => a.matches(flow) || b.matches(flow),
-            Self::Not(inner) => !inner.matches(flow),
+            Self::And(a, b) | Self::Or(a, b) => a.references_trace() || b.references_trace(),
+            Self::Not(inner) => inner.references_trace(),
+            Self::TracePresent | Self::TraceId(_) | Self::TraceFormat(_) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn matches(&self, flow: &FlowChain) -> bool {
+        self.matches_with_auto_traces(flow, None)
+    }
+
+    pub fn matches_with_auto_traces(
+        &self,
+        flow: &FlowChain,
+        auto_traces: Option<&std::collections::HashMap<wirefin_core::FlowId, Vec<String>>>,
+    ) -> bool {
+        match self {
+            Self::And(a, b) => {
+                a.matches_with_auto_traces(flow, auto_traces)
+                    && b.matches_with_auto_traces(flow, auto_traces)
+            }
+            Self::Or(a, b) => {
+                a.matches_with_auto_traces(flow, auto_traces)
+                    || b.matches_with_auto_traces(flow, auto_traces)
+            }
+            Self::Not(inner) => !inner.matches_with_auto_traces(flow, auto_traces),
             Self::Proto(p) => match p {
                 ProtoFilter::Tcp => flow.key.proto == TransportProto::Tcp,
                 ProtoFilter::Udp => flow.key.proto == TransportProto::Udp,
@@ -368,8 +393,18 @@ impl FilterExpr {
                         })
                     })
             }
-            Self::TracePresent => flow.has_trace(),
-            Self::TraceId(needle) => flow.has_trace_id(needle),
+            Self::TracePresent => {
+                flow.has_trace() || auto_traces.is_some_and(|m| m.contains_key(&flow.id))
+            }
+            Self::TraceId(needle) => {
+                flow.has_trace_id(needle)
+                    || auto_traces.is_some_and(|m| {
+                        m.get(&flow.id).is_some_and(|ids| {
+                            ids.iter()
+                                .any(|id| id.to_ascii_lowercase().contains(needle))
+                        })
+                    })
+            }
             Self::TraceSpan(needle) => flow.traces.iter().any(|t| {
                 t.span_id
                     .as_deref()
@@ -378,10 +413,14 @@ impl FilterExpr {
                         .as_deref()
                         .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
             }),
-            Self::TraceFormat(expected) => flow.traces.iter().any(|t| {
-                t.format.code().eq_ignore_ascii_case(expected)
-                    || t.format.label().eq_ignore_ascii_case(expected)
-            }),
+            Self::TraceFormat(expected) => {
+                flow.traces.iter().any(|t| {
+                    t.format.code().eq_ignore_ascii_case(expected)
+                        || t.format.label().eq_ignore_ascii_case(expected)
+                }) || ((expected.eq_ignore_ascii_case("inferred")
+                    || expected.eq_ignore_ascii_case("auto"))
+                    && auto_traces.is_some_and(|m| m.contains_key(&flow.id)))
+            }
             Self::RtpSsrc(needle) => flow
                 .stages
                 .iter()
@@ -1867,6 +1906,7 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
             ("sqlcommenter", "SQL 注释 Trace"),
             ("request-id", "X-Request-Id / Correlation-Id"),
             ("sip", "SIP Call-ID"),
+            ("inferred", "无头因果推断调用链 (Auto)"),
         ],
         FieldKind::Node => &[("\"gw-01\"", "按采集节点名过滤")],
         FieldKind::RtpSsrc => &[("\"0x\"", "十六进制或国标十进制 SSRC")],
@@ -3291,5 +3331,61 @@ mod tests {
         assert!(ctx.nodes.contains(&"order-02".to_string()));
         let sugs = suggest_completions_with_context("node == ", &ctx);
         assert!(sugs.iter().any(|s| s.label == "\"gw-01\""));
+    }
+
+    #[test]
+    fn matches_auto_inferred_causal_trace_filters() {
+        let f1 = make_test_flow(
+            1,
+            TransportProto::Tcp,
+            "10.0.0.1",
+            50001,
+            "10.0.0.10",
+            8080,
+            50,
+            1,
+            "gateway",
+            "POST /orders",
+            None,
+        );
+        let f2 = make_test_flow(
+            2,
+            TransportProto::Tcp,
+            "10.0.0.10",
+            50002,
+            "10.0.0.20",
+            3306,
+            20,
+            2,
+            "mysql",
+            "SELECT",
+            None,
+        );
+        let mut auto_map = std::collections::HashMap::new();
+        auto_map.insert(f1.id, vec!["auto-f1-t0".to_string()]);
+
+        let DisplayFilterStatus::Expr(e_id) = parse_display_filter("trace.id == \"auto-f1-t0\"")
+        else {
+            panic!("trace.id == auto-f1-t0 should parse");
+        };
+        assert!(e_id.references_trace());
+        assert!(!e_id.matches(&f1));
+        assert!(e_id.matches_with_auto_traces(&f1, Some(&auto_map)));
+        assert!(!e_id.matches_with_auto_traces(&f2, Some(&auto_map)));
+
+        let DisplayFilterStatus::Expr(e_fmt) = parse_display_filter("trace.format == inferred")
+        else {
+            panic!("trace.format == inferred should parse");
+        };
+        assert!(e_fmt.references_trace());
+        assert!(e_fmt.matches_with_auto_traces(&f1, Some(&auto_map)));
+        assert!(!e_fmt.matches_with_auto_traces(&f2, Some(&auto_map)));
+
+        let DisplayFilterStatus::Expr(e_present) = parse_display_filter("trace") else {
+            panic!("trace should parse");
+        };
+        assert!(e_present.references_trace());
+        assert!(e_present.matches_with_auto_traces(&f1, Some(&auto_map)));
+        assert!(!e_present.matches_with_auto_traces(&f2, Some(&auto_map)));
     }
 }

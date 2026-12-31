@@ -1,6 +1,6 @@
 //! Headless MCP stdio/HTTP server exposing 15 forensic tools + 4 optional live capture tools.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -15,8 +15,9 @@ use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
 use wirefin_analyzer::{
     TopologyGranularity, TopologyOptions, analyze_packets, build_service_topology,
-    build_trace_waterfall_with_options, estimate_dual_vantage_clock_offsets, list_all_traces,
-    read_capture_with_secrets, write_pcapng,
+    build_trace_waterfall_with_clock_offsets, estimate_dual_vantage_clock_offsets,
+    is_auto_inferred_trace_id, list_all_traces_with_clock_offsets, read_capture_with_secrets,
+    write_pcapng,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{
@@ -627,6 +628,26 @@ impl McpServer {
             })
         };
 
+        let auto_trace_flow_ids: Option<HashSet<FlowId>> =
+            trace_id_filter.as_deref().and_then(|tid| {
+                if is_auto_inferred_trace_id(tid) {
+                    let extra_txs = self.collect_decrypted_txs();
+                    let clock_offsets = estimate_dual_vantage_clock_offsets(&self.flows);
+                    let ids = build_trace_waterfall_with_clock_offsets(
+                        &self.flows,
+                        tid,
+                        &extra_txs,
+                        true,
+                        (!clock_offsets.is_empty()).then_some(&clock_offsets),
+                    )
+                    .map(|wf| wf.spans.into_iter().map(|s| s.flow_id).collect())
+                    .unwrap_or_default();
+                    Some(ids)
+                } else {
+                    None
+                }
+            });
+
         let mut matched: Vec<&FlowChain> = self
             .flows
             .iter()
@@ -639,10 +660,14 @@ impl McpServer {
                 {
                     return false;
                 }
-                if let Some(ref tid) = trace_id_filter
-                    && !flow.has_trace_id(tid)
-                {
-                    return false;
+                if let Some(ref tid) = trace_id_filter {
+                    let trace_matched = match auto_trace_flow_ids {
+                        Some(ref ids) => ids.contains(&flow.id),
+                        None => flow.has_trace_id(tid),
+                    };
+                    if !trace_matched {
+                        return false;
+                    }
                 }
                 if let Some(ref nf) = node_filter {
                     let matches_node = flow
@@ -1820,7 +1845,12 @@ impl McpServer {
             .unwrap_or(false);
 
         let extra_txs = self.collect_decrypted_txs();
-        let all = list_all_traces(&self.flows, &extra_txs);
+        let clock_offsets = estimate_dual_vantage_clock_offsets(&self.flows);
+        let all = list_all_traces_with_clock_offsets(
+            &self.flows,
+            &extra_txs,
+            (!clock_offsets.is_empty()).then_some(&clock_offsets),
+        );
         let filtered: Vec<_> = all
             .into_iter()
             .filter(|t| {
@@ -1847,6 +1877,8 @@ impl McpServer {
                 json!({
                     "trace_id": t.trace_id,
                     "formats": t.formats.iter().map(|f| f.code()).collect::<Vec<_>>(),
+                    "inferred": t.inferred,
+                    "avg_confidence": t.avg_confidence,
                     "flow_ids": t.flow_ids.iter().map(|f| f.0).collect::<Vec<_>>(),
                     "span_count": t.span_count,
                     "error_spans": t.error_spans,
@@ -1884,9 +1916,14 @@ impl McpServer {
             .unwrap_or(true);
 
         let extra_txs = self.collect_decrypted_txs();
-        let Some(wf) =
-            build_trace_waterfall_with_options(&self.flows, trace_id, &extra_txs, include_inferred)
-        else {
+        let clock_offsets = estimate_dual_vantage_clock_offsets(&self.flows);
+        let Some(wf) = build_trace_waterfall_with_clock_offsets(
+            &self.flows,
+            trace_id,
+            &extra_txs,
+            include_inferred,
+            (!clock_offsets.is_empty()).then_some(&clock_offsets),
+        ) else {
             return Err(format!("trace not found: {trace_id}"));
         };
 
@@ -1897,6 +1934,8 @@ impl McpServer {
                 json!({
                     "depth": s.depth,
                     "correlation": s.correlation.as_str(),
+                    "confidence": s.confidence,
+                    "correlation_reason": s.correlation_reason,
                     "flow_id": s.flow_id.0,
                     "tx_index": s.tx_index,
                     "protocol": s.protocol,
@@ -1929,6 +1968,8 @@ impl McpServer {
         let payload = json!({
             "trace_id": wf.trace_id,
             "formats": wf.formats.iter().map(|f| f.code()).collect::<Vec<_>>(),
+            "inferred_root": wf.inferred_root,
+            "avg_confidence": wf.avg_confidence,
             "total_flows": wf.total_flows,
             "total_spans": wf.total_spans,
             "explicit_spans": wf.explicit_spans,
@@ -3357,11 +3398,11 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "list_traces",
-            "description": "List all distributed Trace IDs (W3C traceparent, Zipkin B3, SkyWalking sw8, Jaeger, AWS X-Ray, X-Request-Id, Kafka RecordBatch v2 headers, SQL sqlcommenter, SIP Call-ID) discovered across all captured flows",
+            "description": "List all distributed traces across captured flows: explicit Trace IDs (W3C traceparent, Zipkin B3, SkyWalking sw8, Jaeger, AWS X-Ray, X-Request-Id, Kafka RecordBatch v2 headers, SQL sqlcommenter, SIP Call-ID) plus headerless auto-inferred causal call chains (format: \"inferred\", trace_id: \"auto-*\") reconstructed from business keys, calibrated time-window containment, PID affinity, and dual-vantage 5-tuples",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": { "type": "string", "enum": ["w3c", "b3", "sw8", "jaeger", "xray", "sqlcommenter", "request-id", "sip"] },
+                    "format": { "type": "string", "enum": ["w3c", "b3", "sw8", "jaeger", "xray", "sqlcommenter", "request-id", "sip", "inferred"] },
                     "only_errors": { "type": "boolean" },
                     "limit": { "type": "integer" }
                 }
@@ -3369,7 +3410,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "get_trace_waterfall",
-            "description": "Build a cross-flow distributed trace waterfall for one trace_id, ordering HTTP/gRPC/Kafka/SQL/SIP spans by parent hierarchy (including SkyWalking sw8 containment & service topology), highlighting idle gaps, optionally correlating same-host time-window DB/Redis/DNS calls (include_inferred, default true), and overlaying TCP retransmission/RST/TLS diagnostics",
+            "description": "Build a cross-flow distributed trace waterfall for either an explicit trace_id or a headerless auto-inferred causal trace_id (auto-*), reporting span hierarchy, correlation type, confidence %, correlation_reason, idle gaps, optional same-host DB/Redis/DNS correlation (include_inferred, default true), and TCP retransmission/RST/TLS network overlays",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3534,5 +3575,139 @@ mod tests {
                 Some(first_flow_id)
             );
         }
+    }
+
+    #[test]
+    fn mcp_discovers_and_queries_headerless_causal_trace() {
+        use wirefin_core::LinkType;
+
+        fn eth_ipv4_tcp(
+            id: u64,
+            ts_ms: u64,
+            src_ip: [u8; 4],
+            dst_ip: [u8; 4],
+            sport: u16,
+            dport: u16,
+            seq: u32,
+            flags: u8,
+            payload: &[u8],
+        ) -> RawPacket {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&[0xaa; 6]);
+            frame.extend_from_slice(&[0xbb; 6]);
+            frame.extend_from_slice(&0x0800u16.to_be_bytes());
+            let l4_len = 20 + payload.len();
+            frame.push(0x45);
+            frame.push(0x00);
+            frame.extend_from_slice(&((20 + l4_len) as u16).to_be_bytes());
+            frame.extend_from_slice(&[0, 1, 0, 0, 64, 6, 0, 0]);
+            frame.extend_from_slice(&src_ip);
+            frame.extend_from_slice(&dst_ip);
+            frame.extend_from_slice(&sport.to_be_bytes());
+            frame.extend_from_slice(&dport.to_be_bytes());
+            frame.extend_from_slice(&seq.to_be_bytes());
+            frame.extend_from_slice(&0u32.to_be_bytes());
+            frame.push(0x50);
+            frame.push(flags);
+            frame.extend_from_slice(&65535u16.to_be_bytes());
+            frame.extend_from_slice(&[0, 0, 0, 0]);
+            frame.extend_from_slice(payload);
+            let len = frame.len() as u32;
+            RawPacket {
+                id: PacketId(id),
+                timestamp_ns: ts_ms * 1_000_000,
+                link_type: LinkType::Ethernet,
+                wire_len: len,
+                data: Arc::from(frame),
+                process: None,
+                iface: Some("en0".to_string()),
+                capture_node: None,
+            }
+        }
+
+        let packets = vec![
+            eth_ipv4_tcp(
+                1,
+                1000,
+                [10, 0, 0, 1],
+                [10, 0, 0, 10],
+                50001,
+                8080,
+                1,
+                0x18,
+                b"POST /api/orders?order_id=ORD-889911 HTTP/1.1\r\nHost: gateway\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_tcp(
+                2,
+                1015,
+                [10, 0, 0, 10],
+                [10, 0, 0, 20],
+                51002,
+                8081,
+                1,
+                0x18,
+                b"POST /internal/pay?order_id=ORD-889911 HTTP/1.1\r\nHost: pay-svc\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_tcp(
+                3,
+                1095,
+                [10, 0, 0, 20],
+                [10, 0, 0, 10],
+                8081,
+                51002,
+                1,
+                0x18,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            ),
+            eth_ipv4_tcp(
+                4,
+                1120,
+                [10, 0, 0, 10],
+                [10, 0, 0, 1],
+                8080,
+                50001,
+                1,
+                0x18,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            ),
+        ];
+
+        let mut server = McpServer::new();
+        server.load_packets("headerless-test", &packets);
+
+        let list_raw = server
+            .call_tool_direct("list_traces", r#"{"format":"inferred"}"#)
+            .expect("list_traces(inferred) should succeed");
+        let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+        let traces = list_val["traces"].as_array().expect("traces array");
+        assert_eq!(traces.len(), 1);
+        let tid = traces[0]["trace_id"]
+            .as_str()
+            .expect("trace_id")
+            .to_string();
+        assert!(tid.starts_with("auto-"));
+        assert_eq!(traces[0]["inferred"].as_bool(), Some(true));
+        assert!(traces[0]["avg_confidence"].as_u64().unwrap_or(0) >= 90);
+
+        let wf_raw = server
+            .call_tool_direct("get_trace_waterfall", &format!(r#"{{"trace_id":"{tid}"}}"#))
+            .expect("get_trace_waterfall(auto-*) should succeed");
+        let wf_val: Value = serde_json::from_str(&wf_raw).unwrap();
+        assert_eq!(wf_val["inferred_root"].as_bool(), Some(true));
+        let spans = wf_val["spans"].as_array().expect("spans");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1]["correlation"].as_str(), Some("inferred_key"));
+        assert!(
+            spans[1]["correlation_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ORD-889911")
+        );
+
+        let flows_out = server
+            .call_tool_direct("list_flows", &format!(r#"{{"trace_id":"{tid}"}}"#))
+            .expect("list_flows(auto-*) should match both flows");
+        assert!(flows_out.contains("10.0.0.10:8080"));
+        assert!(flows_out.contains("10.0.0.20:8081"));
     }
 }
