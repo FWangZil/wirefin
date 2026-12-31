@@ -5,6 +5,22 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.15] - 2026-12-31
+
+### Improvements & Fixes / 体验优化与问题修复
+- **智能默认网卡与全平台网卡排序（Default-Route Physical & Real-IP First Interface Ranking）**：
+  - 在 `wirefin-capture` 新增跨平台路由探测（无发包内核 UDP 路由查表 + Linux `/proc/net/route` + macOS `route -n get default` 兜底），彻底移除默认网卡对 `en0` 的硬编码。
+  - 统一全平台网卡列表与首页默认抓包网卡排序规则：**默认路由物理网卡（有真实 IP） → 其他在线有真实 IP 物理网卡 → 在线有真实 IP 的 VPN/隧道/虚拟网卡 → 在线有 IP 回环网卡（`lo0`/`lo`） → 其余有 IP 网卡 → 无真实 IP 在线网卡（如仅含 `fe80::` 的系统 `utun`/`awdl`/`llw`） → 离线无 IP 网卡**；首页「快速选择网卡」同步优先展示有真实 IP 的活跃网卡。
+- **底部状态栏直观停止/恢复抓包按钮 & 捕获菜单精简为 3 项（Status-Bar Stop/Resume Controls & 3-Item Capture Menu）**：
+  - 实时抓包进行中，将底部状态栏原本与采集状态重复的文案位替换为紧凑醒目的可点按钮 **`■ 停止抓包`**（悬停提示 `⌘R` / `Ctrl+R`）；停抓后自动切换为 **`▶ 恢复抓包`**（单机本地、单 SSH、多通道/蜂群均统一支持）；打开离线 `.pcapng` 或回到欢迎页时自动恢复显示来源名称，零多余按钮。
+  - 彻底合并打开同一多通道配置弹窗的重复入口，将顶层 **捕获（Capture）** 菜单收敛为清晰无重复的 3 项：**`新建抓包…`（`⌘N`）**、**`恢复抓包` / `停止抓包`（`⌘R`）**、**`清空当前捕获`（`⌘⇧W`）**，并同步更新快捷键一览与中英词典。
+- **修复蜂群模式已升级节点仍可点击升级（Hide Swarm Upgrade When Up-to-Date）**：
+  - 新增语义化版本比较（`is_remote_probe_outdated`），仅当远端探针版本严格低于内置版本时才显示单机 **`升级`** 按钮与右上角 **`批量升级`**，避免对已是最新版本的节点重复升级；同时修复安装完成后保留节点架构信息。
+- **CI / Release 偶发环境故障智能自动重跑（Smart Infra Auto-Rerun Workflow）**：
+  - 新增 `.github/workflows/auto-rerun.yml`，监听 `CI` 与 `Release` 失败事件，自动区分 Runner 分配超时/掉线/网络准备步骤失败与真实代码报错，仅针对偶发基础设施故障错峰自动重跑失败 Job（最多 2 次）。
+
+---
+
 ## [v0.1.14] - 2026-12-30
 
 ### Performance / 性能优化
