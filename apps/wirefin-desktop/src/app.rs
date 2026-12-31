@@ -1828,6 +1828,27 @@ fn format_audit_local_time(ts_ms: u64, fallback_utc: &str) -> String {
     )
 }
 
+fn format_rfc3339_in_tz(raw: &str, tz: jiff::tz::TimeZone) -> String {
+    let trimmed = raw.trim();
+    let Ok(ts) = trimmed.parse::<jiff::Timestamp>() else {
+        return trimmed.to_string();
+    };
+    let zdt = ts.to_zoned_datetime(tz);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        zdt.year(),
+        zdt.month(),
+        zdt.day(),
+        zdt.hour(),
+        zdt.minute(),
+        zdt.second(),
+    )
+}
+
+fn format_rfc3339_local_time(raw: &str) -> String {
+    format_rfc3339_in_tz(raw, jiff::tz::TimeZone::system())
+}
+
 impl WirefinApp {
     fn new(
         initial_settings: AppSettings,
@@ -31897,7 +31918,7 @@ impl WirefinApp {
         if let Some(published) = release.published_at.as_deref()
             && !published.trim().is_empty()
         {
-            meta_parts.push(published.trim().to_string());
+            meta_parts.push(format_rfc3339_local_time(published));
         }
         if let Some(asset) = release.asset_name.as_deref()
             && !asset.trim().is_empty()
@@ -34929,6 +34950,20 @@ mod tests {
         ));
         assert!(!is_remote_probe_outdated(Some("v0.2.0"), "0.1.14"));
         assert!(is_remote_probe_outdated(None, "0.1.14"));
+    }
+
+    #[test]
+    fn rfc3339_release_timestamp_formats_in_target_timezone() {
+        let tz_plus8 = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+        assert_eq!(
+            format_rfc3339_in_tz("2026-12-31T01:49:57Z", tz_plus8.clone()),
+            "2026-12-31 09:49:57"
+        );
+        assert_eq!(
+            format_rfc3339_in_tz("2026-12-30T23:30:00-05:00", tz_plus8.clone()),
+            "2026-12-31 12:30:00"
+        );
+        assert_eq!(format_rfc3339_in_tz("2026-12-22", tz_plus8), "2026-12-22");
     }
 }
 
