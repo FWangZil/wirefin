@@ -1,0 +1,179 @@
+name: Auto Rerun Failed Infra Jobs
+
+on:
+  workflow_run:
+    workflows: ["CI", "Release"]
+    types: [completed]
+
+concurrency:
+  group: auto-rerun-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  auto-rerun:
+    name: Inspect & Rerun Transient Failures
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Classify failed jobs and rerun transient infra failures
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+
+            const INFRA_ANNOTATION_PATTERNS = [
+              /not acquired by runner/i,
+              /runner has received a shutdown signal/i,
+              /lost communication with the server/i,
+              /capacity constraints/i,
+              /failed to download action/i,
+              /network is unreachable/i,
+              /connection reset by peer/i,
+              /tls handshake timeout/i,
+              /temporary failure in name resolution/i,
+              /502 bad gateway/i,
+              /503 service unavailable/i,
+              /504 gateway timeout/i,
+            ];
+
+            const SETUP_ONLY_STEP_PATTERNS = [
+              /^set up job$/i,
+              /^complete job$/i,
+              /^run actions\/checkout/i,
+              /^run dtolnay\/rust-toolchain/i,
+              /^run swatinem\/rust-cache/i,
+              /^run actions\/(download|upload)-artifact/i,
+              /^install .*dependencies/i,
+              /^install clang and musl toolchain/i,
+            ];
+
+            const jobs = await github.paginate(
+              github.rest.actions.listJobsForWorkflowRunAttempt,
+              {
+                owner,
+                repo,
+                run_id: run.id,
+                attempt_number: run.run_attempt,
+                per_page: 100,
+              }
+            );
+
+            const problemJobs = jobs.filter(
+              (j) => j.conclusion !== 'success' && j.conclusion !== 'skipped'
+            );
+
+            if (problemJobs.length === 0) {
+              core.info('No non-successful jobs found; skipping auto-rerun.');
+              return;
+            }
+
+            const results = [];
+            for (const job of problemJobs) {
+              let annotations = [];
+              try {
+                const resp = await github.rest.checks.listAnnotations({
+                  owner,
+                  repo,
+                  check_run_id: job.id,
+                  per_page: 50,
+                });
+                annotations = resp.data || [];
+              } catch (err) {
+                core.warning(`Could not fetch annotations for job ${job.id}: ${err.message}`);
+              }
+
+              const steps = job.steps || [];
+              const failedSteps = steps.filter(
+                (s) => s.conclusion === 'failure' || s.conclusion === 'cancelled'
+              );
+
+              const matchedAnnotation = annotations.find((a) => {
+                const text = `${a.title || ''} ${a.message || ''}`;
+                return INFRA_ANNOTATION_PATTERNS.some((re) => re.test(text));
+              });
+
+              let transient = false;
+              let reason = 'code/build/test failure';
+
+              if (steps.length === 0) {
+                transient = true;
+                reason = `job never started on runner (conclusion=${job.conclusion})`;
+              } else if (matchedAnnotation) {
+                transient = true;
+                reason = `infra annotation: ${matchedAnnotation.message}`;
+              } else if (job.conclusion === 'cancelled' || job.conclusion === 'timed_out') {
+                transient = true;
+                reason = `runner ${job.conclusion} inside failed workflow`;
+              } else if (
+                failedSteps.length > 0 &&
+                failedSteps.every((s) =>
+                  SETUP_ONLY_STEP_PATTERNS.some((re) => re.test(s.name || ''))
+                )
+              ) {
+                transient = true;
+                reason = `transient setup/cache step failure (${failedSteps.map((s) => s.name).join(', ')})`;
+              } else if (failedSteps.length > 0) {
+                reason = `failed step(s): ${failedSteps.map((s) => s.name).join(', ')}`;
+              }
+
+              results.push({
+                name: job.name,
+                conclusion: job.conclusion,
+                transient,
+                reason,
+              });
+            }
+
+            const allTransient = results.every((r) => r.transient);
+
+            for (const r of results) {
+              core.info(
+                `[${r.transient ? 'TRANSIENT' : 'NON-TRANSIENT'}] ${r.name} (${r.conclusion}): ${r.reason}`
+              );
+            }
+
+            let actionTaken = 'Skipped auto-rerun (non-transient failure detected).';
+            if (allTransient) {
+              const delaySec = run.run_attempt === 1 ? 45 : 90;
+              core.info(
+                `All ${results.length} failed job(s) classified as transient infra issues. Waiting ${delaySec}s before rerunning failed jobs (attempt ${run.run_attempt} -> ${run.run_attempt + 1})...`
+              );
+              await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
+
+              await github.rest.actions.reRunWorkflowFailedJobs({
+                owner,
+                repo,
+                run_id: run.id,
+              });
+              actionTaken = `Triggered rerun-failed-jobs after ${delaySec}s backoff (attempt ${run.run_attempt} -> ${run.run_attempt + 1}).`;
+              core.info(actionTaken);
+            }
+
+            await core.summary
+              .addHeading(`Auto Rerun Check — ${run.name} #${run.run_number}`)
+              .addRaw(
+                `- **Run**: [#${run.id}](${run.html_url}) (\`${run.head_branch}\`, attempt \`${run.run_attempt}\`)\n` +
+                  `- **Decision**: ${actionTaken}\n\n`
+              )
+              .addTable([
+                [
+                  { data: 'Job', header: true },
+                  { data: 'Conclusion', header: true },
+                  { data: 'Classification', header: true },
+                  { data: 'Reason', header: true },
+                ],
+                ...results.map((r) => [
+                  r.name,
+                  r.conclusion || 'unknown',
+                  r.transient ? 'Transient Infra' : 'Code / Non-Transient',
+                  r.reason,
+                ]),
+              ])
+              .write();
