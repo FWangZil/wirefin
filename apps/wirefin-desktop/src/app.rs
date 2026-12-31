@@ -79,10 +79,10 @@ use wirefin_protocol::{
 use crate::app_menus::{
     AppMenuState, AppendCaptureFile, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
     ExportFilteredFlows, FocusSearch, NewCapture, OpenAbout, OpenCaptureFile, OpenCheckUpdate,
-    OpenExpertInfo, OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenSettings,
-    OpenShortcuts, OpenStats, OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog, OpenTopology,
-    OpenTraceWaterfall, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages,
-    ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
+    OpenExpertInfo, OpenFollowStream, OpenMcpSettings, OpenSettings, OpenShortcuts, OpenStats,
+    OpenSwarmSettings, OpenTcpTrend, OpenTlsKeylog, OpenTopology, OpenTraceWaterfall, ROOT_CONTEXT,
+    ResetLayout, ToggleAi, ToggleAiFloating, ToggleAllStages, ToggleLiveCapture, TogglePinSelected,
+    ToggleTheme, sync_app_menus,
 };
 use crate::brand::{brand_icon, brand_lockup};
 use crate::display_filter::{
@@ -5748,7 +5748,7 @@ impl WirefinApp {
             self.filter.clear_all();
             self.selection = SelectionState::new();
             let iface_disp = self.selected_iface_display();
-            self.active_capture_label = None;
+            self.active_capture_label = Some(iface_disp.clone());
             self.source_label = crate::tr_fmt!(
                 "实时抓包 · {} (等待报文…)",
                 "Live capture · {} (waiting…)",
@@ -10392,15 +10392,6 @@ impl WirefinApp {
         }
     }
 
-    fn on_open_interface_picker(
-        &mut self,
-        _: &OpenInterfacePicker,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_capture_modal_local(window, cx);
-    }
-
     fn on_toggle_all_stages(
         &mut self,
         _: &ToggleAllStages,
@@ -14178,7 +14169,6 @@ impl WirefinApp {
         let (
             k_open,
             k_cap,
-            k_iface,
             k_exp_flow,
             k_exp_flt,
             k_clear,
@@ -14203,7 +14193,6 @@ impl WirefinApp {
         ) = (
             "⌘O",
             "⌘R",
-            "⌘I",
             "⌘⇧E",
             "⌘⌥E",
             "⌘⇧W",
@@ -14230,7 +14219,6 @@ impl WirefinApp {
         let (
             k_open,
             k_cap,
-            k_iface,
             k_exp_flow,
             k_exp_flt,
             k_clear,
@@ -14255,7 +14243,6 @@ impl WirefinApp {
         ) = (
             "Ctrl+O",
             "Ctrl+R",
-            "Ctrl+I",
             "Ctrl+Shift+E",
             "Ctrl+Alt+E",
             "Ctrl+Shift+W",
@@ -14323,9 +14310,8 @@ impl WirefinApp {
                 vec![
                     (k_open, crate::i18n::tr("打开抓包文件 (.pcap / .pcapng)")),
                     (k_append, crate::i18n::tr("追加合并抓包文件为新节点")),
-                    (k_new_cap, crate::i18n::tr("新建抓包")),
+                    (k_new_cap, crate::i18n::tr("新建抓包 (本机 / SSH / 权限)")),
                     (k_cap, crate::i18n::tr("恢复 / 停止抓包")),
-                    (k_iface, crate::i18n::tr("通道与权限配置 (本机 / SSH)")),
                     (k_exp_flow, crate::i18n::tr("导出当前会话 (.pcapng)")),
                     (k_exp_flt, crate::i18n::tr("导出已筛选会话 (.pcapng)")),
                     (k_clear, crate::i18n::tr("清空当前捕获")),
@@ -32314,22 +32300,95 @@ impl WirefinApp {
                             )
                     })
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_CAPTION)
-                            .text_color(muted)
-                            .child(SharedString::from(
-                                if self.source_label == crate::i18n::tr("就绪") {
-                                    self.t("status.ready").to_string()
-                                } else {
-                                    self.source_label.clone()
-                                },
-                            )),
-                    ),
+                    .child({
+                        let is_live_session_stopped = !self.capture_running
+                            && self.last_capture_resume.is_some()
+                            && self.active_capture_label.is_some();
+                        if self.capture_running {
+                            #[cfg(target_os = "macos")]
+                            let stop_tip = crate::i18n::tr("停止当前抓包 (⌘R)").to_string();
+                            #[cfg(not(target_os = "macos"))]
+                            let stop_tip = crate::i18n::tr("停止当前抓包 (Ctrl+R)").to_string();
+                            h_flex()
+                                .id("status-stop-capture-btn")
+                                .flex_shrink_0()
+                                .h(px(18.))
+                                .px(tokens::SPACE_1_5)
+                                .gap(tokens::SPACE_1)
+                                .items_center()
+                                .rounded(tokens::RADIUS_SM)
+                                .border_1()
+                                .border_color(pal.red_bd)
+                                .bg(pal.red_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(pal.red))
+                                .tooltip(move |window, cx| {
+                                    wf_help_tooltip(stop_tip.clone(), pal, window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.stop_live_capture(cx);
+                                }))
+                                .child(wf_icon_colored(IconName::Square, px(8.), pal.red))
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.red)
+                                        .child(self.t("status.btn.stop_capture")),
+                                )
+                                .into_any_element()
+                        } else if is_live_session_stopped {
+                            #[cfg(target_os = "macos")]
+                            let resume_tip = crate::i18n::tr("按当前通道恢复抓包 (⌘R)").to_string();
+                            #[cfg(not(target_os = "macos"))]
+                            let resume_tip =
+                                crate::i18n::tr("按当前通道恢复抓包 (Ctrl+R)").to_string();
+                            h_flex()
+                                .id("status-resume-capture-btn")
+                                .flex_shrink_0()
+                                .h(px(18.))
+                                .px(tokens::SPACE_1_5)
+                                .gap(tokens::SPACE_1)
+                                .items_center()
+                                .rounded(tokens::RADIUS_SM)
+                                .border_1()
+                                .border_color(pal.green_bd)
+                                .bg(pal.green_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(pal.green))
+                                .tooltip(move |window, cx| {
+                                    wf_help_tooltip(resume_tip.clone(), pal, window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.resume_last_capture(cx);
+                                }))
+                                .child(wf_icon_colored(IconName::Play, px(9.), pal.green))
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.green)
+                                        .child(self.t("status.btn.resume_capture")),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(muted)
+                                .child(SharedString::from(
+                                    if self.source_label == crate::i18n::tr("就绪") {
+                                        self.t("status.ready").to_string()
+                                    } else {
+                                        self.source_label.clone()
+                                    },
+                                ))
+                                .into_any_element()
+                        }
+                    }),
             )
             .child(
                 h_flex()
@@ -33730,7 +33789,6 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_open_capture_file))
             .on_action(cx.listener(Self::on_new_capture))
-            .on_action(cx.listener(Self::on_open_interface_picker))
             .on_action(cx.listener(Self::on_open_tls_keylog))
             .on_action(cx.listener(Self::on_open_mcp_settings))
             .on_action(cx.listener(Self::on_open_swarm_settings))

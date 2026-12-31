@@ -26,7 +26,6 @@ actions!(
         ExportFilteredFlows,
         NewCapture,
         ToggleLiveCapture,
-        OpenInterfacePicker,
         ToggleTheme,
         ToggleAi,
         ToggleAiFloating,
@@ -104,10 +103,6 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-a", ToggleAi, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -253,7 +248,6 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
             ToggleLiveCapture,
         )
         .disabled(!state.capture_running && !state.has_last_capture),
-        MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
         MenuItem::separator(),
         MenuItem::action(t("menu.capture.clear"), CloseCapture).disabled(!state.workspace_active()),
     ]);
@@ -414,7 +408,6 @@ mod tests {
             vec![
                 ("New Capture…".to_string(), false),
                 ("Resume Capture".to_string(), true),
-                ("Channels & Permissions…".to_string(), false),
                 ("Clear Capture".to_string(), true),
             ]
         );
