@@ -243,6 +243,10 @@ fn advance_across_gap<'a>(
         && gap_target > *next_rel
     {
         stream.gap_count += 1;
+        let offset = stream.bytes.len();
+        if stream.gap_offsets.last().copied() != Some(offset) {
+            stream.gap_offsets.push(offset);
+        }
         *next_rel = gap_target;
     }
 }

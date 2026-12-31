@@ -849,8 +849,23 @@ fn collect_candidate_events(
         let mut client_ips = BTreeSet::from([client_ip.clone()]);
         let mut server_ips = BTreeSet::from([server_ip.clone()]);
         if let Some(nat_ip) = extract_probe_nat_peer_ip(flow) {
-            server_ips.insert(nat_ip.clone());
-            client_ips.insert(nat_ip);
+            if is_container_bridge_ip(&nat_ip) {
+                if !is_container_bridge_ip(&server_ip) {
+                    // Pre-DNAT flow hitting host VIP -> backend container IP.
+                    server_ips.insert(nat_ip);
+                } else if !is_container_bridge_ip(&client_ip) {
+                    // Post-SNAT flow arriving from host IP -> original container client IP.
+                    client_ips.insert(nat_ip);
+                } else {
+                    server_ips.insert(nat_ip);
+                }
+            } else if is_container_bridge_ip(&client_ip) && !is_container_bridge_ip(&server_ip) {
+                // Pre-SNAT container outbound flow -> host SNAT IP.
+                client_ips.insert(nat_ip);
+            } else if !is_container_bridge_ip(&client_ip) && !is_container_bridge_ip(&server_ip) {
+                // Non-container VIP / LB NAT.
+                server_ips.insert(nat_ip);
+            }
         }
         let coalesced_flow_ids = BTreeSet::from([flow.id]);
         let endpoint = flow.key.server.to_string();
@@ -1235,6 +1250,38 @@ fn is_nat_eligible_proto(proto: AppProto) -> bool {
     )
 }
 
+/// Returns true for container-bridge / pod-overlay IPv4 subnets (Docker `172.16.0.0/12`,
+/// k3s `10.42.0.0/16`, Podman `10.88.0.0/16`, K8s Flannel/overlay `10.244.0.0/16`, `10.253.0.0/16`).
+fn is_container_bridge_ip(ip_str: &str) -> bool {
+    let Ok(IpAddr::V4(v4)) = ip_str.parse::<IpAddr>() else {
+        return false;
+    };
+    let [a, b, _, _] = v4.octets();
+    (a == 172 && (16..=31).contains(&b)) || (a == 10 && matches!(b, 42 | 88 | 244 | 253))
+}
+
+/// Checks whether `parent`'s server side and `child`'s client side can represent the same executing
+/// workload for pure time-window causal linking.
+///
+/// Once either side is localized to a container-bridge IP (e.g. `172.28.0.2`), require an actual
+/// shared container IP rather than colliding on the shared Docker host NAT IP (`192.40.0.222`)
+/// through which all containers on that host SNAT outbound calls.
+fn shares_window_identity(parent: &CandidateEvent, child: &CandidateEvent) -> bool {
+    let parent_has_ctr = parent
+        .server_ips
+        .iter()
+        .any(|ip| is_container_bridge_ip(ip));
+    let child_has_ctr = child.client_ips.iter().any(|ip| is_container_bridge_ip(ip));
+    if parent_has_ctr || child_has_ctr {
+        parent
+            .server_ips
+            .iter()
+            .any(|ip| is_container_bridge_ip(ip) && child.client_ips.contains(ip))
+    } else {
+        !parent.server_ips.is_disjoint(&child.client_ips)
+    }
+}
+
 fn is_private_or_container_ip(ip_str: &str) -> bool {
     let Ok(IpAddr::V4(v4)) = ip_str.parse::<IpAddr>() else {
         return false;
@@ -1426,11 +1473,21 @@ fn coalesce_nat_bridge_events(events: Vec<CandidateEvent>) -> Vec<CandidateEvent
         }
     }
 
-    // Expand server_ips for all single-sided flows sharing a learned (server_ip, server_port) NAT alias.
+    // Expand server_ips only along 1-to-1 DNAT (host VIP:port -> backend container IP).
+    // Never inject a shared Docker host IP back into a container's server_ips, or every
+    // unrelated container SNATing through that host IP would collide on time-window linking.
     if !nat_server_aliases.is_empty() {
         for ev in &mut kept {
-            if let Some(aliases) = nat_server_aliases.get(&(ev.server_ip.clone(), ev.server_port)) {
-                ev.server_ips.extend(aliases.iter().cloned());
+            if !is_container_bridge_ip(&ev.server_ip)
+                && let Some(aliases) =
+                    nat_server_aliases.get(&(ev.server_ip.clone(), ev.server_port))
+            {
+                ev.server_ips.extend(
+                    aliases
+                        .iter()
+                        .filter(|ip| is_container_bridge_ip(ip))
+                        .cloned(),
+                );
             }
         }
     }
@@ -1637,6 +1694,7 @@ fn build_causal_forest(
                 let p = &events[p_idx];
                 p.flow_id != child.flow_id
                     && !is_kafka_pair(p, child)
+                    && shares_window_identity(p, child)
                     && window_encloses(p, child)
                     && !(p.pid.is_some() && child.pid.is_some() && p.pid != child.pid)
             })
@@ -1742,7 +1800,10 @@ fn build_causal_forest(
                     },
                     0u8,
                 ))
-            } else if !kafka_link && window_encloses(parent, child) {
+            } else if !kafka_link
+                && shares_window_identity(parent, child)
+                && window_encloses(parent, child)
+            {
                 let pid_matched = parent.pid.is_some() && parent.pid == child.pid;
                 let proc_matched = !pid_matched
                     && parent.process_name.is_some()
@@ -3800,6 +3861,160 @@ mod tests {
         assert!(
             summaries.is_empty(),
             "non-overlapping async calls must not invert into false causal chains: {summaries:?}"
+        );
+    }
+
+    #[test]
+    fn vetoes_cross_container_nat_host_window_chaining_on_shared_docker_host_ip() {
+        // Reproduce live Docker host (.222) scenario:
+        // - Elasticsearch container (172.28.0.2:9200) is also published on 192.40.0.222:9200.
+        // - Receiver (172.28.0.4) sends a long POST /_bulk to Elasticsearch (172.28.0.2:9200).
+        // - Concurrently, an unrelated container skywalking-oap (172.28.0.7) calls Nacos on
+        //   192.40.0.232:8848 (SNAT'd via shared host IP 192.40.0.222).
+        // Even though both events touch host IP 192.40.0.222 within the same time window,
+        // Elasticsearch (172.28.0.2) and skywalking-oap (172.28.0.7) are distinct containers
+        // and must NOT be chained into one trace!
+        let t0 = 20_000_000_000u64;
+        let bulk_req =
+            b"POST /_bulk HTTP/1.1\r\nHost: es:9200\r\nContent-Length: 14\r\n\r\n{\"index\":{}}\n";
+        let ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let nacos_req = b"POST /nacos/v3/client/ns/instance HTTP/1.1\r\nHost: nacos:8848\r\nContent-Length: 2\r\n\r\n{}";
+
+        // 1) Pre-DNAT & post-DNAT pair for an earlier ES call so nat_server_aliases learns 192.40.0.222:9200 <-> 172.28.0.2:9200
+        let mut p1 = eth_ipv4_tcp(
+            1,
+            t0,
+            [192, 40, 0, 232],
+            [192, 40, 0, 222],
+            41000,
+            9200,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            bulk_req,
+        );
+        p1.capture_node = Some("node-232".to_string());
+        let mut p2 = eth_ipv4_tcp(
+            2,
+            t0 + 50_000_000,
+            [192, 40, 0, 222],
+            [192, 40, 0, 232],
+            9200,
+            41000,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            ok_resp,
+        );
+        p2.capture_node = Some("node-232".to_string());
+
+        let mut p3 = eth_ipv4_tcp(
+            3,
+            t0 + 200_000,
+            [192, 40, 0, 232],
+            [172, 28, 0, 2],
+            41000,
+            9200,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            bulk_req,
+        );
+        p3.capture_node = Some("node-222".to_string());
+        let mut p4 = eth_ipv4_tcp(
+            4,
+            t0 + 50_200_000,
+            [172, 28, 0, 2],
+            [192, 40, 0, 232],
+            9200,
+            41000,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            ok_resp,
+        );
+        p4.capture_node = Some("node-222".to_string());
+
+        // 2) Concurrent call from unrelated container skywalking-oap (172.28.0.7 -> 192.40.0.232:8848, SNAT'd to 192.40.0.222)
+        // strictly inside the 50ms POST /_bulk window!
+        let mut p5 = eth_ipv4_tcp(
+            5,
+            t0 + 10_000_000,
+            [172, 28, 0, 7],
+            [192, 40, 0, 232],
+            52000,
+            8848,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            nacos_req,
+        );
+        p5.capture_node = Some("node-222".to_string());
+        let mut p6 = eth_ipv4_tcp(
+            6,
+            t0 + 18_000_000,
+            [192, 40, 0, 232],
+            [172, 28, 0, 7],
+            8848,
+            52000,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            ok_resp,
+        );
+        p6.capture_node = Some("node-222".to_string());
+
+        let mut p7 = eth_ipv4_tcp(
+            7,
+            t0 + 10_200_000,
+            [192, 40, 0, 222],
+            [192, 40, 0, 232],
+            52000,
+            8848,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            nacos_req,
+        );
+        p7.capture_node = Some("node-232".to_string());
+        let mut p8 = eth_ipv4_tcp(
+            8,
+            t0 + 18_200_000,
+            [192, 40, 0, 232],
+            [192, 40, 0, 222],
+            8848,
+            52000,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            ok_resp,
+        );
+        p8.capture_node = Some("node-232".to_string());
+
+        // 3) Also an un-coalesced post-SNAT call (192.40.0.222 -> 192.40.0.232:8848) seen only on node-232
+        let mut p9 = eth_ipv4_tcp(
+            9,
+            t0 + 22_000_000,
+            [192, 40, 0, 222],
+            [192, 40, 0, 232],
+            52001,
+            8848,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            nacos_req,
+        );
+        p9.capture_node = Some("node-232".to_string());
+        let mut p10 = eth_ipv4_tcp(
+            10,
+            t0 + 28_000_000,
+            [192, 40, 0, 232],
+            [192, 40, 0, 222],
+            8848,
+            52001,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            ok_resp,
+        );
+        p10.capture_node = Some("node-232".to_string());
+
+        let flows = analyze_packets(&[p1, p2, p3, p4, p5, p6, p7, p8, p9, p10]);
+        let empty = HashMap::new();
+        let summaries = list_all_traces(&flows, &empty);
+        assert!(
+            summaries.is_empty(),
+            "unrelated container SNAT calls through shared host IP must not chain under Elasticsearch: {summaries:?}"
         );
     }
 }

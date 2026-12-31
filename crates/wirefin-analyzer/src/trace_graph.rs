@@ -270,19 +270,32 @@ pub(crate) fn resolve_txs_for_flow(
 }
 
 pub(crate) fn tx_time_window(flow: &FlowChain, tx: &ProtocolTransaction) -> (u64, u64) {
+    let mut req_min_ts: Option<u64> = None;
     let mut min_ts: Option<u64> = None;
     let mut max_ts: Option<u64> = None;
-    for side in [&tx.request, &tx.response].into_iter().flatten() {
-        for &pid in &side.packet_ids {
+    if let Some(ref req) = tx.request {
+        for &pid in &req.packet_ids {
+            if let Some(pkt) = flow.find_packet(pid) {
+                req_min_ts = Some(req_min_ts.map_or(pkt.timestamp_ns, |m| m.min(pkt.timestamp_ns)));
+                min_ts = Some(min_ts.map_or(pkt.timestamp_ns, |m| m.min(pkt.timestamp_ns)));
+                max_ts = Some(max_ts.map_or(pkt.timestamp_ns, |m| m.max(pkt.timestamp_ns)));
+            }
+        }
+    }
+    if let Some(ref resp) = tx.response {
+        for &pid in &resp.packet_ids {
             if let Some(pkt) = flow.find_packet(pid) {
                 min_ts = Some(min_ts.map_or(pkt.timestamp_ns, |m| m.min(pkt.timestamp_ns)));
                 max_ts = Some(max_ts.map_or(pkt.timestamp_ns, |m| m.max(pkt.timestamp_ns)));
             }
         }
     }
-    let start = min_ts.unwrap_or(flow.start_ns);
+    let start = req_min_ts.or(min_ts).unwrap_or(flow.start_ns);
     let end = if let Some(dur) = tx.duration_ns {
         start.saturating_add(dur).max(max_ts.unwrap_or(start))
+    } else if tx.response.is_none() {
+        // Never stretch an unanswered keep-alive request out to the end of the entire TCP flow.
+        max_ts.unwrap_or(start)
     } else {
         max_ts.unwrap_or(flow.end_ns.max(start))
     };

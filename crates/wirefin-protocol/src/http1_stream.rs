@@ -171,10 +171,40 @@ fn parse_http1_messages_with_methods(
             if is_bodiless_response || is_head_request || paired_req_is_head {
                 (Vec::new(), 0usize, false)
             } else if is_chunked {
-                let (decoded, consumed) = decode_chunked_body(remaining);
+                let cap = find_truncated_body_cap(
+                    data,
+                    body_start,
+                    &stream.gap_offsets,
+                    stream.gap_count,
+                    is_request_stream,
+                );
+                let chunk_slice = cap.map_or(remaining, |c| &remaining[..c]);
+                let (decoded, mut consumed) = decode_chunked_body(chunk_slice);
+                // If a snaplen/TCP gap truncated this chunked message right before the next
+                // keep-alive HTTP message at `cap`, resync cleanly onto `cap` instead of
+                // stalling or swallowing the next transaction's headers & response packets.
+                if let Some(c) = cap
+                    && consumed < c
+                    && !looks_like_http1_message_start(&remaining[consumed..], is_request_stream)
+                {
+                    consumed = c;
+                }
                 (decoded, consumed, true)
             } else if let Some(len) = content_length {
-                let actual = len.min(remaining.len());
+                let cap = find_truncated_body_cap(
+                    data,
+                    body_start,
+                    &stream.gap_offsets,
+                    stream.gap_count,
+                    is_request_stream,
+                );
+                // Only cap when a TCP gap/truncation actually occurred BEFORE the declared
+                // Content-Length ended — complete untruncated bodies remain 100% untouched.
+                let limit = match cap {
+                    Some(c) if c < len => c,
+                    _ => len,
+                };
+                let actual = limit.min(remaining.len());
                 (remaining[..actual].to_vec(), actual, false)
             } else if !is_request_stream {
                 // Response without Content-Length or chunked: read until next HTTP/1.x message or EOF.
@@ -355,6 +385,75 @@ fn decode_chunked_body(input: &[u8]) -> (Vec<u8>, usize) {
     }
 
     (out, pos)
+}
+
+fn looks_like_http1_message_start(bytes: &[u8], is_request_stream: bool) -> bool {
+    if !is_request_stream {
+        return bytes.starts_with(b"HTTP/1.1 ") || bytes.starts_with(b"HTTP/1.0 ");
+    }
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"PATCH ",
+        b"HEAD ",
+        b"OPTIONS ",
+    ];
+    if !METHODS.iter().any(|m| bytes.starts_with(m)) {
+        return false;
+    }
+    let line_end = bytes
+        .iter()
+        .take(512)
+        .position(|&b| b == b'\n')
+        .unwrap_or_else(|| bytes.len().min(512));
+    find_subslice(&bytes[..line_end], b" HTTP/1.").is_some()
+}
+
+/// When a TCP stream experienced a `snaplen` truncation or packet-loss gap inside an HTTP/1.1
+/// message body, returns the relative byte offset (from `body_start`) where the next keep-alive
+/// HTTP/1.x message begins so the truncated message never swallows subsequent transactions.
+fn find_truncated_body_cap(
+    data: &[u8],
+    body_start: usize,
+    gap_offsets: &[usize],
+    gap_count: usize,
+    is_request_stream: bool,
+) -> Option<usize> {
+    if gap_count == 0 && gap_offsets.is_empty() {
+        return None;
+    }
+    let mut first_gap: Option<usize> = None;
+    for &g in gap_offsets {
+        if g < body_start || g >= data.len() {
+            continue;
+        }
+        if first_gap.is_none() {
+            first_gap = Some(g);
+        }
+        if looks_like_http1_message_start(&data[g..], is_request_stream) {
+            return Some(g - body_start);
+        }
+    }
+    // Fallback when a gap landed mid-body and the next keep-alive message begins at a later
+    // line boundary inside the post-gap segment.
+    let scan_from = first_gap.unwrap_or(body_start);
+    let tail = &data[scan_from..];
+    let mut pos = 0usize;
+    while pos < tail.len() {
+        if let Some(rel) = tail[pos..].iter().position(|&b| b == b'\n') {
+            let cand = pos + rel + 1;
+            if cand < tail.len() && looks_like_http1_message_start(&tail[cand..], is_request_stream)
+            {
+                return Some((scan_from + cand) - body_start);
+            }
+            pos = cand;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 fn find_next_http1_boundary(bytes: &[u8]) -> Option<usize> {
@@ -574,5 +673,196 @@ mod tests {
             txns2[1].response.as_ref().unwrap().decoded_body_bytes,
             b"body"
         );
+    }
+
+    #[test]
+    fn snaplen_truncated_chunked_response_does_not_swallow_next_keepalive_responses() {
+        let req1 = b"GET /nacos/v3/client/cs/config HTTP/1.1\r\nHost: nacos:8848\r\n\r\n";
+        let req2 = b"POST /nacos/v3/client/ns/instance HTTP/1.1\r\nHost: nacos:8848\r\nContent-Length: 2\r\n\r\n{}";
+        let req3 = b"POST /nacos/v3/client/ns/instance HTTP/1.1\r\nHost: nacos:8848\r\nContent-Length: 2\r\n\r\n{}";
+        let mut req_bytes = Vec::new();
+        let mut req_segs = Vec::new();
+        for (idx, (ts, chunk)) in [
+            (4_840_000_000u64, &req1[..]),
+            (9_850_000_000u64, &req2[..]),
+            (10_010_000_000u64, &req3[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = req_bytes.len();
+            req_bytes.extend_from_slice(chunk);
+            req_segs.push(StreamSegment {
+                packet_id: PacketId((idx * 2 + 1) as u64),
+                frame_no: (idx * 2 + 1) as u64,
+                timestamp_ns: ts,
+                stream_start: start,
+                stream_end: req_bytes.len(),
+                frame_offset: 54,
+            });
+        }
+        let outbound = ReassembledStream {
+            direction: Some(Direction::Outbound),
+            bytes: req_bytes,
+            segments: req_segs,
+            ..ReassembledStream::default()
+        };
+
+        // Simulate `tcpdump -s 2048` truncating a 7 KB chunked response (missing `0\r\n\r\n`),
+        // followed 5 seconds later by two normal keep-alive responses on the same TCP connection.
+        let resp1_trunc = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n1c00\r\n{\"partial\":\"truncated_by_snaplen";
+        let resp2 = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let resp3 = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let mut resp_bytes = Vec::new();
+        let s1_start = 0;
+        resp_bytes.extend_from_slice(resp1_trunc);
+        let gap_at = resp_bytes.len();
+        resp_bytes.extend_from_slice(resp2);
+        let s2_end = resp_bytes.len();
+        resp_bytes.extend_from_slice(resp3);
+        let s3_end = resp_bytes.len();
+
+        let inbound = ReassembledStream {
+            direction: Some(Direction::Inbound),
+            bytes: resp_bytes,
+            segments: vec![
+                StreamSegment {
+                    packet_id: PacketId(2),
+                    frame_no: 2,
+                    timestamp_ns: 4_850_100_000,
+                    stream_start: s1_start,
+                    stream_end: gap_at,
+                    frame_offset: 54,
+                },
+                StreamSegment {
+                    packet_id: PacketId(4),
+                    frame_no: 4,
+                    timestamp_ns: 9_855_000_000,
+                    stream_start: gap_at,
+                    stream_end: s2_end,
+                    frame_offset: 54,
+                },
+                StreamSegment {
+                    packet_id: PacketId(6),
+                    frame_no: 6,
+                    timestamp_ns: 10_015_000_000,
+                    stream_start: s2_end,
+                    stream_end: s3_end,
+                    frame_offset: 54,
+                },
+            ],
+            gap_count: 1,
+            gap_offsets: vec![gap_at],
+            ..ReassembledStream::default()
+        };
+
+        let txns = dissect_http1_streams(&outbound, &inbound, "http");
+        assert_eq!(txns.len(), 3);
+        // Response #1 must NOT absorb packets from #2 or #3 (so its latency stays ~10.1ms, not 5175ms!)
+        let r0 = txns[0].response.as_ref().unwrap();
+        assert_eq!(r0.status, Some(200));
+        assert_eq!(r0.packet_ids, vec![PacketId(2)]);
+        assert_eq!(txns[0].duration_ns, Some(10_100_000));
+
+        // Responses #2 and #3 must parse cleanly instead of being orphaned!
+        let r1 = txns[1].response.as_ref().unwrap();
+        assert_eq!(r1.status, Some(200));
+        assert_eq!(r1.packet_ids, vec![PacketId(4)]);
+        assert_eq!(r1.decoded_body_bytes, br#"{"ok":true}"#);
+
+        let r2 = txns[2].response.as_ref().unwrap();
+        assert_eq!(r2.status, Some(200));
+        assert_eq!(r2.packet_ids, vec![PacketId(6)]);
+        assert_eq!(r2.decoded_body_bytes, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn snaplen_truncated_content_length_request_does_not_swallow_next_post() {
+        let req1_trunc = b"POST /_bulk HTTP/1.1\r\nHost: es:9200\r\nContent-Length: 10000\r\n\r\n{\"index\":{}}\n{\"partial\":1";
+        let req2 = b"POST /_bulk HTTP/1.1\r\nHost: es:9200\r\nContent-Length: 15\r\n\r\n{\"index\":{}}\n{}";
+        let mut req_bytes = Vec::new();
+        req_bytes.extend_from_slice(req1_trunc);
+        let gap_at = req_bytes.len();
+        req_bytes.extend_from_slice(req2);
+        let end = req_bytes.len();
+
+        let outbound = ReassembledStream {
+            direction: Some(Direction::Outbound),
+            bytes: req_bytes,
+            segments: vec![
+                StreamSegment {
+                    packet_id: PacketId(10),
+                    frame_no: 10,
+                    timestamp_ns: 1_000_000_000,
+                    stream_start: 0,
+                    stream_end: gap_at,
+                    frame_offset: 54,
+                },
+                StreamSegment {
+                    packet_id: PacketId(20),
+                    frame_no: 20,
+                    timestamp_ns: 13_000_000_000,
+                    stream_start: gap_at,
+                    stream_end: end,
+                    frame_offset: 54,
+                },
+            ],
+            gap_count: 1,
+            gap_offsets: vec![gap_at],
+            ..ReassembledStream::default()
+        };
+
+        let resp1 = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"errors\":false}";
+        let resp2 = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"errors\":false}";
+        let mut resp_bytes = Vec::new();
+        resp_bytes.extend_from_slice(resp1);
+        let r1_end = resp_bytes.len();
+        resp_bytes.extend_from_slice(resp2);
+        let r2_end = resp_bytes.len();
+
+        let inbound = ReassembledStream {
+            direction: Some(Direction::Inbound),
+            bytes: resp_bytes,
+            segments: vec![
+                StreamSegment {
+                    packet_id: PacketId(11),
+                    frame_no: 11,
+                    timestamp_ns: 1_012_000_000,
+                    stream_start: 0,
+                    stream_end: r1_end,
+                    frame_offset: 54,
+                },
+                StreamSegment {
+                    packet_id: PacketId(21),
+                    frame_no: 21,
+                    timestamp_ns: 13_015_000_000,
+                    stream_start: r1_end,
+                    stream_end: r2_end,
+                    frame_offset: 54,
+                },
+            ],
+            ..ReassembledStream::default()
+        };
+
+        let txns = dissect_http1_streams(&outbound, &inbound, "http");
+        assert_eq!(txns.len(), 2);
+        assert_eq!(
+            txns[0].request.as_ref().unwrap().packet_ids,
+            vec![PacketId(10)]
+        );
+        assert_eq!(
+            txns[0].response.as_ref().unwrap().packet_ids,
+            vec![PacketId(11)]
+        );
+        assert_eq!(txns[0].duration_ns, Some(12_000_000));
+        assert_eq!(
+            txns[1].request.as_ref().unwrap().packet_ids,
+            vec![PacketId(20)]
+        );
+        assert_eq!(
+            txns[1].response.as_ref().unwrap().packet_ids,
+            vec![PacketId(21)]
+        );
+        assert_eq!(txns[1].duration_ns, Some(15_000_000));
     }
 }

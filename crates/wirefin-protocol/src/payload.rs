@@ -34,6 +34,8 @@ pub struct ReassembledStream {
     pub retransmit_count: usize,
     pub out_of_order_count: usize,
     pub gap_count: usize,
+    /// Byte offsets inside [`Self::bytes`] where TCP sequence gaps / `snaplen` truncations occurred.
+    pub gap_offsets: Vec<usize>,
     /// True for datagram-oriented transports (e.g. UDP) where each segment is an independent message.
     pub is_datagram: bool,
 }
