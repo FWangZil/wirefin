@@ -153,11 +153,15 @@ pub(crate) fn extract_path_services(spans: &[TraceSpanNode]) -> Vec<String> {
     const MAX_PATH_SERVICES: usize = 8;
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut push_label = |raw: &str| {
+    let mut push_label = |raw: &str, keep_port: bool| {
         if out.len() >= MAX_PATH_SERVICES {
             return;
         }
-        let cleaned = strip_port_from_addr(raw).trim();
+        let cleaned = if keep_port {
+            raw.trim()
+        } else {
+            strip_port_from_addr(raw).trim()
+        };
         if cleaned.is_empty() {
             return;
         }
@@ -172,18 +176,19 @@ pub(crate) fn extract_path_services(spans: &[TraceSpanNode]) -> Vec<String> {
             && let Some(ref caller) = span.caller_service
             && !caller.trim().is_empty()
         {
-            push_label(caller);
+            push_label(caller, false);
         }
         if let Some(ref target) = span.target_service
             && !target.trim().is_empty()
         {
-            push_label(target);
+            push_label(target, false);
         } else if is_meaningful_service_name(&span.service_name) {
-            push_label(&span.service_name);
-        } else if !span.protocol.trim().is_empty() {
-            push_label(&span.protocol);
+            push_label(&span.service_name, false);
         } else if !span.endpoint.trim().is_empty() {
-            push_label(&span.endpoint);
+            // Prefer real service endpoint (IP:port) over generic protocol labels like "HTTP/1.1".
+            push_label(&span.endpoint, true);
+        } else if !span.protocol.trim().is_empty() {
+            push_label(&span.protocol, false);
         }
     }
     out

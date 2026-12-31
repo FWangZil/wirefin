@@ -21,8 +21,8 @@ use crate::ui_kit::badge::{pill_badge, wf_help_tooltip};
 use crate::ui_kit::icon::wf_icon;
 use crate::ui_tokens::{UiPalette, node_badge_colors, node_color_index, tokens};
 
-const DAG_NODE_W: f32 = 160.0;
-const DAG_NODE_H: f32 = 44.0;
+const DAG_NODE_W: f32 = 168.0;
+const DAG_NODE_H: f32 = 54.0;
 const DAG_COL_GAP: f32 = 96.0;
 const DAG_ROW_GAP: f32 = 14.0;
 const DAG_PAD_X: f32 = 16.0;
@@ -92,7 +92,13 @@ fn span_target_node_label(span: &TraceSpanNode) -> String {
         }
     }
     let svc = span.service_name.trim();
-    if !svc.is_empty() && svc != "Unknown" && !svc.eq_ignore_ascii_case("tcp") {
+    let svc_lower = svc.to_ascii_lowercase();
+    if !svc.is_empty()
+        && !matches!(
+            svc_lower.as_str(),
+            "unknown" | "tcp" | "udp" | "http" | "http/1.1" | "http/2" | "https" | "tls" | "-"
+        )
+    {
         return svc.to_string();
     }
     let ep = span.endpoint.trim();
@@ -720,7 +726,7 @@ pub(crate) fn render_trace_dag_strip(
 
     let canvas_w = dag.canvas_w;
     let canvas_h = dag.canvas_h;
-    let strip_h = canvas_h.clamp(82.0, 184.0);
+    let strip_h = canvas_h.clamp(92.0, 200.0);
 
     let mut graph_plane = div()
         .relative()

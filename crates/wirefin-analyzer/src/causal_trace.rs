@@ -1271,8 +1271,20 @@ fn coalesce_nat_bridge_events(events: Vec<CandidateEvent>) -> Vec<CandidateEvent
                 {
                     continue;
                 }
-                // For bare "/" target, require matching nonzero body fingerprint or shared business key.
-                if target_norm == "/" {
+                // Require real IP translation (DNAT or SNAT): two flows with identical client_ip
+                // AND identical server_ip are concurrent connection-pool requests, NEVER a NAT bridge.
+                if existing.server_ip == ev.server_ip && existing.client_ip == ev.client_ip {
+                    continue;
+                }
+                // For bare "/" or generic DB/cache placeholders ("extended", "execute", "query", "ping"),
+                // require a matching nonzero request body fingerprint or shared business key so
+                // unrelated queries never falsely coalesce.
+                let is_generic_target = target_norm == "/"
+                    || matches!(
+                        target_norm.to_ascii_lowercase().as_str(),
+                        "extended" | "execute" | "query" | "ping" | "ok" | "parse" | "bind"
+                    );
+                if is_generic_target {
                     let body_match = existing.req_fingerprint != 0
                         && existing.req_fingerprint == ev.req_fingerprint;
                     let key_match = !existing.business_keys.is_empty()
@@ -1477,14 +1489,43 @@ fn is_kafka_pair(parent: &CandidateEvent, child: &CandidateEvent) -> bool {
 }
 
 fn window_encloses(parent: &CandidateEvent, child: &CandidateEvent) -> bool {
-    let pre_slack = if child.app_proto == AppProto::Dns {
-        DNS_WINDOW_PRE_SLACK_NS
+    let same_node = parent.capture_node == child.capture_node;
+    let parent_dur_ns = parent.end_ns.saturating_sub(parent.start_ns);
+    let (pre_slack, post_slack) = if same_node {
+        // Same capture host shares one monotonic kernel clock (zero skew):
+        // keep slack tight (150us pre / 250us post) so fast sub-millisecond requests
+        // never invert causal order or swallow unrelated neighbor calls.
+        let pre = if child.app_proto == AppProto::Dns {
+            1_500_000
+        } else {
+            150_000
+        };
+        (pre, 250_000)
     } else {
-        WINDOW_PRE_SLACK_NS
+        // Cross-node (calibrated): bound slack proportionally to parent duration so a 0.5ms
+        // RPC cannot absorb calls that ended before it began or started long after it returned.
+        let prop_cap = (parent_dur_ns / 4).max(200_000);
+        let pre = if child.app_proto == AppProto::Dns {
+            DNS_WINDOW_PRE_SLACK_NS.min(prop_cap.max(2_000_000))
+        } else {
+            WINDOW_PRE_SLACK_NS.min(prop_cap)
+        };
+        (pre, WINDOW_POST_SLACK_NS.min(prop_cap))
     };
+
+    // Absolute temporal overlap invariant (for non-DNS calls): the child must actually overlap
+    // the parent's active interval — never link a child that ended before parent began or
+    // started after parent already returned!
+    if child.app_proto != AppProto::Dns
+        && (child.end_ns < parent.start_ns || child.start_ns > parent.end_ns)
+    {
+        return false;
+    }
+
+    let post_slack_ms = post_slack as f64 / 1_000_000.0;
     child.start_ns.saturating_add(pre_slack) >= parent.start_ns
-        && child.end_ns <= parent.end_ns.saturating_add(WINDOW_POST_SLACK_NS)
-        && child.duration_ms <= parent.duration_ms + 5.0
+        && child.end_ns <= parent.end_ns.saturating_add(post_slack)
+        && child.duration_ms <= parent.duration_ms + post_slack_ms + 0.5
 }
 
 fn would_create_cycle(
@@ -1927,37 +1968,34 @@ fn materialize_chain(forest: &CausalForest, root_idx: usize) -> Option<Materiali
         } else if let Some(link) = &forest.parent_of[idx] {
             if link.correlation == TraceSpanCorrelation::InferredBusinessKey {
                 key_links += 1;
-                if ev.has_nat_bridge {
-                    (
-                        TraceSpanCorrelation::InferredBusinessKey,
-                        link.confidence,
-                        Some(format!("{} · NAT bridge", link.reason)),
-                    )
-                } else if ev.has_dual_vantage {
-                    (
-                        TraceSpanCorrelation::DualVantageHop,
-                        100u8,
-                        Some("dual-vantage 5-tuple".to_string()),
-                    )
+            }
+            let mut full_reason = link.reason.clone();
+            if ev.has_nat_bridge && !full_reason.contains("NAT") {
+                if let Some(ref note) = ev.nat_bridge_note {
+                    full_reason.push_str(&format!(" · {note}"));
                 } else {
-                    (link.correlation, link.confidence, Some(link.reason.clone()))
+                    full_reason.push_str(" · NAT bridge");
                 }
+            }
+            if ev.has_dual_vantage {
+                full_reason.push_str(" · dual-vantage");
+            }
+            if link.correlation == TraceSpanCorrelation::InferredBusinessKey {
+                (
+                    TraceSpanCorrelation::InferredBusinessKey,
+                    link.confidence,
+                    Some(full_reason),
+                )
             } else if ev.has_nat_bridge {
                 (
                     TraceSpanCorrelation::NatBridged,
-                    98u8,
-                    ev.nat_bridge_note
-                        .clone()
-                        .or_else(|| Some("NAT bridge".to_string())),
-                )
-            } else if ev.has_dual_vantage {
-                (
-                    TraceSpanCorrelation::DualVantageHop,
-                    100u8,
-                    Some("dual-vantage 5-tuple".to_string()),
+                    link.confidence.max(92),
+                    Some(full_reason),
                 )
             } else {
-                (link.correlation, link.confidence, Some(link.reason.clone()))
+                // Preserve the child's actual causal correlation & confidence instead of
+                // masking it with DualVantageHop 100%.
+                (link.correlation, link.confidence, Some(full_reason))
             }
         } else {
             (TraceSpanCorrelation::InferredWindow, 75u8, None)
@@ -1992,6 +2030,30 @@ fn materialize_chain(forest: &CausalForest, root_idx: usize) -> Option<Materiali
             })
         });
 
+        let is_kafka_consume =
+            ev.app_proto == AppProto::Kafka && ev.kafka_role == Some(KafkaRole::Consume);
+        let (caller_service, target_service) = if is_kafka_consume {
+            let broker = ev
+                .target_service
+                .clone()
+                .or(parent_service)
+                .unwrap_or_else(|| "Kafka".to_string());
+            let consumer = ev
+                .caller_service
+                .clone()
+                .or_else(|| {
+                    let ip = ev.client_ip.trim();
+                    (!ip.is_empty() && ip != "0.0.0.0" && ip != "::").then(|| ip.to_string())
+                })
+                .unwrap_or_else(|| "consumer".to_string());
+            (Some(broker), Some(consumer))
+        } else {
+            (
+                ev.caller_service.clone().or(parent_service),
+                ev.target_service.clone(),
+            )
+        };
+
         spans.push(TraceSpanNode {
             flow_id: ev.flow_id,
             tx_index: ev.tx_index,
@@ -2001,8 +2063,8 @@ fn materialize_chain(forest: &CausalForest, root_idx: usize) -> Option<Materiali
             correlation_reason: reason,
             protocol: ev.protocol.clone(),
             service_name: ev.service_name.clone(),
-            caller_service: ev.caller_service.clone().or(parent_service),
-            target_service: ev.target_service.clone(),
+            caller_service,
+            target_service,
             client_ip: ev.client_ip.clone(),
             endpoint: ev.endpoint.clone(),
             process_name: ev.process_name.clone(),
@@ -3570,5 +3632,149 @@ mod tests {
         assert!(!auto_s.path_services.is_empty());
         assert!(auto_s.path_services.iter().any(|p| p == "MySQL"));
         assert!(auto_s.path_services.len() <= 8);
+    }
+
+    #[test]
+    fn rejects_non_overlapping_time_inverted_calls_and_same_ip_pool_false_nat() {
+        let t0 = 8_000_000_000u64;
+        let run_req = b"POST /run HTTP/1.1\r\nHost: exec\r\nContent-Length: 0\r\n\r\n";
+        let cb_req =
+            b"POST /xxl-job-admin/api/callback HTTP/1.1\r\nHost: job\r\nContent-Length: 0\r\n\r\n";
+        let ok_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let redis_set = b"*3\r\n$3\r\nSET\r\n$4\r\nk123\r\n$1\r\n1\r\n";
+        let redis_ok = b"+OK\r\n";
+
+        // Same-host capture on node .232 reproducing the exact XXL-Job async sequence:
+        // 1. Redis SET at t0 + 0.0ms..0.2ms (BEFORE POST /run!)
+        // 2. job(172.27.0.4) -> exec(172.27.0.27:9999) POST /run at t0 + 2.0ms..2.5ms (and a second
+        //    concurrent pool call on another ephemeral port — same IPs, NOT NAT!)
+        // 3. exec(172.27.0.27) -> job(172.27.0.4:8080) POST /callback at t0 + 3.7ms..7.4ms
+        // 4. Redis SET at t0 + 7.3ms..7.4ms (4.8ms AFTER POST /run finished!)
+        let mut pkts = vec![
+            eth_ipv4_tcp(
+                1,
+                t0,
+                [172, 27, 0, 27],
+                [172, 27, 0, 26],
+                51000,
+                6379,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                redis_set,
+            ),
+            eth_ipv4_tcp(
+                2,
+                t0 + 200_000,
+                [172, 27, 0, 26],
+                [172, 27, 0, 27],
+                6379,
+                51000,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                redis_ok,
+            ),
+            eth_ipv4_tcp(
+                3,
+                t0 + 2_000_000,
+                [172, 27, 0, 4],
+                [172, 27, 0, 27],
+                52001,
+                9999,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                run_req,
+            ),
+            eth_ipv4_tcp(
+                4,
+                t0 + 2_500_000,
+                [172, 27, 0, 27],
+                [172, 27, 0, 4],
+                9999,
+                52001,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+            // Concurrent connection-pool POST /run with identical client & server IPs (must NOT become NAT bridge!)
+            eth_ipv4_tcp(
+                5,
+                t0 + 2_100_000,
+                [172, 27, 0, 4],
+                [172, 27, 0, 27],
+                52002,
+                9999,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                run_req,
+            ),
+            eth_ipv4_tcp(
+                6,
+                t0 + 2_600_000,
+                [172, 27, 0, 27],
+                [172, 27, 0, 4],
+                9999,
+                52002,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+            // Callback starting 1.2ms AFTER POST /run ended
+            eth_ipv4_tcp(
+                7,
+                t0 + 3_700_000,
+                [172, 27, 0, 27],
+                [172, 27, 0, 4],
+                53000,
+                8080,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                cb_req,
+            ),
+            eth_ipv4_tcp(
+                8,
+                t0 + 7_400_000,
+                [172, 27, 0, 4],
+                [172, 27, 0, 27],
+                8080,
+                53000,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                ok_resp,
+            ),
+            // Late Redis SET after POST /run ended
+            eth_ipv4_tcp(
+                9,
+                t0 + 7_300_000,
+                [172, 27, 0, 27],
+                [172, 27, 0, 26],
+                51001,
+                6379,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                redis_set,
+            ),
+            eth_ipv4_tcp(
+                10,
+                t0 + 7_400_000,
+                [172, 27, 0, 26],
+                [172, 27, 0, 27],
+                6379,
+                51001,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                redis_ok,
+            ),
+        ];
+        for p in &mut pkts {
+            p.capture_node = Some("root@192.40.0.232".to_string());
+        }
+
+        let flows = analyze_packets(&pkts);
+        let empty = HashMap::new();
+        let summaries = list_all_traces(&flows, &empty);
+        assert!(
+            summaries.is_empty(),
+            "non-overlapping async calls must not invert into false causal chains: {summaries:?}"
+        );
     }
 }
