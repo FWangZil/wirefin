@@ -1016,13 +1016,13 @@ struct ColResizeDrag {
 }
 
 pub(crate) struct TraceTabParts {
+    pub wf_summary_bar: Option<Div>,
     pub dag_strip: Option<Div>,
     pub col_header: Option<Div>,
     pub body: gpui_kit::Stateful<Div>,
     pub footer_summary: SharedString,
     pub wf_header_controls: Option<(String, usize, bool)>,
     pub trace_total_count: usize,
-    pub wf_header_meta: Option<SharedString>,
 }
 
 #[derive(Debug, Clone)]
@@ -29021,37 +29021,198 @@ impl WirefinApp {
         let has_dag_filter =
             self.trace_dag_selected_node.is_some() || self.trace_dag_selected_edge.is_some();
 
-        let wf_header_meta: Option<SharedString> = active_wf.map(|wf| {
-            let fmts: Vec<&str> = wf.formats.iter().map(|f| f.label()).collect();
-            let mut extra = String::new();
-            if wf.inferred_root {
-                extra.push_str(&format!(" · ~{}%", wf.avg_confidence));
-            } else if wf.inferred_spans > 0 {
-                extra.push_str(&format!(" (+{} ~)", wf.inferred_spans));
+        fn short_proto_tag(proto: &str) -> &str {
+            match proto {
+                "HTTP/1.1" => "HTTP",
+                "HTTP/2" => "H2",
+                "PostgreSQL" => "PG",
+                "WebSocket" => "WS",
+                "Oracle" => "ORA",
+                _ => proto,
             }
-            if wf.total_gap_ms >= 2.0 {
-                extra.push_str(&format!(
-                    " · {} {:.1}ms",
-                    self.t("trace.header_gap"),
-                    wf.total_gap_ms
-                ));
-            }
-            let primary_spans = if wf.inferred_root {
-                wf.total_spans
+        }
+        let short_host_tag = |node: &str| -> String {
+            let trimmed = node.trim();
+            let without_user = trimmed.rsplit('@').next().unwrap_or(trimmed);
+            let host_only = without_user.split(':').next().unwrap_or(without_user);
+            if host_only.chars().filter(|&c| c == '.').count() == 3 {
+                host_only
+                    .rsplit('.')
+                    .next()
+                    .map(|last| format!(".{last}"))
+                    .unwrap_or_else(|| host_only.to_string())
             } else {
-                wf.explicit_spans
+                host_only.chars().take(10).collect()
+            }
+        };
+
+        let is_zh = self.lang() == crate::i18n::UiLang::ZhCn;
+
+        // Clean human-readable APM summary bar for the active Trace waterfall
+        // (leads with business entrypoint, hops, and duration; hides raw IDs & `0 err` noise).
+        let wf_summary_bar: Option<Div> = active_wf.map(|wf| {
+            let root_op = wf.spans.first().map(|s| s.operation.as_str()).unwrap_or("");
+            let root_tgt = wf.spans.first().map(|s| s.target.as_str()).unwrap_or("");
+            let entry_title = if root_op.is_empty() && root_tgt.is_empty() {
+                wf.trace_id.clone()
+            } else {
+                format!("{root_op} {root_tgt}").trim().to_string()
             };
-            SharedString::from(format!(
-                "{} · [{}] · {} flows · {} spans{} · {} err · {:.1}ms",
+            let hops_lbl = self
+                .t("trace.unit.hops")
+                .replace("{n}", &wf.total_spans.to_string());
+            let fmts_lbl: String = wf
+                .formats
+                .iter()
+                .map(|f| f.label())
+                .collect::<Vec<_>>()
+                .join("/");
+            let src_chip_lbl = if wf.inferred_root {
+                self.t("trace.source.auto_pct")
+                    .replace("{p}", &wf.avg_confidence.to_string())
+            } else {
+                fmts_lbl.clone()
+            };
+            let tech_tip = format!(
+                "Trace ID: {}\n{} · {} flows · {} spans{}",
                 wf.trace_id,
-                fmts.join("/"),
+                fmts_lbl,
                 wf.total_flows,
-                primary_spans,
-                extra,
-                wf.error_spans,
-                wf.total_duration_ms
-            ))
+                wf.total_spans,
+                if wf.inferred_root {
+                    format!(" · ~{}%", wf.avg_confidence)
+                } else {
+                    String::new()
+                }
+            );
+            let tid_copy = wf.trace_id.clone();
+            let copy_tip = self.t("trace.copy_id");
+            let dur_col = if wf.total_duration_ms >= 500.0 {
+                pal.red
+            } else if wf.total_duration_ms >= 100.0 {
+                pal.amber
+            } else {
+                pal.fg
+            };
+
+            h_flex()
+                .px_4()
+                .py(tokens::SPACE_1_5)
+                .gap(tokens::SPACE_2)
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(pal.border)
+                .bg(pal.surface)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(tokens::SPACE_2)
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_COMPACT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(entry_title)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(tokens::SPACE_2)
+                        .items_center()
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.muted)
+                                .child(SharedString::from(hops_lbl)),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_COMPACT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(dur_col)
+                                .child(SharedString::from(format!(
+                                    "{:.1}ms",
+                                    wf.total_duration_ms
+                                ))),
+                        )
+                        .when(wf.error_spans > 0, |row| {
+                            row.child(pill_badge(
+                                if is_zh {
+                                    format!("{} 错", wf.error_spans)
+                                } else {
+                                    format!("{} err", wf.error_spans)
+                                },
+                                pal.red,
+                                pal.red_bg,
+                                pal.red_bd,
+                            ))
+                        })
+                        .when(wf.total_gap_ms >= 2.0, |row| {
+                            row.child(pill_badge(
+                                format!("{} {:.1}ms", self.t("trace.header_gap"), wf.total_gap_ms),
+                                pal.amber,
+                                pal.amber_bg,
+                                pal.amber_bd,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .id("trace-wf-src-chip")
+                                .flex_shrink_0()
+                                .tooltip(move |window, cx| {
+                                    wf_help_tooltip(tech_tip.clone(), pal, window, cx)
+                                })
+                                .child(pill_badge(
+                                    src_chip_lbl,
+                                    pal.muted,
+                                    pal.workspace,
+                                    pal.border,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("trace-wf-copy-id")
+                                .w(px(22.))
+                                .h(px(22.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(tokens::RADIUS_SM)
+                                .cursor_pointer()
+                                .text_color(pal.muted)
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .tooltip(move |window, cx| {
+                                    wf_help_tooltip(copy_tip, pal, window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        copy_text_to_clipboard(&tid_copy, cx);
+                                        this.update_status =
+                                            crate::i18n::tr("已复制 Trace ID 到剪贴板").to_string();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(wf_icon(IconName::Copy, tokens::ICON_XS)),
+                        ),
+                )
         });
+
+        let show_net_col =
+            active_wf.is_some_and(|wf| wf.spans.iter().any(|s| s.network_hint.is_some()));
 
         let col_header: Option<Div> = if active_wf.is_some() {
             Some(
@@ -29074,12 +29235,14 @@ impl WirefinApp {
                             .flex_shrink_0()
                             .child(self.t("trace.col.status")),
                     )
-                    .child(
-                        div()
-                            .w(px(136.))
-                            .flex_shrink_0()
-                            .child(self.t("trace.col.network")),
-                    )
+                    .when(show_net_col, |hdr| {
+                        hdr.child(
+                            div()
+                                .w(px(124.))
+                                .flex_shrink_0()
+                                .child(self.t("trace.col.network")),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(236.))
@@ -29104,25 +29267,19 @@ impl WirefinApp {
                     .text_color(pal.muted)
                     .child(
                         div()
-                            .w(px(84.))
-                            .flex_shrink_0()
-                            .child(self.t("trace.list_col.format")),
-                    )
-                    .child(
-                        div()
                             .flex_1()
                             .min_w_0()
                             .child(self.t("trace.list_col.trace")),
                     )
                     .child(
                         div()
-                            .w(px(112.))
+                            .w(px(96.))
                             .flex_shrink_0()
                             .child(self.t("trace.list_col.status")),
                     )
                     .child(
                         div()
-                            .w(px(88.))
+                            .w(px(92.))
                             .flex_shrink_0()
                             .text_right()
                             .child(self.t("trace.list_col.duration")),
@@ -29157,17 +29314,19 @@ impl WirefinApp {
             );
             let total_ms = wf.total_duration_ms.max(0.1);
             let bar_track_w: f32 = 160.0;
+            // Only show compact `.232` host tags when spans in THIS trace actually cross 2+ hosts.
+            let trace_host_count = wf
+                .spans
+                .iter()
+                .filter_map(|s| s.capture_node.as_deref())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let show_span_host = is_multi_node && trace_host_count >= 2;
 
-            let inferred_badge_lbl = self.t("trace.inferred_badge");
             let inferred_tip_lbl = self.t("trace.inferred_tip");
-            let auto_root_badge_lbl = self.t("trace.auto_root_badge");
-            let auto_root_tip_lbl = self.t("trace.auto_root_tip");
             let inferred_key_badge_lbl = self.t("trace.inferred_key_badge");
             let inferred_key_tip_lbl = self.t("trace.inferred_key_tip");
-            let inferred_win_badge_lbl = self.t("trace.inferred_win_badge");
-            let dual_vantage_badge_lbl = self.t("trace.dual_vantage_badge");
             let dual_vantage_tip_lbl = self.t("trace.dual_vantage_tip");
-            let nat_bridge_badge_lbl = self.t("trace.nat_bridge_badge");
             let nat_bridge_tip_lbl = self.t("trace.nat_bridge_tip");
             let gap_label_lbl = self.t("trace.gap_label");
             let gap_hint_lbl = self.t("trace.gap_hint");
@@ -29216,7 +29375,7 @@ impl WirefinApp {
                                     ),
                             )
                             .child(div().w(px(76.)).flex_shrink_0())
-                            .child(div().w(px(136.)).flex_shrink_0())
+                            .when(show_net_col, |r| r.child(div().w(px(124.)).flex_shrink_0()))
                             .child(
                                 h_flex()
                                     .w(px(236.))
@@ -29292,62 +29451,27 @@ impl WirefinApp {
                         }
                     }
                 };
-                let corr_badge_spec: Option<(String, String, Hsla, Hsla, Hsla)> = if is_nat_bridged
-                {
-                    let tip = match span.correlation_reason.as_deref() {
-                        Some(r) => format!("{nat_bridge_tip_lbl}\n{r}"),
-                        None => nat_bridge_tip_lbl.to_string(),
-                    };
-                    Some((
-                        nat_bridge_badge_lbl.to_string(),
-                        tip,
-                        pal.blue,
-                        pal.blue_bg,
-                        pal.blue_bd,
-                    ))
-                } else if is_dual_vantage {
-                    let tip = match span.correlation_reason.as_deref() {
-                        Some(r) => format!("{dual_vantage_tip_lbl}\n{r}"),
-                        None => dual_vantage_tip_lbl.to_string(),
-                    };
-                    Some((
-                        dual_vantage_badge_lbl.to_string(),
-                        tip,
-                        pal.blue,
-                        pal.blue_bg,
-                        pal.blue_bd,
-                    ))
-                } else if is_causal_root {
-                    Some((
-                        auto_root_badge_lbl.to_string(),
-                        auto_root_tip_lbl.to_string(),
-                        pal.amber,
-                        pal.amber_bg,
-                        pal.amber_bd,
-                    ))
-                } else if is_biz_key {
+                // Keep row provenance ultra-quiet: omit root/NAT/dual-vantage badges (keep details
+                // in hover tooltip) and show only a compact `~82%` or `~键` pill for heuristic hops.
+                let corr_badge_spec: Option<(String, String, Hsla, Hsla, Hsla)> = if is_biz_key {
                     let tip = match span.correlation_reason.as_deref() {
                         Some(r) => format!("{inferred_key_tip_lbl}\n{r}"),
                         None => inferred_key_tip_lbl.to_string(),
                     };
                     Some((
-                        format!("{inferred_key_badge_lbl} {}%", span.confidence),
+                        inferred_key_badge_lbl.to_string(),
                         tip,
                         pal.green,
                         pal.green_bg,
                         pal.green_bd,
                     ))
-                } else if is_inferred {
-                    let label = if wf.inferred_root {
-                        format!("{inferred_win_badge_lbl} {}%", span.confidence)
-                    } else {
-                        inferred_badge_lbl.to_string()
-                    };
+                } else if is_inferred && !is_nat_bridged && !is_dual_vantage {
+                    let label = format!("~{}%", span.confidence);
                     let tip = match span.correlation_reason.as_deref() {
                         Some(r) => format!("{inferred_tip_lbl}\n{r}"),
                         None => inferred_tip_lbl.to_string(),
                     };
-                    Some((label, tip, pal.muted, pal.shell, pal.border_strong))
+                    Some((label, tip, pal.muted, pal.shell, pal.border))
                 } else {
                     None
                 };
@@ -29359,33 +29483,59 @@ impl WirefinApp {
                     .max(6.0)
                     .min(bar_track_w - bar_left);
 
+                // Human-readable hop subtitle (no `#Flow` or `span=` technical clutter on every row;
+                // technical IDs & correlation provenance live in the row tooltip and right-click menu).
                 let span_sub = {
                     let hop_str = match (&span.caller_service, &span.target_service) {
                         (Some(from_svc), Some(to_svc)) => {
-                            format!("#{} {from_svc} → {to_svc} ({})", fid.0, span.endpoint)
+                            if to_svc == &span.endpoint || span.endpoint.is_empty() {
+                                format!("{from_svc} → {to_svc}")
+                            } else {
+                                format!("{from_svc} → {to_svc} ({})", span.endpoint)
+                            }
                         }
-                        (Some(from_svc), None) => {
-                            format!("#{} {from_svc} → {}", fid.0, span.endpoint)
-                        }
+                        (Some(from_svc), None) => format!("{from_svc} → {}", span.endpoint),
                         (None, Some(to_svc)) => {
-                            format!("#{} → {to_svc} ({})", fid.0, span.endpoint)
+                            if to_svc == &span.endpoint || span.endpoint.is_empty() {
+                                to_svc.clone()
+                            } else {
+                                format!("{to_svc} ({})", span.endpoint)
+                            }
                         }
-                        (None, None) => format!("#{} {}", fid.0, span.endpoint),
+                        (None, None) => span.endpoint.clone(),
                     };
                     let mut parts = vec![hop_str];
-                    if let Some(ref p) = span.process_name {
+                    if let Some(ref p) = span.process_name
+                        && !p.trim().is_empty()
+                    {
                         parts.push(p.clone());
                     }
-                    if let Some(ref sid) = span.trace.span_id {
-                        parts.push(format!("span={}", format_short_span_id(sid)));
-                    }
-                    if let Some(ref pep) = span.trace.parent_endpoint
-                        && !pep.trim().is_empty()
-                        && !pep.eq_ignore_ascii_case(&span.target)
-                    {
-                        parts.push(format!("entry={pep}"));
-                    }
                     parts.join(" · ")
+                };
+
+                let row_tip = {
+                    let mut lines = vec![format!(
+                        "#{} · {} {} ({:.1}ms)",
+                        fid.0, span.operation, span.target, span.duration_ms
+                    )];
+                    if let Some(ref cn) = span.capture_node {
+                        let clean = cn.rsplit('@').next().unwrap_or(cn);
+                        lines.push(format!("Host: {clean} · Endpoint: {}", span.endpoint));
+                    } else if !span.endpoint.is_empty() {
+                        lines.push(format!("Endpoint: {}", span.endpoint));
+                    }
+                    if let Some(ref sid) = span.trace.span_id {
+                        lines.push(format!("Span: {}", format_short_span_id(sid)));
+                    }
+                    if is_nat_bridged {
+                        lines.push(nat_bridge_tip_lbl.to_string());
+                    } else if is_dual_vantage {
+                        lines.push(dual_vantage_tip_lbl.to_string());
+                    }
+                    if let Some(ref r) = span.correlation_reason {
+                        lines.push(r.clone());
+                    }
+                    lines.join("\n")
                 };
 
                 let net_pill = span.network_hint.clone().map(|hint| {
@@ -29428,6 +29578,9 @@ impl WirefinApp {
                         .when(has_dag_filter && !dag_matched, |el| el.opacity(0.42))
                         .cursor_pointer()
                         .hover(|s| s.bg(pal.surface_hover))
+                        .tooltip(move |window, cx| {
+                            wf_help_tooltip(row_tip.clone(), pal, window, cx)
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -29471,19 +29624,24 @@ impl WirefinApp {
                                             )
                                         })
                                         .when_some(
-                                            is_multi_node
-                                                .then(|| span.capture_node.clone())
+                                            show_span_host
+                                                .then(|| span.capture_node.as_deref())
                                                 .flatten(),
                                             |row, node_lbl| {
                                                 let (nfg, nbg, nbd) = node_badge_colors(
-                                                    node_color_index(&node_lbl),
+                                                    node_color_index(node_lbl),
                                                     dark,
                                                 );
-                                                row.child(pill_badge(node_lbl, nfg, nbg, nbd))
+                                                row.child(pill_badge(
+                                                    short_host_tag(node_lbl),
+                                                    nfg,
+                                                    nbg,
+                                                    nbd,
+                                                ))
                                             },
                                         )
                                         .child(pill_badge(
-                                            span.protocol.clone(),
+                                            short_proto_tag(&span.protocol).to_string(),
                                             if is_inferred { pal.blue } else { pal.violet },
                                             if is_inferred {
                                                 pal.blue_bg
@@ -29496,27 +29654,6 @@ impl WirefinApp {
                                                 pal.violet_bd
                                             },
                                         ))
-                                        .when_some(
-                                            corr_badge_spec,
-                                            |row, (badge_txt, tip_txt, bfg, bbg, bbd)| {
-                                                row.child(
-                                                    div()
-                                                        .id(("trace-inferred-badge", idx))
-                                                        .flex_shrink_0()
-                                                        .tooltip(move |window, cx| {
-                                                            wf_help_tooltip(
-                                                                tip_txt.clone(),
-                                                                pal,
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        })
-                                                        .child(pill_badge(
-                                                            badge_txt, bfg, bbg, bbd,
-                                                        )),
-                                                )
-                                            },
-                                        )
                                         .child(
                                             div()
                                                 .flex_shrink_0()
@@ -29539,6 +29676,27 @@ impl WirefinApp {
                                                     pal.fg
                                                 })
                                                 .child(SharedString::from(span.target.clone())),
+                                        )
+                                        .when_some(
+                                            corr_badge_spec,
+                                            |row, (badge_txt, tip_txt, bfg, bbg, bbd)| {
+                                                row.child(
+                                                    div()
+                                                        .id(("trace-inferred-badge", idx))
+                                                        .flex_shrink_0()
+                                                        .tooltip(move |window, cx| {
+                                                            wf_help_tooltip(
+                                                                tip_txt.clone(),
+                                                                pal,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .child(pill_badge(
+                                                            badge_txt, bfg, bbg, bbd,
+                                                        )),
+                                                )
+                                            },
                                         ),
                                 )
                                 .child(
@@ -29550,33 +29708,36 @@ impl WirefinApp {
                                         .child(SharedString::from(span_sub)),
                                 ),
                         )
-                        .child(div().w(px(76.)).flex_shrink_0().child(pill_badge(
-                            if span.status.is_empty() {
-                                "—".to_string()
-                            } else {
-                                span.status.clone()
-                            },
-                            st_fg,
-                            st_bg,
-                            st_bd,
-                        )))
-                        .child(
-                            div()
-                                .w(px(136.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .when_some(net_pill, |el, p| el.child(p))
-                                .when(span.network_hint.is_none(), |el| {
-                                    el.child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_MICRO)
-                                            .text_color(pal.placeholder)
-                                            .child("—"),
-                                    )
-                                }),
-                        )
+                        .child(h_flex().w(px(76.)).flex_shrink_0().items_center().child(
+                            pill_badge(
+                                if span.status.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    span.status.clone()
+                                },
+                                st_fg,
+                                st_bg,
+                                st_bd,
+                            ),
+                        ))
+                        .when(show_net_col, |row| {
+                            row.child(
+                                h_flex()
+                                    .w(px(124.))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .when_some(net_pill, |el, p| el.child(p))
+                                    .when(span.network_hint.is_none(), |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.placeholder)
+                                                .child("—"),
+                                        )
+                                    }),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .w(px(236.))
@@ -29591,7 +29752,13 @@ impl WirefinApp {
                                         .text_right()
                                         .font_family(mono.clone())
                                         .text_size(tokens::FONT_MICRO)
-                                        .text_color(pal.muted)
+                                        .text_color(if span.duration_ms >= 500.0 {
+                                            pal.red
+                                        } else if span.duration_ms >= 100.0 {
+                                            pal.amber
+                                        } else {
+                                            pal.muted
+                                        })
                                         .child(SharedString::from(format!(
                                             "{:.1}ms",
                                             span.duration_ms
@@ -29651,7 +29818,7 @@ impl WirefinApp {
             );
         } else if self.trace_list_grouped {
             let auto_list_tip = self.t("trace.auto_list_tip");
-            let nat_badge_lbl = self.t("trace.nat_bridge_badge");
+            let nat_bridge_tip = self.t("trace.nat_bridge_tip");
             let count_tmpl = self.t("trace.group.count");
             let more_tmpl = self.t("trace.group.more");
             let groups = group_trace_summaries(all_traces);
@@ -29662,8 +29829,9 @@ impl WirefinApp {
                 let gkey_toggle = grp.group_key.clone();
                 let single_tid =
                     (count == 1).then(|| all_traces[grp.member_indices[0]].trace_id.clone());
-                let fmts_str = if grp.inferred {
-                    format!("Auto {}%", grp.avg_confidence)
+                let src_meta = if grp.inferred {
+                    self.t("trace.source.auto_pct")
+                        .replace("{p}", &grp.avg_confidence.to_string())
                 } else {
                     grp.formats
                         .iter()
@@ -29672,6 +29840,12 @@ impl WirefinApp {
                         .join("/")
                 };
                 let is_auto_trace = grp.inferred;
+                let src_tip_opt: Option<String> = match (is_auto_trace, grp.has_nat_bridge) {
+                    (true, true) => Some(format!("{auto_list_tip}\n{nat_bridge_tip}")),
+                    (true, false) => Some(auto_list_tip.to_string()),
+                    (false, true) => Some(nat_bridge_tip.to_string()),
+                    (false, false) => None,
+                };
                 let has_err = grp.error_traces > 0;
                 let has_retrans = grp.total_retransmissions > 0;
                 let path_line = if grp.path_services.is_empty() {
@@ -29680,10 +29854,18 @@ impl WirefinApp {
                     grp.path_services.join(" → ")
                 };
                 let count_label = count_tmpl.replace("{n}", &count.to_string());
+                let dur_val = if count > 1 { grp.p95_ms } else { grp.max_ms };
                 let dur_label = if count > 1 {
                     format!("P95 {:.1}ms", grp.p95_ms)
                 } else {
                     format!("{:.1}ms", grp.max_ms)
+                };
+                let dur_col = if dur_val >= 500.0 {
+                    pal.red
+                } else if dur_val >= 100.0 {
+                    pal.amber
+                } else {
+                    pal.fg
                 };
 
                 body = body.child(
@@ -29716,43 +29898,6 @@ impl WirefinApp {
                             }),
                         )
                         .child(
-                            h_flex()
-                                .id(("trace-grp-fmt", gidx))
-                                .w(px(84.))
-                                .flex_shrink_0()
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .when(is_auto_trace, |el| {
-                                    el.tooltip(move |window, cx| {
-                                        wf_help_tooltip(auto_list_tip, pal, window, cx)
-                                    })
-                                })
-                                .when(count > 1, |el| {
-                                    el.child(wf_icon(
-                                        if is_expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        },
-                                        tokens::ICON_XS,
-                                    ))
-                                })
-                                .child(pill_badge(
-                                    fmts_str,
-                                    if is_auto_trace { pal.amber } else { pal.violet },
-                                    if is_auto_trace {
-                                        pal.amber_bg
-                                    } else {
-                                        pal.violet_bg
-                                    },
-                                    if is_auto_trace {
-                                        pal.amber_bd
-                                    } else {
-                                        pal.violet_bd
-                                    },
-                                )),
-                        )
-                        .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
@@ -29762,13 +29907,31 @@ impl WirefinApp {
                                         .items_center()
                                         .gap(tokens::SPACE_1_5)
                                         .min_w_0()
+                                        .when(count > 1, |el| {
+                                            el.child(
+                                                div().flex_shrink_0().text_color(pal.muted).child(
+                                                    wf_icon(
+                                                        if is_expanded {
+                                                            IconName::ChevronDown
+                                                        } else {
+                                                            IconName::ChevronRight
+                                                        },
+                                                        tokens::ICON_XS,
+                                                    ),
+                                                ),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .flex_shrink_0()
                                                 .font_family(mono.clone())
                                                 .text_size(tokens::FONT_COMPACT)
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(pal.fg)
+                                                .text_color(if has_err {
+                                                    pal.red
+                                                } else {
+                                                    pal.primary
+                                                })
                                                 .child(SharedString::from(
                                                     grp.root_operation.clone(),
                                                 )),
@@ -29780,6 +29943,7 @@ impl WirefinApp {
                                                 .truncate()
                                                 .font_family(mono.clone())
                                                 .text_size(tokens::FONT_COMPACT)
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.fg)
                                                 .child(SharedString::from(
                                                     grp.normalized_target.clone(),
@@ -29792,42 +29956,70 @@ impl WirefinApp {
                                                 pal.primary_bg,
                                                 pal.primary_bd,
                                             ))
-                                        })
-                                        .when(grp.has_nat_bridge, |row| {
-                                            row.child(pill_badge(
-                                                nat_badge_lbl,
-                                                pal.blue,
-                                                pal.blue_bg,
-                                                pal.blue_bd,
-                                            ))
                                         }),
                                 )
                                 .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_MICRO)
-                                        .text_color(pal.muted)
-                                        .child(SharedString::from(path_line)),
+                                    h_flex()
+                                        .items_center()
+                                        .gap(tokens::SPACE_1_5)
+                                        .min_w_0()
+                                        .when(count > 1, |el| el.pl(px(18.)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(path_line)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("trace-grp-src", gidx))
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.placeholder)
+                                                .when_some(src_tip_opt, |el, tip| {
+                                                    el.tooltip(move |window, cx| {
+                                                        wf_help_tooltip(
+                                                            tip.clone(),
+                                                            pal,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                })
+                                                .child(SharedString::from(src_meta)),
+                                        ),
                                 ),
                         )
                         .child(
                             h_flex()
-                                .w(px(112.))
+                                .w(px(96.))
                                 .flex_shrink_0()
                                 .gap_1()
                                 .items_center()
                                 .when(has_err, |el| {
                                     el.child(pill_badge(
-                                        format!("{} err", grp.error_traces),
+                                        if is_zh {
+                                            format!("{} 错", grp.error_traces)
+                                        } else {
+                                            format!("{} err", grp.error_traces)
+                                        },
                                         pal.red,
                                         pal.red_bg,
                                         pal.red_bd,
                                     ))
                                 })
-                                .when(has_retrans, |el| {
+                                .when(!has_err && has_retrans, |el| {
                                     el.child(pill_badge(
-                                        format!("{} retrans", grp.total_retransmissions),
+                                        if is_zh {
+                                            format!("{} 重传", grp.total_retransmissions)
+                                        } else {
+                                            format!("{} retrans", grp.total_retransmissions)
+                                        },
                                         pal.amber,
                                         pal.amber_bg,
                                         pal.amber_bd,
@@ -29845,12 +30037,13 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(88.))
+                                .w(px(92.))
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .text_color(pal.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(dur_col)
                                 .child(SharedString::from(dur_label)),
                         ),
                 );
@@ -29862,10 +30055,25 @@ impl WirefinApp {
                         let tid_click = summary.trace_id.clone();
                         let tid_ctx = summary.trace_id.clone();
                         let sub_err = summary.error_spans > 0;
+                        let hops_lbl = self
+                            .t("trace.unit.hops")
+                            .replace("{n}", &summary.span_count.to_string());
+                        let sample_detail = if summary.root_target != grp.normalized_target {
+                            format!("{} · {}", hops_lbl, summary.root_target)
+                        } else {
+                            hops_lbl
+                        };
+                        let sub_dur_col = if summary.total_duration_ms >= 500.0 {
+                            pal.red
+                        } else if summary.total_duration_ms >= 100.0 {
+                            pal.amber
+                        } else {
+                            pal.fg
+                        };
                         body = body.child(
                             h_flex()
                                 .id(("trace-grp-member", gidx * 100 + sub_i))
-                                .pl(px(36.))
+                                .pl(px(34.))
                                 .pr_4()
                                 .py(tokens::SPACE_1_5)
                                 .gap_3()
@@ -29902,49 +30110,68 @@ impl WirefinApp {
                                     }),
                                 )
                                 .child(
-                                    div()
-                                        .w(px(120.))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_MICRO)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.fg)
-                                        .child(SharedString::from(summary.trace_id.clone())),
-                                )
-                                .child(
-                                    div()
+                                    h_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_MICRO)
-                                        .text_color(pal.muted)
-                                        .child(SharedString::from(format!(
-                                            "{} flows · {} spans · {} {}",
-                                            summary.flow_ids.len(),
-                                            summary.span_count,
-                                            summary.root_operation,
-                                            summary.root_target
-                                        ))),
+                                        .gap(tokens::SPACE_2)
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.placeholder)
+                                                .child(SharedString::from(format!(
+                                                    "#{}",
+                                                    sub_i + 1
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.fg)
+                                                .child(SharedString::from(sample_detail)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.placeholder)
+                                                .child(SharedString::from(
+                                                    summary.trace_id.clone(),
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
-                                        .w(px(112.))
+                                        .w(px(96.))
                                         .flex_shrink_0()
                                         .gap_1()
                                         .items_center()
                                         .when(sub_err, |el| {
                                             el.child(pill_badge(
-                                                format!("{} err", summary.error_spans),
+                                                if is_zh {
+                                                    format!("{} 错", summary.error_spans)
+                                                } else {
+                                                    format!("{} err", summary.error_spans)
+                                                },
                                                 pal.red,
                                                 pal.red_bg,
                                                 pal.red_bd,
                                             ))
                                         })
-                                        .when(summary.nodes.len() >= 2, |el| {
+                                        .when(!sub_err && summary.nodes.len() >= 2, |el| {
                                             el.child(pill_badge(
-                                                format!("{} nodes", summary.nodes.len()),
+                                                if is_zh {
+                                                    format!("{} 主机", summary.nodes.len())
+                                                } else {
+                                                    format!("{} hosts", summary.nodes.len())
+                                                },
                                                 pal.blue,
                                                 pal.blue_bg,
                                                 pal.blue_bd,
@@ -29953,12 +30180,12 @@ impl WirefinApp {
                                 )
                                 .child(
                                     div()
-                                        .w(px(88.))
+                                        .w(px(92.))
                                         .flex_shrink_0()
                                         .text_right()
                                         .font_family(mono.clone())
                                         .text_size(tokens::FONT_MICRO)
-                                        .text_color(pal.fg)
+                                        .text_color(sub_dur_col)
                                         .child(SharedString::from(format!(
                                             "{:.1}ms",
                                             summary.total_duration_ms
@@ -29969,7 +30196,7 @@ impl WirefinApp {
                     if count > show_n {
                         body = body.child(
                             div()
-                                .pl(px(36.))
+                                .pl(px(34.))
                                 .pr_4()
                                 .py(tokens::SPACE_1)
                                 .border_b_1()
@@ -29986,11 +30213,11 @@ impl WirefinApp {
             }
         } else {
             let auto_list_tip = self.t("trace.auto_list_tip");
-            let nat_badge_lbl = self.t("trace.nat_bridge_badge");
             for (idx, summary) in all_traces.iter().take(200).enumerate() {
                 let tid_click = summary.trace_id.clone();
-                let fmts_str = if summary.inferred {
-                    format!("Auto {}%", summary.avg_confidence)
+                let src_meta = if summary.inferred {
+                    self.t("trace.source.auto_pct")
+                        .replace("{p}", &summary.avg_confidence.to_string())
                 } else {
                     summary
                         .formats
@@ -30005,8 +30232,18 @@ impl WirefinApp {
                 } else {
                     summary.path_services.join(" → ")
                 };
+                let hops_lbl = self
+                    .t("trace.unit.hops")
+                    .replace("{n}", &summary.span_count.to_string());
                 let has_err = summary.error_spans > 0;
                 let has_retrans = summary.total_retransmissions > 0;
+                let dur_col = if summary.total_duration_ms >= 500.0 {
+                    pal.red
+                } else if summary.total_duration_ms >= 100.0 {
+                    pal.amber
+                } else {
+                    pal.fg
+                };
 
                 body = body.child(
                     h_flex()
@@ -30050,33 +30287,6 @@ impl WirefinApp {
                             }),
                         )
                         .child(
-                            div()
-                                .id(("trace-list-fmt", idx))
-                                .w(px(84.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .when(is_auto_trace, |el| {
-                                    el.tooltip(move |window, cx| {
-                                        wf_help_tooltip(auto_list_tip, pal, window, cx)
-                                    })
-                                })
-                                .child(pill_badge(
-                                    fmts_str,
-                                    if is_auto_trace { pal.amber } else { pal.violet },
-                                    if is_auto_trace {
-                                        pal.amber_bg
-                                    } else {
-                                        pal.violet_bg
-                                    },
-                                    if is_auto_trace {
-                                        pal.amber_bd
-                                    } else {
-                                        pal.violet_bd
-                                    },
-                                )),
-                        )
-                        .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
@@ -30084,7 +30294,7 @@ impl WirefinApp {
                                 .child(
                                     h_flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap(tokens::SPACE_1_5)
                                         .min_w_0()
                                         .child(
                                             div()
@@ -30092,9 +30302,13 @@ impl WirefinApp {
                                                 .font_family(mono.clone())
                                                 .text_size(tokens::FONT_COMPACT)
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(pal.fg)
+                                                .text_color(if has_err {
+                                                    pal.red
+                                                } else {
+                                                    pal.primary
+                                                })
                                                 .child(SharedString::from(
-                                                    summary.trace_id.clone(),
+                                                    summary.root_operation.clone(),
                                                 )),
                                         )
                                         .child(
@@ -30104,66 +30318,91 @@ impl WirefinApp {
                                                 .truncate()
                                                 .font_family(mono.clone())
                                                 .text_size(tokens::FONT_COMPACT)
-                                                .text_color(pal.muted)
-                                                .child(SharedString::from(format!(
-                                                    "{} {}",
-                                                    summary.root_operation, summary.root_target
-                                                ))),
-                                        ),
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.fg)
+                                                .child(SharedString::from(
+                                                    summary.root_target.clone(),
+                                                )),
+                                        )
+                                        .when(summary.nodes.len() >= 2, |row| {
+                                            row.child(pill_badge(
+                                                if is_zh {
+                                                    format!("{} 主机", summary.nodes.len())
+                                                } else {
+                                                    format!("{} hosts", summary.nodes.len())
+                                                },
+                                                pal.blue,
+                                                pal.blue_bg,
+                                                pal.blue_bd,
+                                            ))
+                                        }),
                                 )
                                 .child(
                                     h_flex()
                                         .items_center()
                                         .gap(tokens::SPACE_1_5)
                                         .min_w_0()
-                                        .when(summary.nodes.len() >= 2, |row| {
-                                            row.child(pill_badge(
-                                                format!("{} nodes", summary.nodes.len()),
-                                                pal.blue,
-                                                pal.blue_bg,
-                                                pal.blue_bd,
-                                            ))
-                                        })
-                                        .when(summary.has_nat_bridge, |row| {
-                                            row.child(pill_badge(
-                                                nat_badge_lbl,
-                                                pal.blue,
-                                                pal.blue_bg,
-                                                pal.blue_bd,
-                                            ))
-                                        })
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .truncate()
                                                 .font_family(mono.clone())
                                                 .text_size(tokens::FONT_MICRO)
                                                 .text_color(pal.muted)
                                                 .child(SharedString::from(format!(
-                                                    "{} flows · {} spans · {}",
-                                                    summary.flow_ids.len(),
-                                                    summary.span_count,
-                                                    protos_str
+                                                    "{protos_str} · {hops_lbl}"
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("trace-list-src", idx))
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.placeholder)
+                                                .when(is_auto_trace, |el| {
+                                                    el.tooltip(move |window, cx| {
+                                                        wf_help_tooltip(
+                                                            auto_list_tip,
+                                                            pal,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                })
+                                                .child(SharedString::from(format!(
+                                                    "{src_meta} · {}",
+                                                    summary.trace_id
                                                 ))),
                                         ),
                                 ),
                         )
                         .child(
                             h_flex()
-                                .w(px(112.))
+                                .w(px(96.))
                                 .flex_shrink_0()
                                 .gap_1()
                                 .items_center()
                                 .when(has_err, |el| {
                                     el.child(pill_badge(
-                                        format!("{} err", summary.error_spans),
+                                        if is_zh {
+                                            format!("{} 错", summary.error_spans)
+                                        } else {
+                                            format!("{} err", summary.error_spans)
+                                        },
                                         pal.red,
                                         pal.red_bg,
                                         pal.red_bd,
                                     ))
                                 })
-                                .when(has_retrans, |el| {
+                                .when(!has_err && has_retrans, |el| {
                                     el.child(pill_badge(
-                                        format!("{} retrans", summary.total_retransmissions),
+                                        if is_zh {
+                                            format!("{} 重传", summary.total_retransmissions)
+                                        } else {
+                                            format!("{} retrans", summary.total_retransmissions)
+                                        },
                                         pal.amber,
                                         pal.amber_bg,
                                         pal.amber_bd,
@@ -30181,12 +30420,13 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(88.))
+                                .w(px(92.))
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .text_color(pal.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(dur_col)
                                 .child(SharedString::from(format!(
                                     "{:.1}ms",
                                     summary.total_duration_ms
@@ -30200,10 +30440,10 @@ impl WirefinApp {
             active_wf.map(|w| (w.trace_id.clone(), w.inferred_available, w.inferred_root));
         let trace_total_count = all_traces.len();
         let footer_summary: SharedString = if let Some(wf) = active_wf {
-            SharedString::from(format!(
-                "{} flows · {} spans · {:.1}ms",
-                wf.total_flows, wf.total_spans, wf.total_duration_ms
-            ))
+            let hops_lbl = self
+                .t("trace.unit.hops")
+                .replace("{n}", &wf.total_spans.to_string());
+            SharedString::from(format!("{hops_lbl} · {:.1}ms", wf.total_duration_ms))
         } else if trace_total_count > 200 {
             SharedString::from(
                 self.t("trace.footer.count_capped")
@@ -30217,13 +30457,13 @@ impl WirefinApp {
         };
 
         TraceTabParts {
+            wf_summary_bar,
             dag_strip,
             col_header,
             body,
             footer_summary,
             wf_header_controls,
             trace_total_count,
-            wf_header_meta,
         }
     }
 
@@ -30233,13 +30473,13 @@ impl WirefinApp {
         let mono = cx.theme().mono_font_family.clone();
         let is_multi_node = self.is_multi_node_session();
         let TraceTabParts {
+            wf_summary_bar,
             dag_strip,
             col_header,
             body,
             footer_summary,
             wf_header_controls,
             trace_total_count,
-            wf_header_meta,
         } = self.render_trace_tab_parts(pal, mono.clone(), dark, cx);
         let has_active_wf = wf_header_controls.is_some();
         let header_title = if has_active_wf {
@@ -30319,35 +30559,21 @@ impl WirefinApp {
                             )
                         })
                         .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(tokens::SPACE_0_5)
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(tokens::SPACE_2)
-                                        .min_w_0()
-                                        .child(modal_title(header_title, pal))
-                                        .when(!has_active_wf, |row| {
-                                            row.child(pill_badge(
-                                                trace_total_count.to_string(),
-                                                pal.muted,
-                                                pal.surface,
-                                                pal.border,
-                                            ))
-                                        }),
-                                )
-                                .when_some(wf_header_meta, |col, meta| {
-                                    col.child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .text_color(pal.muted)
-                                            .truncate()
-                                            .child(meta),
-                                    )
-                                }),
+                            v_flex().flex_1().min_w_0().gap(tokens::SPACE_0_5).child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(tokens::SPACE_2)
+                                    .min_w_0()
+                                    .child(modal_title(header_title, pal))
+                                    .when(!has_active_wf, |row| {
+                                        row.child(pill_badge(
+                                            trace_total_count.to_string(),
+                                            pal.muted,
+                                            pal.surface,
+                                            pal.border,
+                                        ))
+                                    }),
+                            ),
                         )
                         .when(!has_active_wf, |bar| {
                             bar.child(
@@ -30501,6 +30727,7 @@ impl WirefinApp {
                             ),
                         )
                     })
+                    .when_some(wf_summary_bar, |card, bar| card.child(bar))
                     .when_some(dag_strip, |card, strip| card.child(strip))
                     .when_some(col_header, |card, hdr| card.child(hdr))
                     .child(body)

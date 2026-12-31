@@ -19,9 +19,10 @@ use gpui_kit::{
 };
 use wirefin_analyzer::{
     TopologyAnomalyItem, TopologyEdge, TopologyGranularity, TopologyGraph, TopologyNode,
-    TopologyNodeKind, TopologyOptions, build_service_topology, compute_orthogonal_routes,
+    TopologyNodeKind, TopologyOptions, TraceSummary, build_service_topology,
+    compute_orthogonal_routes,
 };
-use wirefin_core::Severity;
+use wirefin_core::{FlowId, Severity};
 
 use crate::app::{TraceTabParts, WirefinApp, copy_text_to_clipboard};
 use crate::stats::format_bytes;
@@ -38,7 +39,7 @@ use crate::ui_kit::modal::{
 use crate::ui_tokens::{UiPalette, node_badge_colors, node_color_index, tokens, ui_palette};
 
 const TOPO_NODE_W: f32 = 216.0;
-const TOPO_NODE_H: f32 = 44.0;
+const TOPO_NODE_H: f32 = 48.0;
 const TOPO_MODAL_MIN_W: f32 = 760.0;
 const TOPO_MODAL_MIN_H: f32 = 500.0;
 const TOPO_TOP_SAFE_INSET: f32 = if cfg!(target_os = "macos") {
@@ -325,6 +326,38 @@ fn node_health_bar_color(node: &TopologyNode, pal: UiPalette) -> Hsla {
     }
 }
 
+fn clean_host_display(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.rsplit('@').next().unwrap_or(trimmed)
+}
+
+fn short_host_suffix(raw: &str) -> String {
+    let host = clean_host_display(raw);
+    let host_no_port = host.split(':').next().unwrap_or(host);
+    if host_no_port.chars().filter(|&c| c == '.').count() == 3 {
+        host_no_port
+            .rsplit('.')
+            .next()
+            .map(|last| format!(".{last}"))
+            .unwrap_or_else(|| host_no_port.to_string())
+    } else {
+        host_no_port.chars().take(10).collect()
+    }
+}
+
+fn resolve_node_label<'a>(graph: Option<&'a TopologyGraph>, id: &'a str) -> &'a str {
+    if let Some(g) = graph
+        && let Some(n) = g.nodes.iter().find(|n| n.id == id)
+    {
+        return n.label.as_str();
+    }
+    id.strip_prefix("svc:")
+        .or_else(|| id.strip_prefix("proc:"))
+        .or_else(|| id.strip_prefix("infra:"))
+        .or_else(|| id.strip_prefix("otlp:"))
+        .unwrap_or(id)
+}
+
 fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPalette) -> Hsla {
     match mode {
         TopologyMetricMode::Health => {
@@ -340,10 +373,10 @@ fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPal
                 || edge.p95_ms.is_some_and(|p| p >= 100.0)
             {
                 pal.amber
-            } else if edge.request_count == 0 {
-                pal.border_strong
             } else {
-                pal.green.opacity(0.72)
+                // Keep healthy background wires calm neutral slate so only warnings,
+                // errors, and hovered/selected paths draw immediate visual attention.
+                pal.border_strong
             }
         }
         TopologyMetricMode::Latency => {
@@ -353,7 +386,7 @@ fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPal
             } else if p95 >= 100.0 {
                 pal.amber
             } else {
-                pal.blue.opacity(0.78)
+                pal.border_strong
             }
         }
         TopologyMetricMode::Traffic => {
@@ -362,7 +395,7 @@ fn edge_color_for_mode(edge: &TopologyEdge, mode: TopologyMetricMode, pal: UiPal
             } else if edge.total_bytes >= 64_000 || edge.request_count >= 10 {
                 pal.primary
             } else {
-                pal.green.opacity(0.68)
+                pal.border_strong
             }
         }
     }
@@ -383,7 +416,7 @@ fn localized_node_label(node: &TopologyNode, is_zh: bool) -> String {
     }
 }
 
-fn localized_node_subtitle(node: &TopologyNode, is_zh: bool) -> String {
+fn localized_node_subtitle(node: &TopologyNode, gran: TopologyGranularity, is_zh: bool) -> String {
     if node.id == COLLAPSED_ID {
         let count = node
             .collapsed_member_count
@@ -393,46 +426,33 @@ fn localized_node_subtitle(node: &TopologyNode, is_zh: bool) -> String {
         } else {
             format!("{count} low-traffic nodes folded")
         }
-    } else if let Some(proto) = node.protocols.first() {
-        match node.kind {
-            TopologyNodeKind::Database => proto.clone(),
-            TopologyNodeKind::Cache => proto.clone(),
-            TopologyNodeKind::Queue => proto.clone(),
-            TopologyNodeKind::Gateway => {
-                if is_zh {
-                    format!("{proto} · 网关")
-                } else {
-                    format!("{proto} · Gateway")
-                }
-            }
-            TopologyNodeKind::Client => {
-                if is_zh {
-                    format!("{proto} · 调用方")
-                } else {
-                    format!("{proto} · Client")
-                }
-            }
-            _ => {
-                if is_zh {
-                    format!("{proto} · 通用服务")
-                } else {
-                    format!("{proto} · Service")
-                }
-            }
-        }
-    } else if is_zh {
-        match node.kind {
-            TopologyNodeKind::Database => "数据库".to_string(),
-            TopologyNodeKind::Cache => "缓存".to_string(),
-            TopologyNodeKind::Queue => "消息队列".to_string(),
-            TopologyNodeKind::Gateway => "网关".to_string(),
-            TopologyNodeKind::Client => "调用方".to_string(),
-            TopologyNodeKind::Dns => "DNS".to_string(),
-            TopologyNodeKind::External => "外部服务".to_string(),
-            _ => "通用服务".to_string(),
-        }
     } else {
-        node.kind.as_str().to_string()
+        let total_reqs = node.inbound_requests + node.outbound_requests;
+        let total_flows = node.inbound_flows + node.outbound_flows;
+        let mut parts: Vec<String> = Vec::new();
+        if gran == TopologyGranularity::Host && !node.hosted_services.is_empty() {
+            let n = node.hosted_services.len();
+            parts.push(if is_zh {
+                format!("{n} 服务")
+            } else {
+                format!("{n} svcs")
+            });
+        }
+        if total_reqs > 0 {
+            parts.push(format!("{} req", format_compact_count(total_reqs)));
+        } else if total_flows > 0 {
+            parts.push(format!("{} flows", format_compact_count(total_flows)));
+        }
+        if let Some(p95) = node.p95_ms {
+            parts.push(format!("P95 {}", format_ms_opt(Some(p95))));
+        } else if node.total_bytes > 0 && parts.len() < 2 {
+            parts.push(format_bytes(node.total_bytes));
+        }
+        if parts.is_empty() {
+            node.subtitle.clone()
+        } else {
+            parts.join(" · ")
+        }
     }
 }
 
@@ -504,9 +524,11 @@ fn edge_pill_summary(edge: &TopologyEdge, mode: TopologyMetricMode, compact: boo
     }
 }
 
-fn edge_tooltip_text(edge: &TopologyEdge, is_zh: bool) -> String {
+fn edge_tooltip_text(edge: &TopologyEdge, graph: Option<&TopologyGraph>, is_zh: bool) -> String {
+    let src_lbl = resolve_node_label(graph, &edge.source);
+    let dst_lbl = resolve_node_label(graph, &edge.target);
     let mut lines = vec![
-        format!("{} → {}", edge.source, edge.target),
+        format!("{src_lbl} → {dst_lbl}"),
         format!(
             "{} · {} req / {} flows · {}",
             edge.primary_protocol,
@@ -545,14 +567,36 @@ fn edge_tooltip_text(edge: &TopologyEdge, is_zh: bool) -> String {
     lines.join("\n")
 }
 
-fn node_tooltip_text(node: &TopologyNode, is_zh: bool) -> String {
+fn node_tooltip_text(
+    node: &TopologyNode,
+    gran: TopologyGranularity,
+    can_drill_host: bool,
+    is_zh: bool,
+) -> String {
     let mut lines = vec![format!(
         "{} ({})",
         localized_node_label(node, is_zh),
-        localized_node_subtitle(node, is_zh)
+        localized_node_subtitle(node, gran, is_zh)
     )];
-    if !node.ips.is_empty() && !node.label.contains(&node.ips[0]) {
+    if !node.subtitle.is_empty()
+        && node.subtitle != node.label
+        && !node.label.contains(&node.subtitle)
+        && node.id != COLLAPSED_ID
+    {
+        lines.push(format!("Endpoint: {}", node.subtitle));
+    } else if !node.ips.is_empty() && !node.label.contains(&node.ips[0]) {
         lines.push(format!("IP: {}", node.ips.join(", ")));
+    }
+    if gran == TopologyGranularity::Host && !node.hosted_services.is_empty() {
+        let preview = node
+            .hosted_services
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hdr = if is_zh { "运行服务" } else { "Services" };
+        lines.push(format!("{hdr}: {preview}"));
     }
     lines.push(format!(
         "In: {} req · Out: {} req · {}",
@@ -568,7 +612,14 @@ fn node_tooltip_text(node: &TopologyNode, is_zh: bool) -> String {
         }
     }
     if let Some(ref cn) = node.capture_node {
-        lines.push(format!("Host: {cn}"));
+        lines.push(format!("Host: {}", clean_host_display(cn)));
+    }
+    if can_drill_host {
+        lines.push(if is_zh {
+            "双击查看该主机内服务拓扑".to_string()
+        } else {
+            "Double-click to inspect services on this host".to_string()
+        });
     }
     lines.join("\n")
 }
@@ -814,17 +865,20 @@ impl WirefinApp {
         if let Some(tid) = trace_id {
             self.topology_trace_id = Some(tid);
             self.topology_state.scope = TopologyScope::Trace;
+            self.topology_state.granularity = TopologyGranularity::Service;
         } else {
             self.topology_trace_id = None;
             if self.topology_state.scope == TopologyScope::Trace {
                 self.topology_state.scope = TopologyScope::All;
             }
-        }
-        if self.is_multi_node_session()
-            && self.topology_state.granularity == TopologyGranularity::Service
-            && self.topology_state.cached.is_none()
-        {
-            self.topology_state.granularity = TopologyGranularity::Hybrid;
+            // Start multi-node captures at L1 Host Topology for a clean top-down overview
+            // (Host -> Service -> Trace) rather than jumping straight into a dense Hybrid wall.
+            if self.is_multi_node_session()
+                && self.topology_state.granularity == TopologyGranularity::Service
+                && self.topology_state.cached.is_none()
+            {
+                self.topology_state.granularity = TopologyGranularity::Host;
+            }
         }
         self.topology_state.active_tab = TopologyModalTab::Topology;
         self.topology_state.scope_menu_open = false;
@@ -994,6 +1048,76 @@ impl WirefinApp {
         self.topology_open = false;
         self.reconcile_selection();
         cx.notify();
+    }
+
+    fn matching_capture_node_for_host(&self, node: &TopologyNode) -> Option<String> {
+        let distinct = self.distinct_capture_nodes();
+        if distinct.is_empty() {
+            return None;
+        }
+        for (cn, _) in &distinct {
+            let clean = clean_host_display(cn);
+            if clean == node.id || clean == node.label || node.ips.iter().any(|ip| ip == clean) {
+                return Some(cn.clone());
+            }
+        }
+        None
+    }
+
+    fn drill_into_host_services(&mut self, capture_node: String, cx: &mut Context<Self>) {
+        self.topology_state.selected_capture_nodes.clear();
+        self.topology_state
+            .selected_capture_nodes
+            .insert(capture_node);
+        self.topology_state.granularity = TopologyGranularity::Service;
+        self.topology_state.scope = TopologyScope::All;
+        self.topology_state.selected_node = None;
+        self.topology_state.selected_edge = None;
+        self.topology_state.scope_menu_open = false;
+        self.topology_state.reset_viewport();
+        cx.notify();
+    }
+
+    fn related_traces_for_flows(&self, flow_ids: &[FlowId], limit: usize) -> Vec<&TraceSummary> {
+        if flow_ids.is_empty() {
+            return Vec::new();
+        }
+        let Some((_, _, _, _, list)) = self.cached_trace_list.as_ref() else {
+            return Vec::new();
+        };
+        let fid_set: HashSet<FlowId> = flow_ids.iter().copied().collect();
+        let mut matched: Vec<&TraceSummary> = list
+            .iter()
+            .filter(|t| t.flow_ids.iter().any(|f| fid_set.contains(f)))
+            .collect();
+        matched.sort_by(|a, b| {
+            (b.error_spans > 0).cmp(&(a.error_spans > 0)).then_with(|| {
+                b.total_duration_ms
+                    .partial_cmp(&a.total_duration_ms)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        matched.truncate(limit);
+        matched
+    }
+
+    fn trace_display_name(&self, tid: &str) -> String {
+        if let Some((_, _, _, _, list)) = self.cached_trace_list.as_ref()
+            && let Some(sum) = list.iter().find(|t| t.trace_id == tid)
+        {
+            let ep = format!("{} {}", sum.root_operation, sum.root_target);
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() {
+                return if trimmed.chars().count() > 42 {
+                    let mut s: String = trimmed.chars().take(41).collect();
+                    s.push('…');
+                    s
+                } else {
+                    trimmed.to_string()
+                };
+            }
+        }
+        tid.chars().take(18).collect()
     }
 
     fn build_edge_filter_expr(&self, edge: &TopologyEdge) -> String {
@@ -1249,6 +1373,8 @@ impl WirefinApp {
                 let is_err = edge.severity == Severity::Error || edge.error_count > 0;
                 let base_col = if is_overlay_edge && !is_err {
                     pal.primary
+                } else if has_focus && is_lit && !is_err && edge.severity == Severity::Ok {
+                    pal.primary
                 } else {
                     edge_color_for_mode(edge, metric_mode, pal)
                 };
@@ -1444,6 +1570,14 @@ impl WirefinApp {
                     let gh = (g_max_y - g_min_y) + grp_hdr_h + grp_pad_b;
                     occupied_rects.push((gx, gy, gx + gw.min(220.0), gy + 22.0));
 
+                    let clean_grp_name = clean_host_display(&grp.capture_node).to_string();
+                    let drill_grp_cn = grp.capture_node.clone();
+                    let drill_grp_tip = if is_zh {
+                        format!("点击进入 {clean_grp_name} 服务拓扑")
+                    } else {
+                        format!("Click to focus on {clean_grp_name} services")
+                    };
+
                     canvas_layer = canvas_layer.child(
                         div()
                             .id(("topo-group", gi))
@@ -1461,10 +1595,22 @@ impl WirefinApp {
                             .pt(tokens::SPACE_1)
                             .child(
                                 h_flex()
+                                    .id(("topo-group-hdr", gi))
                                     .h(px(18.))
                                     .gap(tokens::SPACE_1)
                                     .items_center()
                                     .min_w_0()
+                                    .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        wf_help_tooltip(drill_grp_tip.clone(), pal, window, cx)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.drill_into_host_services(drill_grp_cn.clone(), cx);
+                                        }),
+                                    )
                                     .child(status_dot(nfg))
                                     .child(
                                         div()
@@ -1474,7 +1620,7 @@ impl WirefinApp {
                                             .text_size(tokens::FONT_MICRO)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(nfg)
-                                            .child(SharedString::from(grp.capture_node.clone())),
+                                            .child(SharedString::from(clean_grp_name)),
                                     ),
                             ),
                     );
@@ -1581,7 +1727,7 @@ impl WirefinApp {
                 occupied_rects.push((left_x, top_y, left_x + pill_w, top_y + pill_h));
 
                 let eid_hover = eid.clone();
-                let tip_txt = edge_tooltip_text(edge, is_zh);
+                let tip_txt = edge_tooltip_text(edge, graph, is_zh);
                 let pill_fg = if is_sel { pal.primary } else { *base_col };
                 canvas_layer = canvas_layer.child(
                     h_flex()
@@ -1664,11 +1810,24 @@ impl WirefinApp {
                     pal.border
                 };
                 let disp_label = localized_node_label(node, is_zh);
-                let disp_sub = localized_node_subtitle(node, is_zh);
-                let node_tip = node_tooltip_text(node, is_zh);
+                let disp_sub = localized_node_subtitle(node, gran, is_zh);
+                let host_drill_cn = (gran == TopologyGranularity::Host)
+                    .then(|| self.matching_capture_node_for_host(node))
+                    .flatten();
+                let node_tip = node_tooltip_text(node, gran, host_drill_cn.is_some(), is_zh);
                 let is_ip_label = disp_label
                     .chars()
                     .all(|c| c.is_ascii_digit() || c == '.' || c == ':');
+                let svc_host_badge = (gran == TopologyGranularity::Service
+                    && self.is_multi_node_session()
+                    && !compact_card
+                    && node.error_count == 0
+                    && node.observed_on_nodes.len() == 1)
+                    .then(|| {
+                        let cn = &node.observed_on_nodes[0];
+                        let (nfg, nbg, nbd) = node_badge_colors(node_color_index(cn), dark);
+                        (short_host_suffix(cn), nfg, nbg, nbd)
+                    });
 
                 canvas_layer = canvas_layer.child(
                     h_flex()
@@ -1710,6 +1869,12 @@ impl WirefinApp {
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                                 cx.stop_propagation();
+                                if ev.click_count >= 2
+                                    && let Some(ref cn) = host_drill_cn
+                                {
+                                    this.drill_into_host_services(cn.clone(), cx);
+                                    return;
+                                }
                                 this.topology_state.selected_edge = None;
                                 this.topology_state.selected_node = Some(nid.clone());
                                 let (odx, ody) = this
@@ -1791,6 +1956,12 @@ impl WirefinApp {
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(pal.fg)
                                                         .child(SharedString::from(disp_label)),
+                                                )
+                                                .when_some(
+                                                    svc_host_badge,
+                                                    |row, (tag, nfg, nbg, nbd)| {
+                                                        row.child(pill_badge(tag, nfg, nbg, nbd))
+                                                    },
                                                 )
                                                 .when(
                                                     node.error_count > 0 && show_err_chip,
@@ -1904,9 +2075,18 @@ impl WirefinApp {
         });
 
         let detail_drawer: Option<gpui_kit::Div> = if let Some(edge) = selected_edge {
-            Some(self.render_topology_edge_drawer(edge, pal, mono.clone(), dark, cx))
+            Some(self.render_topology_edge_drawer(edge, graph, pal, mono.clone(), dark, cx))
         } else if let Some(node) = selected_node {
-            Some(self.render_topology_node_drawer(node, graph, pal, mono.clone(), dark, is_zh, cx))
+            Some(self.render_topology_node_drawer(
+                node,
+                graph,
+                gran,
+                pal,
+                mono.clone(),
+                dark,
+                is_zh,
+                cx,
+            ))
         } else {
             None
         };
@@ -1983,7 +2163,6 @@ impl WirefinApp {
                     .map(|(_, _, inf_root)| *inf_root)
             })
             .unwrap_or(false);
-        let trace_header_meta = trace_parts.as_ref().and_then(|p| p.wf_header_meta.clone());
         let trace_total_count = trace_parts
             .as_ref()
             .map(|p| p.trace_total_count)
@@ -2014,21 +2193,429 @@ impl WirefinApp {
                 }),
             );
 
-        let mut card = modal_card("topology-modal-card", ModalTier::Canvas, pal)
-            .relative()
-            .w(px(modal_w))
-            .h(px(modal_h))
-            .child(
-                modal_header_bar(pal)
-                    .child(
-                        h_flex()
-                            .gap(tokens::SPACE_2)
-                            .items_center()
-                            .min_w_0()
-                            .when(is_trace_tab && trace_active_tid.is_some(), |row| {
-                                row.child(
+        let mut card =
+            modal_card("topology-modal-card", ModalTier::Canvas, pal)
+                .relative()
+                .w(px(modal_w))
+                .h(px(modal_h))
+                .child(
+                    modal_header_bar(pal)
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .min_w_0()
+                                .when(is_trace_tab && trace_active_tid.is_some(), |row| {
+                                    row.child(
+                                        div()
+                                            .id("topo-trace-back")
+                                            .w(tokens::CLOSE_BTN_SIZE)
+                                            .h(tokens::CLOSE_BTN_SIZE)
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .cursor_pointer()
+                                            .text_color(pal.muted)
+                                            .hover(move |s| {
+                                                s.bg(pal.surface_hover).text_color(pal.fg)
+                                            })
+                                            .tooltip(move |window, cx| {
+                                                wf_help_tooltip(back_tip, pal, window, cx)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.trace_ctx_menu = None;
+                                                    this.trace_dag_selected_node = None;
+                                                    this.trace_dag_selected_edge = None;
+                                                    this.trace_waterfall_id = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(wf_icon(IconName::MoveLeft, tokens::ICON_SM)),
+                                    )
+                                })
+                                .child(wf_icon_colored(
+                                    if is_trace_tab {
+                                        IconName::Activity
+                                    } else {
+                                        IconName::Globe
+                                    },
+                                    tokens::ICON_SM,
+                                    pal.primary,
+                                ))
+                                .child(modal_title(
+                                    if is_trace_tab {
+                                        if trace_active_tid.is_some() {
+                                            self.t("trace.title")
+                                        } else {
+                                            self.t("trace.list_title")
+                                        }
+                                    } else {
+                                        self.t("topo.title")
+                                    },
+                                    pal,
+                                ))
+                                .child(
+                                    segmented_track(pal)
+                                        .flex_shrink_0()
+                                        .child(
+                                            segmented_item(
+                                                "topo-tab-graph",
+                                                self.t("topo.tab.graph"),
+                                                !is_trace_tab,
+                                                pal,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.trace_ctx_menu = None;
+                                                    this.topology_state.active_tab =
+                                                        TopologyModalTab::Topology;
+                                                    this.topology_state.needs_fit = true;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            segmented_item(
+                                                "topo-tab-trace",
+                                                self.t("topo.tab.trace"),
+                                                is_trace_tab,
+                                                pal,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.scope_menu_open = false;
+                                                    this.topology_state.active_tab =
+                                                        TopologyModalTab::Trace;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                .when(is_trace_tab && trace_active_tid.is_none(), |row| {
+                                    row.child(pill_badge(
+                                        trace_total_count.to_string(),
+                                        pal.muted,
+                                        pal.surface,
+                                        pal.border,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .flex_shrink_0()
+                                .when(!is_trace_tab, |hdr| {
+                                    hdr.child(
+                                        segmented_track(pal)
+                                            .child(
+                                                segmented_item(
+                                                    "topo-gran-host",
+                                                    self.t("topo.gran.host"),
+                                                    gran == TopologyGranularity::Host,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.granularity =
+                                                        TopologyGranularity::Host;
+                                                    this.topology_state
+                                                        .selected_capture_nodes
+                                                        .clear();
+                                                    this.topology_state.selected_node = None;
+                                                    this.topology_state.selected_edge = None;
+                                                    this.topology_state.reset_viewport();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "topo-gran-svc",
+                                                    self.t("topo.gran.service"),
+                                                    gran == TopologyGranularity::Service,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.granularity =
+                                                        TopologyGranularity::Service;
+                                                    this.topology_state.selected_node = None;
+                                                    this.topology_state.selected_edge = None;
+                                                    this.topology_state.reset_viewport();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "topo-gran-hybrid",
+                                                    self.t("topo.gran.hybrid"),
+                                                    gran == TopologyGranularity::Hybrid,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.granularity =
+                                                        TopologyGranularity::Hybrid;
+                                                    this.topology_state.selected_node = None;
+                                                    this.topology_state.selected_edge = None;
+                                                    this.topology_state.reset_viewport();
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    )
+                                    .child(
+                                        segmented_track(pal)
+                                            .child(
+                                                segmented_item(
+                                                    "topo-metric-health",
+                                                    self.t("topo.metric.health"),
+                                                    metric_mode == TopologyMetricMode::Health,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.metric_mode =
+                                                        TopologyMetricMode::Health;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "topo-metric-latency",
+                                                    self.t("topo.metric.latency"),
+                                                    metric_mode == TopologyMetricMode::Latency,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.metric_mode =
+                                                        TopologyMetricMode::Latency;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "topo-metric-traffic",
+                                                    self.t("topo.metric.traffic"),
+                                                    metric_mode == TopologyMetricMode::Traffic,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.metric_mode =
+                                                        TopologyMetricMode::Traffic;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("topo-only-anom")
+                                            .h(tokens::CONTROL_H_XS)
+                                            .px(tokens::SPACE_2)
+                                            .gap(tokens::SPACE_1)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .border_1()
+                                            .border_color(if only_anom {
+                                                pal.red_bd
+                                            } else {
+                                                pal.border
+                                            })
+                                            .bg(if only_anom { pal.red_bg } else { pal.surface })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.topology_state.only_anomalies =
+                                                    !this.topology_state.only_anomalies;
+                                                this.topology_state.reset_viewport();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if only_anom {
+                                                        pal.red
+                                                    } else {
+                                                        pal.muted
+                                                    })
+                                                    .child(self.t("topo.only_anomalies")),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("topo-inc-dns")
+                                            .h(tokens::CONTROL_H_XS)
+                                            .px(tokens::SPACE_2)
+                                            .gap(tokens::SPACE_1)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .border_1()
+                                            .border_color(if include_dns {
+                                                pal.primary_bd
+                                            } else {
+                                                pal.border
+                                            })
+                                            .bg(if include_dns {
+                                                pal.primary_bg
+                                            } else {
+                                                pal.surface
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.topology_state.include_dns =
+                                                    !this.topology_state.include_dns;
+                                                this.topology_state.reset_viewport();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if include_dns {
+                                                        pal.primary
+                                                    } else {
+                                                        pal.muted
+                                                    })
+                                                    .child(self.t("topo.include_dns")),
+                                            ),
+                                    )
+                                })
+                                .when(is_trace_tab && trace_active_tid.is_none(), |hdr| {
+                                    hdr.child(
+                                        segmented_track(pal)
+                                            .flex_shrink_0()
+                                            .child(
+                                                segmented_item(
+                                                    "topo-trace-list-grouped",
+                                                    self.t("trace.view.grouped"),
+                                                    self.trace_list_grouped,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trace_list_grouped = true;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "topo-trace-list-instances",
+                                                    self.t("trace.view.instances"),
+                                                    !self.trace_list_grouped,
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trace_list_grouped = false;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    )
+                                })
+                                .when(is_trace_tab && trace_active_tid.is_some(), |hdr| {
+                                    let label_text = if trace_inferred_avail > 0 {
+                                        format!("{inferred_toggle_lbl} ({trace_inferred_avail})")
+                                    } else {
+                                        inferred_toggle_lbl.to_string()
+                                    };
+                                    hdr.when(is_multi_node, |b| {
+                                        b.child(
+                                            h_flex()
+                                                .id("topo-trace-clock-cal")
+                                                .flex_shrink_0()
+                                                .h(tokens::CONTROL_H_SM)
+                                                .px(tokens::SPACE_2)
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .rounded(tokens::RADIUS_MD)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(pal.surface_hover))
+                                                .tooltip(move |window, cx| {
+                                                    wf_help_tooltip(cal_clocks_tip, pal, window, cx)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.trace_waterfall_calibrate_clocks =
+                                                            !this.trace_waterfall_calibrate_clocks;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_CAPTION)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if cal_clocks {
+                                                            pal.fg
+                                                        } else {
+                                                            pal.muted
+                                                        })
+                                                        .child(cal_clocks_lbl),
+                                                )
+                                                .child(mac_switch(
+                                                    "topo-trace-clock-cal-sw",
+                                                    cal_clocks,
+                                                    pal,
+                                                )),
+                                        )
+                                    })
+                                    .when(
+                                        !trace_inferred_root,
+                                        |b| {
+                                            b.child(
+                                                h_flex()
+                                                    .id("topo-trace-inferred")
+                                                    .flex_shrink_0()
+                                                    .h(tokens::CONTROL_H_SM)
+                                                    .px(tokens::SPACE_2)
+                                                    .gap(tokens::SPACE_1_5)
+                                                    .items_center()
+                                                    .rounded(tokens::RADIUS_MD)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(pal.surface_hover))
+                                                    .tooltip(move |window, cx| {
+                                                        wf_help_tooltip(
+                                                            inferred_tip,
+                                                            pal,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.trace_waterfall_show_inferred =
+                                                                !this.trace_waterfall_show_inferred;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(tokens::FONT_CAPTION)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if show_inferred {
+                                                                pal.fg
+                                                            } else {
+                                                                pal.muted
+                                                            })
+                                                            .child(SharedString::from(label_text)),
+                                                    )
+                                                    .child(mac_switch(
+                                                        "topo-trace-inferred-sw",
+                                                        show_inferred,
+                                                        pal,
+                                                    )),
+                                            )
+                                        },
+                                    )
+                                })
+                                .child(
                                     div()
-                                        .id("topo-trace-back")
+                                        .id("topo-modal-maximize")
                                         .w(tokens::CLOSE_BTN_SIZE)
                                         .h(tokens::CLOSE_BTN_SIZE)
                                         .flex_shrink_0()
@@ -2037,492 +2624,49 @@ impl WirefinApp {
                                         .justify_center()
                                         .rounded(tokens::RADIUS_MD)
                                         .cursor_pointer()
-                                        .text_color(pal.muted)
-                                        .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                        .text_color(if is_maximized {
+                                            pal.primary
+                                        } else {
+                                            pal.muted
+                                        })
+                                        .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                                         .tooltip(move |window, cx| {
-                                            wf_help_tooltip(back_tip, pal, window, cx)
+                                            wf_help_tooltip(max_btn_tip, pal, window, cx)
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _window, cx| {
                                                 cx.stop_propagation();
-                                                this.trace_ctx_menu = None;
-                                                this.trace_dag_selected_node = None;
-                                                this.trace_dag_selected_edge = None;
-                                                this.trace_waterfall_id = None;
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(wf_icon(IconName::MoveLeft, tokens::ICON_SM)),
-                                )
-                            })
-                            .child(wf_icon_colored(
-                                if is_trace_tab {
-                                    IconName::Activity
-                                } else {
-                                    IconName::Globe
-                                },
-                                tokens::ICON_SM,
-                                pal.primary,
-                            ))
-                            .child(modal_title(
-                                if is_trace_tab {
-                                    if trace_active_tid.is_some() {
-                                        self.t("trace.title")
-                                    } else {
-                                        self.t("trace.list_title")
-                                    }
-                                } else {
-                                    self.t("topo.title")
-                                },
-                                pal,
-                            ))
-                            .child(
-                                segmented_track(pal)
-                                    .flex_shrink_0()
-                                    .child(
-                                        segmented_item(
-                                            "topo-tab-graph",
-                                            self.t("topo.tab.graph"),
-                                            !is_trace_tab,
-                                            pal,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.trace_ctx_menu = None;
-                                                this.topology_state.active_tab =
-                                                    TopologyModalTab::Topology;
+                                                this.topology_state.maximized =
+                                                    !this.topology_state.maximized;
                                                 this.topology_state.needs_fit = true;
                                                 cx.notify();
                                             }),
-                                        ),
-                                    )
-                                    .child(
-                                        segmented_item(
-                                            "topo-tab-trace",
-                                            self.t("topo.tab.trace"),
-                                            is_trace_tab,
-                                            pal,
                                         )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.topology_state.scope_menu_open = false;
-                                                this.topology_state.active_tab =
-                                                    TopologyModalTab::Trace;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            .when(!is_trace_tab, |row| {
-                                let overlay_lbl = self.t("topo.trace.overlay_badge");
-                                row.when_some(
-                                    (scope == TopologyScope::Trace)
-                                        .then(|| self.topology_trace_id.clone())
-                                        .flatten(),
-                                    |r, tid| {
-                                        let short: String = tid.chars().take(12).collect();
-                                        r.child(pill_badge(
-                                            format!("Trace {short}"),
-                                            pal.violet,
-                                            pal.violet_bg,
-                                            pal.violet_bd,
-                                        ))
-                                    },
+                                        .child(wf_icon(
+                                            if is_maximized {
+                                                IconName::PictureInPicture2
+                                            } else {
+                                                IconName::MoveDiagonal2
+                                            },
+                                            tokens::ICON_SM,
+                                        )),
                                 )
-                                .when_some(
-                                    (scope != TopologyScope::Trace)
-                                        .then(|| self.topology_state.overlay_trace_id.clone())
-                                        .flatten(),
-                                    |r, tid| {
-                                        let short: String = tid.chars().take(14).collect();
-                                        r.child(
-                                            h_flex()
-                                                .id("topo-clear-overlay-badge")
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.topology_state.overlay_trace_id = None;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(pill_badge(
-                                                    format!("{overlay_lbl} {short} ×"),
-                                                    pal.primary,
-                                                    pal.primary_bg,
-                                                    pal.primary_bd,
-                                                )),
-                                        )
-                                    },
-                                )
-                            })
-                            .when(is_trace_tab && trace_active_tid.is_none(), |row| {
-                                row.child(pill_badge(
-                                    trace_total_count.to_string(),
-                                    pal.muted,
-                                    pal.surface,
-                                    pal.border,
-                                ))
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(tokens::SPACE_2)
-                            .items_center()
-                            .flex_shrink_0()
-                            .when(!is_trace_tab, |hdr| {
-                                hdr.child(
-                                    segmented_track(pal)
-                                        .child(
-                                            segmented_item(
-                                                "topo-gran-svc",
-                                                self.t("topo.gran.service"),
-                                                gran == TopologyGranularity::Service,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.granularity =
-                                                        TopologyGranularity::Service;
-                                                    this.topology_state.reset_viewport();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            segmented_item(
-                                                "topo-gran-host",
-                                                self.t("topo.gran.host"),
-                                                gran == TopologyGranularity::Host,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.granularity =
-                                                        TopologyGranularity::Host;
-                                                    this.topology_state.reset_viewport();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            segmented_item(
-                                                "topo-gran-hybrid",
-                                                self.t("topo.gran.hybrid"),
-                                                gran == TopologyGranularity::Hybrid,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.granularity =
-                                                        TopologyGranularity::Hybrid;
-                                                    this.topology_state.reset_viewport();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    segmented_track(pal)
-                                        .child(
-                                            segmented_item(
-                                                "topo-metric-health",
-                                                self.t("topo.metric.health"),
-                                                metric_mode == TopologyMetricMode::Health,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.metric_mode =
-                                                        TopologyMetricMode::Health;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            segmented_item(
-                                                "topo-metric-latency",
-                                                self.t("topo.metric.latency"),
-                                                metric_mode == TopologyMetricMode::Latency,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.metric_mode =
-                                                        TopologyMetricMode::Latency;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            segmented_item(
-                                                "topo-metric-traffic",
-                                                self.t("topo.metric.traffic"),
-                                                metric_mode == TopologyMetricMode::Traffic,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.metric_mode =
-                                                        TopologyMetricMode::Traffic;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .id("topo-only-anom")
-                                        .h(tokens::CONTROL_H_XS)
-                                        .px(tokens::SPACE_2)
-                                        .gap(tokens::SPACE_1)
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .items_center()
-                                        .rounded(tokens::RADIUS_MD)
-                                        .border_1()
-                                        .border_color(if only_anom {
-                                            pal.red_bd
-                                        } else {
-                                            pal.border
-                                        })
-                                        .bg(if only_anom { pal.red_bg } else { pal.surface })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.topology_state.only_anomalies =
-                                                !this.topology_state.only_anomalies;
-                                            this.topology_state.reset_viewport();
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_size(tokens::FONT_CAPTION)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if only_anom {
-                                                    pal.red
-                                                } else {
-                                                    pal.muted
-                                                })
-                                                .child(self.t("topo.only_anomalies")),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .id("topo-inc-dns")
-                                        .h(tokens::CONTROL_H_XS)
-                                        .px(tokens::SPACE_2)
-                                        .gap(tokens::SPACE_1)
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .items_center()
-                                        .rounded(tokens::RADIUS_MD)
-                                        .border_1()
-                                        .border_color(if include_dns {
-                                            pal.primary_bd
-                                        } else {
-                                            pal.border
-                                        })
-                                        .bg(if include_dns {
-                                            pal.primary_bg
-                                        } else {
-                                            pal.surface
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.topology_state.include_dns =
-                                                !this.topology_state.include_dns;
-                                            this.topology_state.reset_viewport();
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_size(tokens::FONT_CAPTION)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if include_dns {
-                                                    pal.primary
-                                                } else {
-                                                    pal.muted
-                                                })
-                                                .child(self.t("topo.include_dns")),
-                                        ),
-                                )
-                            })
-                            .when(is_trace_tab && trace_active_tid.is_none(), |hdr| {
-                                hdr.child(
-                                    segmented_track(pal)
-                                        .flex_shrink_0()
-                                        .child(
-                                            segmented_item(
-                                                "topo-trace-list-grouped",
-                                                self.t("trace.view.grouped"),
-                                                self.trace_list_grouped,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.trace_list_grouped = true;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            segmented_item(
-                                                "topo-trace-list-instances",
-                                                self.t("trace.view.instances"),
-                                                !self.trace_list_grouped,
-                                                pal,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.trace_list_grouped = false;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        ),
-                                )
-                            })
-                            .when(is_trace_tab && trace_active_tid.is_some(), |hdr| {
-                                let label_text = if trace_inferred_avail > 0 {
-                                    format!("{inferred_toggle_lbl} ({trace_inferred_avail})")
-                                } else {
-                                    inferred_toggle_lbl.to_string()
-                                };
-                                hdr.when(is_multi_node, |b| {
-                                    b.child(
-                                        h_flex()
-                                            .id("topo-trace-clock-cal")
-                                            .flex_shrink_0()
-                                            .h(tokens::CONTROL_H_SM)
-                                            .px(tokens::SPACE_2)
-                                            .gap(tokens::SPACE_1_5)
-                                            .items_center()
-                                            .rounded(tokens::RADIUS_MD)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(pal.surface_hover))
-                                            .tooltip(move |window, cx| {
-                                                wf_help_tooltip(cal_clocks_tip, pal, window, cx)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.trace_waterfall_calibrate_clocks =
-                                                        !this.trace_waterfall_calibrate_clocks;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if cal_clocks {
-                                                        pal.fg
-                                                    } else {
-                                                        pal.muted
-                                                    })
-                                                    .child(cal_clocks_lbl),
-                                            )
-                                            .child(mac_switch(
-                                                "topo-trace-clock-cal-sw",
-                                                cal_clocks,
-                                                pal,
-                                            )),
-                                    )
-                                })
-                                .when(!trace_inferred_root, |b| {
-                                    b.child(
-                                        h_flex()
-                                            .id("topo-trace-inferred")
-                                            .flex_shrink_0()
-                                            .h(tokens::CONTROL_H_SM)
-                                            .px(tokens::SPACE_2)
-                                            .gap(tokens::SPACE_1_5)
-                                            .items_center()
-                                            .rounded(tokens::RADIUS_MD)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(pal.surface_hover))
-                                            .tooltip(move |window, cx| {
-                                                wf_help_tooltip(inferred_tip, pal, window, cx)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.trace_waterfall_show_inferred =
-                                                        !this.trace_waterfall_show_inferred;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if show_inferred {
-                                                        pal.fg
-                                                    } else {
-                                                        pal.muted
-                                                    })
-                                                    .child(SharedString::from(label_text)),
-                                            )
-                                            .child(mac_switch(
-                                                "topo-trace-inferred-sw",
-                                                show_inferred,
-                                                pal,
-                                            )),
-                                    )
-                                })
-                            })
-                            .child(
-                                div()
-                                    .id("topo-modal-maximize")
-                                    .w(tokens::CLOSE_BTN_SIZE)
-                                    .h(tokens::CLOSE_BTN_SIZE)
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(tokens::RADIUS_MD)
-                                    .cursor_pointer()
-                                    .text_color(if is_maximized { pal.primary } else { pal.muted })
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                    .tooltip(move |window, cx| {
-                                        wf_help_tooltip(max_btn_tip, pal, window, cx)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.topology_state.maximized =
-                                                !this.topology_state.maximized;
-                                            this.topology_state.needs_fit = true;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(wf_icon(
-                                        if is_maximized {
-                                            IconName::PictureInPicture2
-                                        } else {
-                                            IconName::MoveDiagonal2
-                                        },
-                                        tokens::ICON_SM,
-                                    )),
-                            )
-                            .child(modal_close_btn("topo-modal-close", pal).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.topology_state.scope_menu_open = false;
-                                    this.trace_ctx_menu = None;
-                                    this.topology_open = false;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            );
+                                .child(modal_close_btn("topo-modal-close", pal).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.topology_state.scope_menu_open = false;
+                                        this.trace_ctx_menu = None;
+                                        this.topology_open = false;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
 
         if let Some(TraceTabParts {
+            wf_summary_bar,
             dag_strip,
             col_header,
             body: trace_body,
@@ -2530,25 +2674,9 @@ impl WirefinApp {
             ..
         }) = trace_parts
         {
-            let tid_for_graph = trace_active_tid.clone();
             let tid_for_overlay = trace_active_tid.clone();
             card = card
-                .when_some(trace_header_meta, |c, meta| {
-                    c.child(
-                        div()
-                            .px_4()
-                            .py(tokens::SPACE_1)
-                            .flex_shrink_0()
-                            .border_b_1()
-                            .border_color(pal.border)
-                            .bg(pal.surface)
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_MICRO)
-                            .text_color(pal.muted)
-                            .truncate()
-                            .child(meta),
-                    )
-                })
+                .when_some(wf_summary_bar, |c, bar| c.child(bar))
                 .when_some(dag_strip, |c, strip| c.child(strip))
                 .when_some(col_header, |c, hdr| c.child(hdr))
                 .child(trace_body)
@@ -2580,29 +2708,11 @@ impl WirefinApp {
                                                 this.topology_state.overlay_trace_id =
                                                     Some(tid.clone());
                                                 this.topology_state.scope = TopologyScope::All;
+                                                this.topology_state.granularity =
+                                                    TopologyGranularity::Service;
                                                 this.topology_state.selected_capture_nodes.clear();
-                                                this.topology_state.active_tab =
-                                                    TopologyModalTab::Topology;
-                                                this.topology_state.needs_fit = true;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .when_some(tid_for_graph, |row, tid| {
-                                    row.child(
-                                        action_btn_secondary(
-                                            "topo-trace-open-graph",
-                                            self.t("topo.trace.view_graph"),
-                                            false,
-                                            pal,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _window, cx| {
-                                                this.topology_state.overlay_trace_id = None;
-                                                this.topology_trace_id = Some(tid.clone());
-                                                this.topology_state.scope = TopologyScope::Trace;
-                                                this.topology_state.selected_capture_nodes.clear();
+                                                this.topology_state.selected_node = None;
+                                                this.topology_state.selected_edge = None;
                                                 this.topology_state.active_tab =
                                                     TopologyModalTab::Topology;
                                                 this.topology_state.needs_fit = true;
@@ -2629,161 +2739,398 @@ impl WirefinApp {
                         ),
                 );
         } else {
-            card = card
-                .child(
+            // Optional contextual L1->L2->L3 drill-down breadcrumb bar (zero height at top level).
+            let breadcrumb_bar: Option<gpui_kit::Div> = if gran == TopologyGranularity::Service
+                && !self.topology_state.selected_capture_nodes.is_empty()
+            {
+                let host_names: String = self
+                    .topology_state
+                    .selected_capture_nodes
+                    .iter()
+                    .map(|n| clean_host_display(n))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(
                     h_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .items_stretch()
-                        .overflow_hidden()
-                        .child(canvas_layer)
-                        .when_some(detail_drawer, |row, drawer| row.child(drawer)),
-                )
-                .child(
-                    modal_footer_bar(pal)
+                        .px_4()
+                        .py(tokens::SPACE_1)
+                        .gap(tokens::SPACE_2)
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .bg(pal.workspace)
                         .child(
                             h_flex()
-                                .gap(tokens::SPACE_2)
+                                .gap(tokens::SPACE_1_5)
                                 .items_center()
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_CAPTION)
-                                        .text_color(pal.muted)
-                                        .truncate()
-                                        .child(SharedString::from(footer_summary)),
+                                        .id("topo-bc-back-hosts")
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.primary)
+                                        .hover(|s| s.text_color(pal.fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.topology_state.selected_capture_nodes.clear();
+                                            this.topology_state.granularity =
+                                                TopologyGranularity::Host;
+                                            this.topology_state.selected_node = None;
+                                            this.topology_state.selected_edge = None;
+                                            this.topology_state.reset_viewport();
+                                            cx.notify();
+                                        }))
+                                        .child(self.t("topo.bc.hosts")),
                                 )
-                                .when(collapsed_count > 0, |row| {
-                                    let expand_lbl = self
-                                        .t("topo.btn.expand_folded")
-                                        .replace("{n}", &collapsed_count.to_string());
-                                    row.child(
-                                        h_flex()
-                                            .id("topo-expand-folded")
-                                            .h(px(22.))
-                                            .px(tokens::SPACE_2)
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .items_center()
-                                            .rounded(tokens::RADIUS_SM)
-                                            .border_1()
-                                            .border_color(pal.border)
-                                            .bg(pal.surface)
-                                            .cursor_pointer()
-                                            .text_size(tokens::FONT_MICRO)
-                                            .text_color(pal.primary)
-                                            .hover(|s| {
-                                                s.bg(pal.primary_bg).border_color(pal.primary_bd)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.topology_state.max_nodes =
-                                                    if this.topology_state.max_nodes < 48 {
-                                                        48
-                                                    } else {
-                                                        200
-                                                    };
-                                                this.topology_state.reset_viewport();
-                                                cx.notify();
-                                            }))
-                                            .child(SharedString::from(expand_lbl)),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.placeholder)
+                                        .child("›"),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(host_names)),
+                                ),
                         )
                         .child(
                             h_flex()
                                 .gap(tokens::SPACE_2)
                                 .items_center()
                                 .flex_shrink_0()
-                                // Multi-select scope & capture-node dropdown (`拉选框`)
                                 .child(
-                                    action_btn_secondary(
-                                        "topo-scope-dropdown-btn",
-                                        scope_btn_label,
-                                        false,
-                                        pal,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.topology_state.scope_menu_open =
-                                                !this.topology_state.scope_menu_open;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(tokens::SPACE_0_5)
-                                        .items_center()
-                                        .child(
-                                            action_btn_ghost("topo-zoom-out", "−", pal).on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.zoom =
-                                                        (this.topology_state.zoom - 0.15)
-                                                            .clamp(ZOOM_MIN, ZOOM_MAX);
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(40.))
-                                                .text_center()
-                                                .font_family(mono.clone())
-                                                .text_size(tokens::FONT_MICRO)
-                                                .text_color(pal.muted)
-                                                .child(SharedString::from(zoom_pct)),
-                                        )
-                                        .child(
-                                            action_btn_ghost("topo-zoom-in", "+", pal).on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.topology_state.zoom =
-                                                        (this.topology_state.zoom + 0.15)
-                                                            .clamp(ZOOM_MIN, ZOOM_MAX);
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        ),
-                                )
-                                // Adaptive bordered Reset button hugging its text cleanly
-                                .child(
-                                    action_btn_secondary(
-                                        "topo-reset-view",
-                                        self.t("topo.btn.reset"),
-                                        false,
-                                        pal,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.topology_state.max_nodes = 24;
+                                    div()
+                                        .id("topo-bc-all-svcs")
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.primary)
+                                        .hover(|s| s.text_color(pal.fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.topology_state.selected_capture_nodes.clear();
                                             this.topology_state.reset_viewport();
                                             cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    action_btn_secondary(
-                                        "topo-copy-mermaid",
-                                        self.t("topo.btn.copy_mermaid"),
-                                        mermaid_text.is_empty(),
-                                        pal,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _window, cx| {
-                                            if !mermaid_text.is_empty() {
-                                                copy_text_to_clipboard(&mermaid_text, cx);
-                                                this.update_status = crate::i18n::tr(
-                                                    "已复制拓扑 Mermaid 源码到剪贴板",
-                                                )
-                                                .to_string();
-                                                cx.notify();
-                                            }
-                                        },
-                                    )),
+                                        }))
+                                        .child(self.t("topo.bc.all_services")),
                                 ),
                         ),
-                );
+                )
+            } else if let Some(otid) = active_overlay_tid {
+                let otid_back = otid.to_string();
+                let label = self.trace_display_name(otid);
+                Some(
+                    h_flex()
+                        .px_4()
+                        .py(tokens::SPACE_1)
+                        .gap(tokens::SPACE_2)
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .bg(pal.primary_bg)
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .min_w_0()
+                                .child(wf_icon_colored(
+                                    IconName::Activity,
+                                    tokens::ICON_XS,
+                                    pal.primary,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.primary)
+                                        .child(self.t("topo.trace.overlay_badge")),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(label)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("topo-bc-open-trace")
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.primary)
+                                        .hover(|s| s.text_color(pal.fg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trace_waterfall_id = Some(otid_back.clone());
+                                            this.topology_state.active_tab =
+                                                TopologyModalTab::Trace;
+                                            cx.notify();
+                                        }))
+                                        .child(self.t("topo.bc.back_trace")),
+                                )
+                                .child(
+                                    div()
+                                        .id("topo-bc-clear-overlay")
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.muted)
+                                        .hover(|s| s.text_color(pal.fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.topology_state.overlay_trace_id = None;
+                                            cx.notify();
+                                        }))
+                                        .child(self.t("topo.scope.clear_nodes")),
+                                ),
+                        ),
+                )
+            } else if scope == TopologyScope::Trace
+                && let Some(ref tid) = self.topology_trace_id
+            {
+                let tid_back = tid.clone();
+                let label = self.trace_display_name(tid);
+                Some(
+                    h_flex()
+                        .px_4()
+                        .py(tokens::SPACE_1)
+                        .gap(tokens::SPACE_2)
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .bg(pal.workspace)
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.violet)
+                                        .child(self.t("topo.scope.trace")),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(label)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("topo-bc-trace-wf")
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.primary)
+                                        .hover(|s| s.text_color(pal.fg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trace_waterfall_id = Some(tid_back.clone());
+                                            this.topology_state.active_tab =
+                                                TopologyModalTab::Trace;
+                                            cx.notify();
+                                        }))
+                                        .child(self.t("topo.bc.back_trace")),
+                                )
+                                .child(
+                                    div()
+                                        .id("topo-bc-trace-all")
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.muted)
+                                        .hover(|s| s.text_color(pal.fg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.topology_state.scope = TopologyScope::All;
+                                            this.topology_state.reset_viewport();
+                                            cx.notify();
+                                        }))
+                                        .child(self.t("topo.scope.all")),
+                                ),
+                        ),
+                )
+            } else {
+                None
+            };
+
+            card =
+                card.when_some(breadcrumb_bar, |c, bar| c.child(bar))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .items_stretch()
+                            .overflow_hidden()
+                            .child(canvas_layer)
+                            .when_some(detail_drawer, |row, drawer| row.child(drawer)),
+                    )
+                    .child(
+                        modal_footer_bar(pal)
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(SharedString::from(footer_summary)),
+                                    )
+                                    .when(collapsed_count > 0, |row| {
+                                        let expand_lbl = self
+                                            .t("topo.btn.expand_folded")
+                                            .replace("{n}", &collapsed_count.to_string());
+                                        row.child(
+                                            h_flex()
+                                                .id("topo-expand-folded")
+                                                .h(px(22.))
+                                                .px(tokens::SPACE_2)
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .items_center()
+                                                .rounded(tokens::RADIUS_SM)
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .bg(pal.surface)
+                                                .cursor_pointer()
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.primary)
+                                                .hover(|s| {
+                                                    s.bg(pal.primary_bg)
+                                                        .border_color(pal.primary_bd)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.topology_state.max_nodes =
+                                                        if this.topology_state.max_nodes < 48 {
+                                                            48
+                                                        } else {
+                                                            200
+                                                        };
+                                                    this.topology_state.reset_viewport();
+                                                    cx.notify();
+                                                }))
+                                                .child(SharedString::from(expand_lbl)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    // Multi-select scope & capture-node dropdown (`拉选框`)
+                                    .child(
+                                        action_btn_secondary(
+                                            "topo-scope-dropdown-btn",
+                                            scope_btn_label,
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.topology_state.scope_menu_open =
+                                                    !this.topology_state.scope_menu_open;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap(tokens::SPACE_0_5)
+                                            .items_center()
+                                            .child(
+                                                action_btn_ghost("topo-zoom-out", "−", pal)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.topology_state.zoom =
+                                                            (this.topology_state.zoom - 0.15)
+                                                                .clamp(ZOOM_MIN, ZOOM_MAX);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(40.))
+                                                    .text_center()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(pal.muted)
+                                                    .child(SharedString::from(zoom_pct)),
+                                            )
+                                            .child(
+                                                action_btn_ghost("topo-zoom-in", "+", pal)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.topology_state.zoom =
+                                                            (this.topology_state.zoom + 0.15)
+                                                                .clamp(ZOOM_MIN, ZOOM_MAX);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    // Adaptive bordered Reset button hugging its text cleanly
+                                    .child(
+                                        action_btn_secondary(
+                                            "topo-reset-view",
+                                            self.t("topo.btn.reset"),
+                                            false,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.topology_state.max_nodes = 24;
+                                                this.topology_state.reset_viewport();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        action_btn_secondary(
+                                            "topo-copy-mermaid",
+                                            self.t("topo.btn.copy_mermaid"),
+                                            mermaid_text.is_empty(),
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _window, cx| {
+                                                if !mermaid_text.is_empty() {
+                                                    copy_text_to_clipboard(&mermaid_text, cx);
+                                                    this.update_status = crate::i18n::tr(
+                                                        "已复制拓扑 Mermaid 源码到剪贴板",
+                                                    )
+                                                    .to_string();
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
         }
 
         // 8-direction invisible resize handles (corner grip icon removed per UX request)
@@ -3118,7 +3465,9 @@ impl WirefinApp {
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_MICRO)
                                     .text_color(pal.fg)
-                                    .child(SharedString::from(node_name.clone())),
+                                    .child(SharedString::from(
+                                        clean_host_display(node_name).to_string(),
+                                    )),
                             )
                             .child(
                                 div()
@@ -3339,6 +3688,7 @@ impl WirefinApp {
     fn render_topology_edge_drawer(
         &self,
         edge: &TopologyEdge,
+        graph: Option<&TopologyGraph>,
         pal: UiPalette,
         mono: SharedString,
         dark: bool,
@@ -3346,15 +3696,9 @@ impl WirefinApp {
     ) -> gpui_kit::Div {
         let edge_for_filter = edge.clone();
         let edge_for_ai = edge.clone();
-        let first_trace = edge.trace_ids.first().cloned().or_else(|| {
-            self.cached_trace_list
-                .as_ref()
-                .and_then(|(_, _, _, _, list)| {
-                    list.iter()
-                        .find(|t| t.flow_ids.iter().any(|fid| edge.flow_ids.contains(fid)))
-                        .map(|t| t.trace_id.clone())
-                })
-        });
+        let src_disp = resolve_node_label(graph, &edge.source).to_string();
+        let dst_disp = resolve_node_label(graph, &edge.target).to_string();
+        let related_traces = self.related_traces_for_flows(&edge.flow_ids, 4);
         let (sev_fg, sev_bg, sev_bd) = match edge.severity {
             Severity::Error => (pal.red, pal.red_bg, pal.red_bd),
             Severity::Warn => (pal.amber, pal.amber_bg, pal.amber_bd),
@@ -3402,10 +3746,7 @@ impl WirefinApp {
                             .text_size(tokens::FONT_COMPACT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child(SharedString::from(format!(
-                                "{} → {}",
-                                edge.source, edge.target
-                            ))),
+                            .child(SharedString::from(format!("{src_disp} → {dst_disp}"))),
                     )
                     .child(
                         h_flex()
@@ -3417,15 +3758,17 @@ impl WirefinApp {
                                 pal.blue_bg,
                                 pal.blue_bd,
                             ))
-                            .child(pill_badge(
-                                format!("{:.1}% err", edge.error_rate_pct),
-                                sev_fg,
-                                sev_bg,
-                                sev_bd,
-                            ))
+                            .when(edge.error_count > 0, |row| {
+                                row.child(pill_badge(
+                                    format!("{:.1}% err", edge.error_rate_pct),
+                                    sev_fg,
+                                    sev_bg,
+                                    sev_bd,
+                                ))
+                            })
                             .children(edge.observed_on_nodes.iter().map(|n| {
                                 let (nfg, nbg, nbd) = node_badge_colors(node_color_index(n), dark);
-                                pill_badge(n.clone(), nfg, nbg, nbd)
+                                pill_badge(clean_host_display(n).to_string(), nfg, nbg, nbd)
                             })),
                     ),
             );
@@ -3617,6 +3960,80 @@ impl WirefinApp {
             );
         }
 
+        if !related_traces.is_empty() {
+            let mut tlist = v_flex().gap(tokens::SPACE_1);
+            for (ti, tr) in related_traces.iter().enumerate() {
+                let tid = tr.trace_id.clone();
+                let has_err = tr.error_spans > 0;
+                let entry_lbl = format!("{} {}", tr.root_operation, tr.root_target);
+                tlist = tlist.child(
+                    h_flex()
+                        .id(("topo-edge-trace-item", ti))
+                        .px(tokens::SPACE_2)
+                        .py(tokens::SPACE_1_5)
+                        .gap(tokens::SPACE_1_5)
+                        .items_center()
+                        .justify_between()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(if has_err { pal.red_bd } else { pal.border })
+                        .bg(pal.surface)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.trace_dag_selected_node = None;
+                            this.trace_dag_selected_edge = None;
+                            this.trace_waterfall_id = Some(tid.clone());
+                            this.topology_trace_id = Some(tid.clone());
+                            this.topology_state.active_tab = TopologyModalTab::Trace;
+                            this.topology_state.scope_menu_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .child(status_dot(if has_err { pal.red } else { pal.primary }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(entry_lbl)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(if has_err { pal.red } else { pal.muted })
+                                .child(SharedString::from(format!(
+                                    "{:.1}ms",
+                                    tr.total_duration_ms
+                                ))),
+                        ),
+                );
+            }
+            drawer_body = drawer_body.child(
+                v_flex()
+                    .gap(tokens::SPACE_1)
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(self.t("topo.drawer.related_traces")),
+                    )
+                    .child(tlist),
+            );
+        }
+
         drawer_body = drawer_body.child(
             v_flex()
                 .gap(tokens::SPACE_1_5)
@@ -3634,26 +4051,6 @@ impl WirefinApp {
                         this.apply_topology_filter_expr(expr, window, cx);
                     })),
                 )
-                .when_some(first_trace, |col, tid| {
-                    col.child(
-                        action_btn_secondary(
-                            "topo-edge-trace-btn",
-                            self.t("topo.drawer.open_trace"),
-                            false,
-                            pal,
-                        )
-                        .w_full()
-                        .on_click(cx.listener(
-                            move |this, _, _window, cx| {
-                                this.trace_waterfall_id = Some(tid.clone());
-                                this.topology_trace_id = Some(tid.clone());
-                                this.topology_state.active_tab = TopologyModalTab::Trace;
-                                this.topology_state.scope_menu_open = false;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                })
                 .child(
                     action_btn_secondary(
                         "topo-edge-ai-btn",
@@ -3708,6 +4105,7 @@ impl WirefinApp {
         &self,
         node: &TopologyNode,
         graph: Option<&TopologyGraph>,
+        gran: TopologyGranularity,
         pal: UiPalette,
         mono: SharedString,
         dark: bool,
@@ -3718,7 +4116,10 @@ impl WirefinApp {
         let is_collapsed = node.id == COLLAPSED_ID;
         let (k_fg, k_bg, k_bd) = node_kind_accent(node.kind, pal);
         let disp_label = localized_node_label(node, is_zh);
-        let disp_sub = localized_node_subtitle(node, is_zh);
+        let disp_sub = localized_node_subtitle(node, gran, is_zh);
+        let host_drill_cn = (gran == TopologyGranularity::Host && !is_collapsed)
+            .then(|| self.matching_capture_node_for_host(node))
+            .flatten();
 
         let connected_edges: Vec<&TopologyEdge> = graph
             .map(|g| {
@@ -3728,6 +4129,25 @@ impl WirefinApp {
                     .collect()
             })
             .unwrap_or_default();
+
+        // Collect flows touching this node (from connected edges, or matching capture host in Host mode)
+        // to surface direct L3 Call Chains in the right drawer.
+        let mut node_flow_ids: Vec<FlowId> = connected_edges
+            .iter()
+            .flat_map(|e| e.flow_ids.iter().copied())
+            .collect();
+        if let Some(ref cn) = host_drill_cn {
+            for f in &self.flows {
+                if f.capture_node.as_deref() == Some(cn.as_str()) {
+                    node_flow_ids.push(f.id);
+                }
+            }
+        }
+        let related_traces = if is_collapsed {
+            Vec::new()
+        } else {
+            self.related_traces_for_flows(&node_flow_ids, 5)
+        };
 
         let mut drawer_body = v_flex()
             .id("topo-drawer-node-scroll")
@@ -3746,6 +4166,8 @@ impl WirefinApp {
                             .child(pill_badge(
                                 if is_collapsed {
                                     self.t("topo.drawer.folded_badge").to_string()
+                                } else if gran == TopologyGranularity::Host {
+                                    self.t("topo.gran.host").to_string()
                                 } else {
                                     node.kind.as_str().to_string()
                                 },
@@ -3773,15 +4195,58 @@ impl WirefinApp {
                                 .child(SharedString::from(disp_sub)),
                         )
                     })
-                    .when(!node.observed_on_nodes.is_empty(), |col| {
-                        col.child(h_flex().gap(tokens::SPACE_1).flex_wrap().children(
-                            node.observed_on_nodes.iter().map(|n| {
-                                let (nfg, nbg, nbd) = node_badge_colors(node_color_index(n), dark);
-                                pill_badge(n.clone(), nfg, nbg, nbd)
-                            }),
-                        ))
-                    }),
+                    .when(
+                        gran != TopologyGranularity::Host && !node.observed_on_nodes.is_empty(),
+                        |col| {
+                            col.child(h_flex().gap(tokens::SPACE_1).flex_wrap().children(
+                                node.observed_on_nodes.iter().map(|n| {
+                                    let (nfg, nbg, nbd) =
+                                        node_badge_colors(node_color_index(n), dark);
+                                    pill_badge(clean_host_display(n).to_string(), nfg, nbg, nbd)
+                                }),
+                            ))
+                        },
+                    ),
             );
+
+        if let Some(drill_cn) = host_drill_cn {
+            drawer_body = drawer_body.child(
+                action_btn_primary(
+                    "topo-host-drill-services",
+                    self.t("topo.drawer.drill_host_services"),
+                    false,
+                    pal,
+                )
+                .w_full()
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.drill_into_host_services(drill_cn.clone(), cx);
+                })),
+            );
+        }
+
+        if gran == TopologyGranularity::Host && !node.hosted_services.is_empty() {
+            drawer_body =
+                drawer_body.child(
+                    v_flex()
+                        .gap(tokens::SPACE_1)
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_MICRO)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.muted)
+                                .child(SharedString::from(format!(
+                                    "{} ({})",
+                                    self.t("topo.drawer.hosted_services"),
+                                    node.hosted_services.len()
+                                ))),
+                        )
+                        .child(h_flex().gap(tokens::SPACE_1).flex_wrap().children(
+                            node.hosted_services.iter().take(12).map(|svc| {
+                                pill_badge(svc.clone(), pal.fg, pal.surface, pal.border)
+                            }),
+                        )),
+                );
+        }
 
         if !node.error_reasons.is_empty() {
             drawer_body = drawer_body.child(self.render_anomaly_reasons_card(
@@ -3918,15 +4383,89 @@ impl WirefinApp {
             );
         }
 
+        if !related_traces.is_empty() {
+            let mut tlist = v_flex().gap(tokens::SPACE_1);
+            for (ti, tr) in related_traces.iter().enumerate() {
+                let tid = tr.trace_id.clone();
+                let has_err = tr.error_spans > 0;
+                let entry_lbl = format!("{} {}", tr.root_operation, tr.root_target);
+                tlist = tlist.child(
+                    h_flex()
+                        .id(("topo-node-trace-item", ti))
+                        .px(tokens::SPACE_2)
+                        .py(tokens::SPACE_1_5)
+                        .gap(tokens::SPACE_1_5)
+                        .items_center()
+                        .justify_between()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(if has_err { pal.red_bd } else { pal.border })
+                        .bg(pal.surface)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.trace_dag_selected_node = None;
+                            this.trace_dag_selected_edge = None;
+                            this.trace_waterfall_id = Some(tid.clone());
+                            this.topology_trace_id = Some(tid.clone());
+                            this.topology_state.active_tab = TopologyModalTab::Trace;
+                            this.topology_state.scope_menu_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .child(status_dot(if has_err { pal.red } else { pal.primary }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(entry_lbl)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(if has_err { pal.red } else { pal.muted })
+                                .child(SharedString::from(format!(
+                                    "{:.1}ms",
+                                    tr.total_duration_ms
+                                ))),
+                        ),
+                );
+            }
+            drawer_body = drawer_body.child(
+                v_flex()
+                    .gap(tokens::SPACE_1)
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(self.t("topo.drawer.related_traces")),
+                    )
+                    .child(tlist),
+            );
+        }
+
         if !connected_edges.is_empty() {
             let mut list = v_flex().gap(tokens::SPACE_1);
             for (ci, edge) in connected_edges.iter().take(10).enumerate() {
                 let eid = edge.id.clone();
                 let is_out = edge.source == node.id;
                 let peer_label = if is_out {
-                    format!("→ {}", edge.target)
+                    format!("→ {}", resolve_node_label(graph, &edge.target))
                 } else {
-                    format!("← {}", edge.source)
+                    format!("← {}", resolve_node_label(graph, &edge.source))
                 };
                 list = list.child(
                     h_flex()

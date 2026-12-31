@@ -108,6 +108,18 @@ fn span_target_node_label(span: &TraceSpanNode) -> String {
     span.protocol.clone()
 }
 
+fn short_proto_tag(proto: &str) -> &str {
+    match proto {
+        "HTTP/1.1" => "HTTP",
+        "HTTP/2" => "H2",
+        "PostgreSQL" => "PG",
+        "WebSocket" => "WS",
+        "MySQL" => "MySQL",
+        "Oracle" => "ORA",
+        _ => proto,
+    }
+}
+
 fn short_host_tag(node: &str) -> String {
     let trimmed = node.trim();
     let without_user = trimmed.rsplit('@').next().unwrap_or(trimmed);
@@ -748,18 +760,24 @@ pub(crate) fn render_trace_dag_strip(
             .inset_0(),
         );
 
+    // Only stamp host badges on DAG nodes when this trace actually crosses 2+ capture hosts.
+    let distinct_dag_hosts: HashSet<&str> = dag
+        .nodes
+        .iter()
+        .filter_map(|n| n.capture_node.as_deref())
+        .collect();
+    let show_host_badges = distinct_dag_hosts.len() >= 2;
+
     // Interactive step pills centered on each directed edge.
     for (ei, (edge, mx, my, col, is_lit)) in edge_pills.into_iter().enumerate() {
         let is_sel = sel_edge.is_some_and(|(s, t)| *s == edge.source && *t == edge.target);
+        let short_proto = short_proto_tag(&edge.protocol);
         let label = if edge.call_count > 1 {
-            format!(
-                "#{} {} ×{}",
-                edge.step_order, edge.protocol, edge.call_count
-            )
+            format!("#{} {} ×{}", edge.step_order, short_proto, edge.call_count)
         } else {
-            format!("#{} {}", edge.step_order, edge.protocol)
+            format!("#{} {}", edge.step_order, short_proto)
         };
-        let pill_w = ((label.chars().count() as f32) * 6.0 + 14.0).clamp(48.0, 92.0);
+        let pill_w = ((label.chars().count() as f32) * 6.2 + 14.0).clamp(48.0, 96.0);
         let pill_h = 18.0_f32;
         let esrc = edge.source.clone();
         let etgt = edge.target.clone();
@@ -851,10 +869,22 @@ pub(crate) fn render_trace_dag_strip(
         } else {
             format!("{}× · {:.1}ms", node.call_count, node.total_ms)
         };
-        let host_pill = node.capture_node.as_deref().map(|cn| {
-            let (nfg, nbg, nbd) = node_badge_colors(node_color_index(cn), dark);
-            (short_host_tag(cn), nfg, nbg, nbd)
-        });
+        let host_pill = show_host_badges
+            .then(|| node.capture_node.as_deref())
+            .flatten()
+            .map(|cn| {
+                let (nfg, nbg, nbd) = node_badge_colors(node_color_index(cn), dark);
+                (short_host_tag(cn), nfg, nbg, nbd)
+            });
+        let node_tip = match node.capture_node.as_deref() {
+            Some(cn) => format!(
+                "{}\n{} · {}",
+                node.label,
+                cn.rsplit('@').next().unwrap_or(cn),
+                sub_text
+            ),
+            None => format!("{}\n{}", node.label, sub_text),
+        };
 
         graph_plane = graph_plane.child(
             h_flex()
@@ -879,6 +909,7 @@ pub(crate) fn render_trace_dag_strip(
                 .when(!is_lit, |el| el.opacity(0.32))
                 .cursor_pointer()
                 .hover(|s| s.bg(pal.surface_hover))
+                .tooltip(move |window, cx| wf_help_tooltip(node_tip.clone(), pal, window, cx))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
@@ -968,9 +999,14 @@ pub(crate) fn render_trace_dag_strip(
                         )
                         .child(
                             div()
-                                .text_size(tokens::FONT_MICRO)
-                                .text_color(pal.muted)
-                                .child(legend_lbl),
+                                .id("trace-dag-help")
+                                .flex_shrink_0()
+                                .text_color(pal.placeholder)
+                                .hover(|s| s.text_color(pal.muted))
+                                .tooltip(move |window, cx| {
+                                    wf_help_tooltip(legend_lbl, pal, window, cx)
+                                })
+                                .child(wf_icon(IconName::Info, tokens::ICON_XS)),
                         ),
                 )
                 .when(has_filter, |bar| {

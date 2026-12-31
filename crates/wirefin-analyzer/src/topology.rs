@@ -13,7 +13,7 @@ use wirefin_protocol::{
 };
 
 const NODE_W: f32 = 216.0;
-const NODE_H: f32 = 44.0;
+const NODE_H: f32 = 48.0;
 const COL_GAP: f32 = 104.0;
 const ROW_GAP: f32 = 14.0;
 const PAD_X: f32 = 40.0;
@@ -136,6 +136,7 @@ pub struct TopologyNode {
     pub observed_on_nodes: Vec<String>,
     pub ips: Vec<String>,
     pub protocols: Vec<String>,
+    pub hosted_services: Vec<String>,
     pub inbound_flows: usize,
     pub outbound_flows: usize,
     pub inbound_requests: usize,
@@ -538,6 +539,7 @@ pub fn build_service_topology(
         label: String,
         ips: BTreeSet<String>,
         protocols: BTreeSet<String>,
+        hosted_services: BTreeSet<String>,
         observed_on_nodes: BTreeSet<String>,
         capture_node_counts: HashMap<String, usize>,
         kind_hint: Option<TopologyNodeKind>,
@@ -586,6 +588,16 @@ pub fn build_service_topology(
     let mut nodes_map: BTreeMap<String, NodeAcc> = BTreeMap::new();
     let mut edges_map: BTreeMap<(String, String), EdgeAcc> = BTreeMap::new();
 
+    // Multi-node capture host map (e.g. `root@192.40.0.232` -> `192.40.0.232`) so `Host`
+    // granularity rolls Docker/CNI bridge IPs up into their physical capture host cleanly.
+    let capture_host_map: HashMap<String, String> = distinct_capture_nodes
+        .iter()
+        .map(|cn| (cn.clone(), clean_capture_host_name(cn)))
+        .collect();
+    let capture_host_ips: HashSet<String> = capture_host_map.values().cloned().collect();
+    let rollup_container_hosts =
+        options.granularity == TopologyGranularity::Host && capture_host_map.len() >= 2;
+
     for flow in &considered_flows {
         let client_ip = flow.key.client.ip.to_string();
         let server_ip = flow.key.server.ip.to_string();
@@ -601,16 +613,55 @@ pub fn build_service_topology(
             .first()
             .or_else(|| flow_txs.iter().find_map(|t| t.traces.first()));
 
-        let (src_id, src_label, src_kind_hint) = match options.granularity {
-            TopologyGranularity::Host => (client_ip.clone(), client_ip.clone(), None),
+        let (src_id, src_label, src_kind_hint, src_hosted_svc) = match options.granularity {
+            TopologyGranularity::Host => {
+                let host = if rollup_container_hosts {
+                    resolve_physical_host_for_ip(
+                        &client_ip,
+                        flow.capture_node.as_deref(),
+                        &capture_host_map,
+                        &capture_host_ips,
+                    )
+                } else {
+                    client_ip.clone()
+                };
+                let (cid, clbl, _) = resolve_caller_node(flow, first_trace, &dir);
+                let svc_hint =
+                    (cid.starts_with("svc:") || cid.starts_with("proc:")).then_some(clbl);
+                (host.clone(), host, None, svc_hint)
+            }
             TopologyGranularity::Service | TopologyGranularity::Hybrid => {
-                resolve_caller_node(flow, first_trace, &dir)
+                let (id, lbl, hint) = resolve_caller_node(flow, first_trace, &dir);
+                (id, lbl, hint, None)
             }
         };
-        let (dst_id, dst_label, dst_kind_hint) = match options.granularity {
-            TopologyGranularity::Host => (server_ip.clone(), server_ip.clone(), None),
+        let (dst_id, dst_label, dst_kind_hint, dst_hosted_svc) = match options.granularity {
+            TopologyGranularity::Host => {
+                let host = if rollup_container_hosts {
+                    resolve_physical_host_for_ip(
+                        &server_ip,
+                        flow.capture_node.as_deref(),
+                        &capture_host_map,
+                        &capture_host_ips,
+                    )
+                } else {
+                    server_ip.clone()
+                };
+                let (did, dlbl, _) = resolve_callee_node(flow, first_trace, &dir, server_port);
+                let svc_hint = if did.starts_with("infra:") {
+                    Some(flow.app_proto.label().to_string())
+                } else if did.starts_with("svc:") || did.starts_with("otlp:") {
+                    Some(dlbl)
+                } else if server_port > 0 {
+                    Some(dlbl)
+                } else {
+                    None
+                };
+                (host.clone(), host, None, svc_hint)
+            }
             TopologyGranularity::Service | TopologyGranularity::Hybrid => {
-                resolve_callee_node(flow, first_trace, &dir, server_port)
+                let (id, lbl, hint) = resolve_callee_node(flow, first_trace, &dir, server_port);
+                (id, lbl, hint, None)
             }
         };
 
@@ -810,8 +861,11 @@ pub fn build_service_topology(
             edge_entry.observed_on_nodes.insert(cn.clone());
         }
 
-        // Update source node accumulator.
-        {
+        let is_intra_host_rollup = rollup_container_hosts && src_id == dst_id;
+
+        // Update source node accumulator (skip when rolled up onto the exact same host so
+        // intra-host bytes/flows are not double-counted).
+        if !is_intra_host_rollup {
             let snode = nodes_map.entry(src_id.clone()).or_insert_with(|| NodeAcc {
                 id: src_id.clone(),
                 label: src_label.clone(),
@@ -819,6 +873,9 @@ pub fn build_service_topology(
             });
             snode.ips.insert(client_ip.clone());
             snode.protocols.insert(proto_label.clone());
+            if let Some(svc) = src_hosted_svc {
+                snode.hosted_services.insert(svc);
+            }
             snode.outbound_flows += 1;
             snode.outbound_requests += req_count;
             snode.total_bytes += byte_count;
@@ -829,6 +886,13 @@ pub fn build_service_topology(
                 snode.observed_on_nodes.insert(cn.clone());
                 *snode.capture_node_counts.entry(cn.clone()).or_insert(0) += 1;
             }
+        } else if let Some(svc) = src_hosted_svc {
+            let snode = nodes_map.entry(src_id.clone()).or_insert_with(|| NodeAcc {
+                id: src_id.clone(),
+                label: src_label.clone(),
+                ..Default::default()
+            });
+            snode.hosted_services.insert(svc);
         }
 
         // Update target node accumulator.
@@ -839,7 +903,13 @@ pub fn build_service_topology(
                 ..Default::default()
             });
             dnode.ips.insert(server_ip.clone());
+            if is_intra_host_rollup {
+                dnode.ips.insert(client_ip.clone());
+            }
             dnode.protocols.insert(proto_label);
+            if let Some(svc) = dst_hosted_svc {
+                dnode.hosted_services.insert(svc);
+            }
             dnode.inbound_flows += 1;
             dnode.inbound_requests += req_count;
             dnode.total_bytes += byte_count;
@@ -868,6 +938,12 @@ pub fn build_service_topology(
                 *dnode.capture_node_counts.entry(cn.clone()).or_insert(0) += 1;
             }
         }
+    }
+
+    // In multi-node physical Host mode, omit intra-host self-loop wires (container-to-container
+    // traffic inside the same server belongs to L2 Service drill-down, not L1 Host edges).
+    if rollup_container_hosts {
+        edges_map.retain(|(src, dst), _| src != dst);
     }
 
     // Materialize initial edges with metrics & dual-vantage analysis.
@@ -1051,6 +1127,7 @@ pub fn build_service_topology(
 
             let ips: Vec<String> = acc.ips.into_iter().collect();
             let protocols: Vec<String> = acc.protocols.into_iter().collect();
+            let hosted_services: Vec<String> = acc.hosted_services.into_iter().collect();
             let observed_on_nodes: Vec<String> = acc.observed_on_nodes.into_iter().collect();
 
             let capture_node = if options.granularity == TopologyGranularity::Hybrid
@@ -1095,6 +1172,7 @@ pub fn build_service_topology(
                 observed_on_nodes,
                 ips,
                 protocols,
+                hosted_services,
                 inbound_flows: acc.inbound_flows,
                 outbound_flows: acc.outbound_flows,
                 inbound_requests: acc.inbound_requests,
@@ -1114,6 +1192,8 @@ pub fn build_service_topology(
             }
         })
         .collect();
+
+    shorten_infra_node_labels(&mut nodes);
 
     // Anti-hairball node folding.
     // Core business nodes always keep their top-N budget so toggling DNS on acts as a true
@@ -1239,6 +1319,7 @@ pub fn build_service_topology(
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect(),
+                hosted_services: Vec::new(),
                 inbound_flows: folded_nodes.iter().map(|n| n.inbound_flows).sum(),
                 outbound_flows: folded_nodes.iter().map(|n| n.outbound_flows).sum(),
                 inbound_requests: folded_nodes.iter().map(|n| n.inbound_requests).sum(),
@@ -2774,6 +2855,124 @@ fn resolve_callee_node(
     (label.clone(), label, port_hint)
 }
 
+fn clean_capture_host_name(capture_node: &str) -> String {
+    let trimmed = capture_node.trim();
+    let without_user = trimmed.rsplit('@').next().unwrap_or(trimmed);
+    strip_port(without_user).to_string()
+}
+
+fn is_container_or_loopback_ip(ip_str: &str) -> bool {
+    let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 10 && matches!(o[1], 88 | 244 | 253))
+        }
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+fn resolve_physical_host_for_ip(
+    ip_str: &str,
+    capture_node: Option<&str>,
+    capture_host_map: &HashMap<String, String>,
+    capture_host_ips: &HashSet<String>,
+) -> String {
+    if !capture_host_ips.contains(ip_str)
+        && is_container_or_loopback_ip(ip_str)
+        && let Some(cn) = capture_node
+        && let Some(host) = capture_host_map.get(cn)
+        && !host.is_empty()
+    {
+        return host.clone();
+    }
+    ip_str.to_string()
+}
+
+/// Replaces verbose `Proto (ip:port)` labels on infrastructure nodes with crisp readable names
+/// (`PostgreSQL`, `Redis`, `Kafka`) and only adds minimal disambiguators (`:9093` or `.26`) when
+/// multiple instances of the same middleware coexist in the graph.
+fn shorten_infra_node_labels(nodes: &mut [TopologyNode]) {
+    let mut by_proto: HashMap<String, Vec<(usize, String, String)>> = HashMap::new();
+    let mut otlp_indices: Vec<(usize, String)> = Vec::new();
+
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(ep) = node.id.strip_prefix("infra:") {
+            let proto = node
+                .label
+                .split(" (")
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Infra")
+                .to_string();
+            let (ip, port) = ep
+                .rsplit_once(':')
+                .map(|(h, p)| (h.to_string(), p.to_string()))
+                .unwrap_or_else(|| (ep.to_string(), String::new()));
+            by_proto.entry(proto).or_default().push((idx, ip, port));
+        } else if let Some(ep) = node.id.strip_prefix("otlp:") {
+            otlp_indices.push((idx, ep.to_string()));
+        }
+    }
+
+    for (proto, members) in by_proto {
+        if members.len() == 1 {
+            let (idx, ip, port) = &members[0];
+            nodes[*idx].label = proto;
+            if !port.is_empty() {
+                nodes[*idx].subtitle = format!("{ip}:{port}");
+            }
+            continue;
+        }
+        let single_ip = members
+            .iter()
+            .map(|(_, ip, _)| ip.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+            == 1;
+        let last_octets: Vec<Option<String>> = members
+            .iter()
+            .map(|(_, ip, _)| {
+                (ip.chars().filter(|&c| c == '.').count() == 3)
+                    .then(|| ip.rsplit('.').next().map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        let unique_last_octets = {
+            let mut s = HashSet::new();
+            last_octets
+                .iter()
+                .all(|o| o.as_deref().is_some_and(|v| s.insert(v)))
+        };
+
+        for ((idx, ip, port), last_oct) in members.into_iter().zip(last_octets) {
+            nodes[idx].label = if single_ip && !port.is_empty() {
+                format!("{proto} :{port}")
+            } else if unique_last_octets && let Some(oct) = last_oct {
+                format!("{proto} .{oct}")
+            } else if !port.is_empty() {
+                format!("{proto} {ip}:{port}")
+            } else {
+                format!("{proto} {ip}")
+            };
+            if !port.is_empty() {
+                nodes[idx].subtitle = format!("{ip}:{port}");
+            }
+        }
+    }
+
+    if otlp_indices.len() == 1 {
+        let (idx, ep) = &otlp_indices[0];
+        nodes[*idx].label = "OTLP Collector".to_string();
+        nodes[*idx].subtitle = ep.clone();
+    }
+}
+
 fn infra_kind_for_port(port: u16) -> Option<TopologyNodeKind> {
     match port {
         3306 | 5432 | 5433 | 1521 | 7687 | 9200 | 27017 => Some(TopologyNodeKind::Database),
@@ -4096,5 +4295,91 @@ mod tests {
                 ce.route_points
             );
         }
+    }
+
+    #[test]
+    fn multi_node_host_mode_rolls_up_container_ips_and_shortens_infra_labels() {
+        let f_intra = make_flow(
+            1,
+            [172, 27, 0, 27],
+            51000,
+            [172, 27, 0, 25],
+            5432,
+            AppProto::Postgres,
+            "172.27.0.25",
+            1_000_000,
+            5_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.232"),
+        );
+        let f_cross = make_flow(
+            2,
+            [172, 28, 0, 4],
+            52000,
+            [192, 40, 0, 232],
+            8080,
+            AppProto::Http1,
+            "job",
+            2_000_000,
+            8_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.222"),
+        );
+        let f_k1 = make_flow(
+            3,
+            [172, 27, 0, 27],
+            53000,
+            [172, 27, 0, 28],
+            9092,
+            AppProto::Kafka,
+            "172.27.0.28",
+            3_000_000,
+            4_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.232"),
+        );
+        let f_k2 = make_flow(
+            4,
+            [172, 27, 0, 27],
+            53001,
+            [172, 27, 0, 28],
+            9093,
+            AppProto::Kafka,
+            "172.27.0.28",
+            4_000_000,
+            4_000_000,
+            Severity::Ok,
+            Some("root@192.40.0.232"),
+        );
+        let flows = vec![f_intra, f_cross, f_k1, f_k2];
+
+        // Host mode rolls Docker bridge IPs into their physical hosts cleanly with no self-loop.
+        let host_graph = build_service_topology(
+            &flows,
+            &HashMap::new(),
+            &TopologyOptions {
+                granularity: TopologyGranularity::Host,
+                ..Default::default()
+            },
+        );
+        assert_eq!(host_graph.nodes.len(), 2);
+        assert!(host_graph.nodes.iter().any(|n| n.label == "192.40.0.222"));
+        let h232 = host_graph
+            .nodes
+            .iter()
+            .find(|n| n.label == "192.40.0.232")
+            .expect("host 192.40.0.232");
+        assert!(h232.hosted_services.iter().any(|s| s == "PG"));
+        assert!(h232.hosted_services.iter().any(|s| s == "job"));
+        assert_eq!(host_graph.edges.len(), 1);
+        assert_eq!(host_graph.edges[0].source, "192.40.0.222");
+        assert_eq!(host_graph.edges[0].target, "192.40.0.232");
+
+        // Service mode shortens single PG to "PG" and disambiguates dual Kafka ports.
+        let svc_graph =
+            build_service_topology(&flows, &HashMap::new(), &TopologyOptions::default());
+        assert!(svc_graph.nodes.iter().any(|n| n.label == "PG"));
+        assert!(svc_graph.nodes.iter().any(|n| n.label == "Kafka :9092"));
+        assert!(svc_graph.nodes.iter().any(|n| n.label == "Kafka :9093"));
     }
 }
