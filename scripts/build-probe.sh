@@ -63,12 +63,19 @@ if [[ -f "${SOCK_BPF_SRC}" ]] && command -v clang >/dev/null 2>&1; then
   fi
   SOCK_BPF_DIR="${ROOT_DIR}/target/ebpf/${CANON_ARCH}"
   SOCK_BPF_OBJ="${SOCK_BPF_DIR}/wirefin_sock.bpf.o"
+  SOCK_LEGACY_BPF_OBJ="${SOCK_BPF_DIR}/wirefin_sock_legacy.bpf.o"
   mkdir -p "${SOCK_BPF_DIR}"
-  if clang -O2 -g -target bpf "${BPF_ARCH_DEF}" -c "${SOCK_BPF_SRC}" -o "${SOCK_BPF_OBJ}" 2>/dev/null; then
+  if clang -O2 -g -target bpf "${BPF_ARCH_DEF}" -Wall -Wextra -Werror -c "${SOCK_BPF_SRC}" -o "${SOCK_BPF_OBJ}" 2>/dev/null; then
     export WIREFIN_SOCK_BPF_OBJ_PATH="${SOCK_BPF_OBJ}"
-    echo "[wirefin-probe] Compiled embedded socket BPF object: ${SOCK_BPF_OBJ}"
+    echo "[wirefin-probe] Compiled modern socket BPF object (>=5.8 RingBuf/BTF-ready): ${SOCK_BPF_OBJ}"
   else
-    echo "[wirefin-probe] Note: clang failed to compile BPF target; continuing with /procfs fallback."
+    echo "[wirefin-probe] Note: clang failed to compile modern socket BPF target; continuing."
+  fi
+  if clang -O2 -g -target bpf "${BPF_ARCH_DEF}" -DWIREFIN_BPF_LEGACY -Wall -Wextra -Werror -c "${SOCK_BPF_SRC}" -o "${SOCK_LEGACY_BPF_OBJ}" 2>/dev/null; then
+    export WIREFIN_SOCK_LEGACY_BPF_OBJ_PATH="${SOCK_LEGACY_BPF_OBJ}"
+    echo "[wirefin-probe] Compiled legacy socket BPF object (>=4.14 PerfEventArray, no BTF): ${SOCK_LEGACY_BPF_OBJ}"
+  else
+    echo "[wirefin-probe] Note: clang failed to compile legacy socket BPF target; continuing."
   fi
 fi
 

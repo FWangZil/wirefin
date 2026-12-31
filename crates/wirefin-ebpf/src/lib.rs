@@ -22,11 +22,12 @@ pub use keylog::{
     KeyLogDeduplicator, KeyLogEvent, WIREFIN_EBPF_STATUS_PREFIX, WIREFIN_KEYLOG_PREFIX,
 };
 pub use linux_runtime::{
-    EMBEDDED_BPF_OBJ, ProbeRuntimePlan, ProbeTarget, TargetStack, kernel_supports_ebpf_ringbuf,
-    parse_kernel_release,
+    EMBEDDED_BPF_OBJ, ProbeRuntimePlan, ProbeTarget, TargetStack, kernel_supports_ebpf_perf,
+    kernel_supports_ebpf_ringbuf, parse_kernel_release, parse_linux_version_code,
 };
 pub use offsets::{Arch, PROBE_CONFIG_SIZE, SslStructOffsets, resolve_openssl_offsets};
 pub use sock_ctx::{
-    EMBEDDED_SOCK_BPF_OBJ, EbpfSockCollector, EbpfSockProbeStatus, SOCK_CTX_EVENT_SIZE,
-    SockCtxEvent, check_ebpf_sock_capability, decode_sock_ctx_event,
+    EMBEDDED_SOCK_BPF_OBJ, EMBEDDED_SOCK_LEGACY_BPF_OBJ, EbpfSockCollector, EbpfSockProbeStatus,
+    EbpfSockTier, SOCK_CTX_EVENT_SIZE, SockCtxEvent, check_ebpf_sock_capability,
+    decode_sock_ctx_event, select_ebpf_sock_tier,
 };

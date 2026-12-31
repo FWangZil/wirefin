@@ -73,7 +73,13 @@ jobs:
             --out-bin "${OUT_PROBE}"
           ls -lh "${OUT_PROBE}"
           file "${OUT_PROBE}"
+          readelf -r "target/ebpf/${{ matrix.probe_arch }}/wirefin_sock.bpf.o"
+          readelf -r "target/ebpf/${{ matrix.probe_arch }}/wirefin_sock_legacy.bpf.o"
           "${OUT_PROBE}" --version
+          PROBE_CHECK="$("${OUT_PROBE}" --check)"
+          echo "${PROBE_CHECK}"
+          echo "${PROBE_CHECK}" | grep -qE '^embedded_sock_modern:[[:space:]]+[1-9][0-9]* bytes$'
+          echo "${PROBE_CHECK}" | grep -qE '^embedded_sock_legacy:[[:space:]]+[1-9][0-9]* bytes$'
 
       - uses: actions/upload-artifact@v4
         with:

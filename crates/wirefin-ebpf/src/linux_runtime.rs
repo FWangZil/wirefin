@@ -74,15 +74,62 @@ pub struct ProbeRuntimePlan {
 
 /// Parses a Linux kernel release string (e.g. `"5.15.0-105-generic"`, `"6.8.12"`) into `(major, minor)`.
 pub fn parse_kernel_release(rel: &str) -> Option<(u32, u32)> {
-    let mut parts = rel.trim().split(['.', '-', '+', '_']);
+    let (major, minor, _) = parse_kernel_release_triple(rel)?;
+    Some((major, minor))
+}
+
+/// Parses a Linux kernel release string into `(major, minor, patch)`.
+pub fn parse_kernel_release_triple(rel: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = rel.trim().split(['.', '-', '+', '_', ' ']);
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next()?.parse::<u32>().ok()?;
-    Some((major, minor))
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Computes `LINUX_VERSION_CODE` (`(major << 16) | (minor << 8) | patch.min(255)`) required by
+/// `BPF_PROG_LOAD` for kprobes on Linux `< 5.0`.
+///
+/// Resolution order matches libbpf/BCC:
+/// 1. Upstream version token at the end of `/proc/version_signature` on Ubuntu
+///    (e.g. `"Ubuntu 4.15.0-213.224-generic 4.15.18"` -> `4.15.18`)
+/// 2. `"Debian X.Y.Z"` token in `/proc/version` on Debian 10 (`4.19.x`)
+/// 3. Fallback to `uname().release`
+pub fn parse_linux_version_code(
+    uname_rel: &str,
+    proc_version_sig: Option<&str>,
+    proc_version: Option<&str>,
+) -> u32 {
+    let sig_triple = proc_version_sig
+        .and_then(|sig| sig.split_whitespace().last())
+        .and_then(parse_kernel_release_triple);
+    let debian_triple = proc_version.and_then(|pv| {
+        let idx = pv.find("Debian ")?;
+        let rest = &pv[idx + "Debian ".len()..];
+        let token = rest.split_whitespace().next()?;
+        parse_kernel_release_triple(token)
+    });
+    let triple = sig_triple
+        .or(debian_triple)
+        .or_else(|| parse_kernel_release_triple(uname_rel));
+    match triple {
+        Some((maj, min, patch)) => (maj << 16) | ((min & 0xff) << 8) | patch.min(255),
+        None => 0,
+    }
 }
 
 /// Returns `true` if the kernel release supports `BPF_MAP_TYPE_RINGBUF` (Linux ≥ 5.8).
 pub fn kernel_supports_ebpf_ringbuf(rel: &str) -> bool {
     parse_kernel_release(rel).is_some_and(|v| v >= (5, 8))
+}
+
+/// Returns `true` if the kernel release supports Wirefin's universal PerfEventArray eBPF
+/// socket-context tier (Linux ≥ 4.14, zero BTF required).
+pub fn kernel_supports_ebpf_perf(rel: &str) -> bool {
+    parse_kernel_release(rel).is_some_and(|v| v >= (4, 14))
 }
 
 #[cfg(target_os = "linux")]
@@ -1033,6 +1080,39 @@ mod tests {
         assert!(kernel_supports_ebpf_ringbuf("5.8.0"));
         assert!(kernel_supports_ebpf_ringbuf("6.1.0-21-amd64"));
         assert!(!kernel_supports_ebpf_ringbuf("invalid"));
+
+        assert!(!kernel_supports_ebpf_perf("3.10.0-1160.el7.x86_64"));
+        assert!(!kernel_supports_ebpf_perf("4.13.16"));
+        assert!(kernel_supports_ebpf_perf("4.14.326-245.539.amzn2.x86_64"));
+        assert!(kernel_supports_ebpf_perf("4.18.0-477.el8.x86_64"));
+        assert!(kernel_supports_ebpf_perf("5.4.0-174-generic"));
+
+        assert_eq!(
+            parse_linux_version_code(
+                "4.15.0-213-generic",
+                Some("Ubuntu 4.15.0-213.224-generic 4.15.18\n"),
+                None,
+            ),
+            (4 << 16) | (15 << 8) | 18
+        );
+        assert_eq!(
+            parse_linux_version_code(
+                "4.19.0-25-amd64",
+                None,
+                Some(
+                    "Linux version 4.19.0-25-amd64 (debian-kernel@lists.debian.org) #1 SMP Debian 4.19.289-2 (2023-08-08)"
+                ),
+            ),
+            (4 << 16) | (19 << 8) | 255
+        );
+        assert_eq!(
+            parse_linux_version_code("4.14.326-245.539.amzn2.x86_64", None, None),
+            (4 << 16) | (14 << 8) | 255
+        );
+        assert_eq!(
+            parse_linux_version_code("4.18.0-477.el8.x86_64", None, None),
+            (4 << 16) | (18 << 8)
+        );
     }
 
     #[test]

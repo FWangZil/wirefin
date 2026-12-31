@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use wirefin_core::{Endpoint, FlowKey, TransportProto};
-use wirefin_ebpf::sock_ctx::{EbpfSockCollector, SockCtxEvent};
+use wirefin_ebpf::sock_ctx::{EbpfSockCollector, EbpfSockTier, SockCtxEvent};
 
 const MAX_CACHE_ENTRIES: usize = 8192;
 const PROC_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
@@ -22,7 +22,12 @@ const EBPF_DRAIN_BATCH: usize = 256;
 /// Active context collection backend reported in `ProbeHello.context_backend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextBackendKind {
-    Ebpf,
+    /// Linux >= 5.8 + BTF: RingBuf + cgroup_id (CO-RE/BTF-enhanced tier ready).
+    EbpfRingBufBtf,
+    /// Linux >= 5.8 without BTF: RingBuf + cgroup_id.
+    EbpfRingBuf,
+    /// Linux >= 4.14 (zero BTF required): PerfEventArray + PMU/tracefs kprobes.
+    EbpfPerf,
     Procfs,
     None,
 }
@@ -30,10 +35,19 @@ pub enum ContextBackendKind {
 impl ContextBackendKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Ebpf => "ebpf",
+            Self::EbpfRingBufBtf => "ebpf-ringbuf-btf",
+            Self::EbpfRingBuf => "ebpf-ringbuf",
+            Self::EbpfPerf => "ebpf-perf",
             Self::Procfs => "procfs",
             Self::None => "none",
         }
+    }
+
+    pub fn is_ebpf(&self) -> bool {
+        matches!(
+            self,
+            Self::EbpfRingBufBtf | Self::EbpfRingBuf | Self::EbpfPerf
+        )
     }
 }
 
@@ -80,7 +94,16 @@ impl HostContextCollector {
     pub fn new_auto() -> Self {
         #[cfg(target_os = "linux")]
         let (backend, ebpf) = match EbpfSockCollector::try_start() {
-            Ok(collector) => (ContextBackendKind::Ebpf, Some(collector)),
+            Ok(collector) => {
+                let kind = match collector.tier() {
+                    EbpfSockTier::RingBufBtf => ContextBackendKind::EbpfRingBufBtf,
+                    EbpfSockTier::RingBuf => ContextBackendKind::EbpfRingBuf,
+                    EbpfSockTier::PerfLegacy | EbpfSockTier::Unavailable => {
+                        ContextBackendKind::EbpfPerf
+                    }
+                };
+                (kind, Some(collector))
+            }
             Err(_) => {
                 if std::fs::File::open("/proc/net/tcp").is_ok() {
                     (ContextBackendKind::Procfs, None)
@@ -92,7 +115,7 @@ impl HostContextCollector {
 
         #[cfg(not(target_os = "linux"))]
         let (backend, ebpf) = {
-            let _ = EbpfSockCollector::try_start;
+            let _ = (EbpfSockCollector::try_start, EbpfSockTier::Unavailable);
             (ContextBackendKind::None, None)
         };
 

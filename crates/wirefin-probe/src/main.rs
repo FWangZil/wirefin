@@ -84,10 +84,25 @@ fn print_help() {
          \t--stats-ms <N>           Stats frame interval in ms (200..=10000) [default: 1000]\n\
          \t--timeout-secs <N>       Maximum runtime in seconds (10..=3600) [default: 300]\n\
          \t--no-control             Do not read WFP1 control commands from stdin\n\
+         \t--check, --check-env     Check host eBPF socket-context tier & embedded BPF objects and exit\n\
          \t-V, --version            Print version and exit\n\
          \t-h, --help               Print this help message",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn print_check() {
+    let status = wirefin_ebpf::check_ebpf_sock_capability();
+    let modern_bytes = wirefin_ebpf::EMBEDDED_SOCK_BPF_OBJ.map_or(0, |b| b.len());
+    let legacy_bytes = wirefin_ebpf::EMBEDDED_SOCK_LEGACY_BPF_OBJ.map_or(0, |b| b.len());
+    println!("version:              {}", env!("CARGO_PKG_VERSION"));
+    println!("kernel:               {}", status.kernel_release);
+    println!("btf_available:        {}", status.btf_available);
+    println!("ebpf_sock_available:  {}", status.available);
+    println!("ebpf_sock_tier:       {}", status.tier.as_backend_str());
+    println!("ebpf_sock_reason:     {}", status.reason);
+    println!("embedded_sock_modern: {modern_bytes} bytes");
+    println!("embedded_sock_legacy: {legacy_bytes} bytes");
 }
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
@@ -113,6 +128,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "-V" | "--version" => {
                 println!("wirefin-probe {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "--check" | "--check-env" => {
+                print_check();
                 return Ok(None);
             }
             "--input" => {
