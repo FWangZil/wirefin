@@ -29,6 +29,12 @@ If you have both Homebrew Rust and `rustup` on macOS, invoke the `rustup` stable
 3. **i18n Parity**: Keep `apps/wirefin-desktop/locales/zh-CN.json`, `en-US.json`, and `zh-to-en.json` in sync so all `i18n::tests::*` guardrails pass.
 4. **Anonymized Fixtures**: Never commit real production captures containing credentials, tokens, or PII; use synthetic or thoroughly scrubbed `.pcapng` test cases.
 
+## Optional local privacy checks
+
+For GitHub contributors using a GitHub noreply email, copy `scripts/check-privacy.py` as both `pre-commit` and `commit-msg` in the Git hooks directory and make both copies executable. Requires Python 3.8+. If hooks already exist, chain the checks instead of overwriting them.
+
+The hooks check Git email identities, staged paths, added text and commit messages for common secrets and private identifiers. They block capture filenames but do not inspect binary payloads. Review the staged diff before publishing.
+
 ## Pull Request Workflow
 
 1. Fork `https://github.com/yaheeai/wirefin` and create a feature branch from `main`.
