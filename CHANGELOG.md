@@ -5,6 +5,31 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.16] - 2027-01-02
+
+### Features / 新增功能
+- **无头因果调用链自动重建与容器级 APM 拓扑（Headerless Causal Tracing & Container-Aware APM Topology）**：
+  - 新增不依赖 OpenTelemetry / SkyWalking `sw8` 请求头的因果调用链引擎（`wirefin-analyzer/src/causal_trace.rs`）：综合语义业务键（UUID、`order_id`、`request_id`、SQL/Redis 键、Kafka Topic）、校准时间窗与主机/PID 亲和度，自动重建跨流、跨节点多跳调用链，并同步支持桌面端、MCP 与 `wirefin trace --format inferred` CLI。
+  - 新增 Docker 容器名与宿主机发布端口识别（`wirefin-probe` 原生解析 Docker `config.v2.json` + 普通 SSH 轻量 `docker inspect` 回退），在拓扑图与调用链中直接展示真实容器名与 `容器名:端口`，并实现 Docker / K8s DNAT·SNAT 跨跳自动缝合。
+  - 重构拓扑与调用链交互：拓扑升级为 **L1 物理机聚合 → 双击下钻 L2 服务调用拓扑 → 侧抽屉关联调用链 L3** 三层下钻，卡片精简为清晰 RED 指标；调用链界面同步做减法，去除干扰百分比、自动精简超长 `?accessToken=` 参数并修复聚合总耗时与角标显示。
+- **蜂群探针 Linux 4.14+ 免 BTF 分级自适应 eBPF 架构（Tiered Linux 4.14+ eBPF Socket Context）**：
+  - 将 `wirefin-probe` 常规进程/Socket 上下文 eBPF 门槛从 **Linux ≥ 5.8 + BTF** 降至 **Linux ≥ 4.14（免 BTF）**，全面覆盖 Ubuntu 18.04/20.04（`4.15`/`5.4`）、CentOS/RHEL 8（`4.18`）、Debian 10（`4.19`）、openEuler/麒麟 V10（`4.19`）与 Amazon Linux 2（`4.14`），同时保留 **≥ 5.8 + CO-RE/BTF** 作为高级增强层。
+  - 单源双编 `wirefin_sock.bpf.c`（现代 `BPF_MAP_TYPE_RINGBUF` + 通用 `BPF_MAP_TYPE_PERF_EVENT_ARRAY`），运行时按 `ebpf-ringbuf-btf` → `ebpf-ringbuf` → `ebpf-perf` → `procfs` 自动协商；兼容 Linux 4.x `LINUX_VERSION_CODE`（Ubuntu `/proc/version_signature`、Debian `/proc/version`）、4.14 `map_name`/`prog_name` 重试以及 PMU（≥ 4.17）与 tracefs `kprobe_events`（4.14–4.16）自动回退；新增 `wirefin-probe --check` 环境与内嵌字节码自检命令。
+
+### Improvements & Fixes / 体验优化与问题修复
+- **修复 HTTP/1.1 `snaplen` 截断导致 Keep-Alive 跨包串读与虚假秒级耗时**：
+  - 在 `ReassembledStream` 记录 TCP 序列缺口字节偏移 `gap_offsets`，当 `chunked` 或 `Content-Length` 报文因 `snaplen` 被截断时，自动在下一条 Keep-Alive HTTP 请求/响应头边界停止，彻底解决后续响应变为孤立事务及前序 Span 混入后续时间戳出现假 `5s`/`12s` 耗时的问题；同步加固未响应请求时间窗计算。
+- **修复跨容器共享宿主机 NAT IP 误串联与 Linux `-i any` 重复帧误报重传**：
+  - 在 `causal_trace.rs` 引入 `shares_window_identity` 容器网桥身份护栏与 1-to-1 DNAT 定向别名扩展，避免同宿主机不同容器因共享 Docker SNAT IP 而在时间窗上互相误串联（同时保留同容器真实 DNAT 串链）；修复同机时间窗倒挂、连接池虚假 NAT 合并及 Kafka 消费端 DAG 方向。
+  - 在分析引擎新增同节点跨 `veth`/网桥与 GSO/GRO 重复帧去重（`dedup_intra_node_captures`），大幅降低 Linux `-i any` 多机抓包中的虚假重传告警；更新通知弹窗中的版本发布时间改为按本机系统时区展示。
+
+### Security & CI / 供应链安全与发布加固
+- **工作流 SHA 固定、锁文件审计与发布产物来源证明（感谢 `@FWangZil` 的 PR #4）**：
+  - 将 CI、Release 与自动重跑工作流中的全部 GitHub Actions 固定至已签名的 40 位 Commit SHA，收紧 `release.yml` 最小权限并在全链路构建/测试/探针打包启用 `--locked`。
+  - CI 新增 RustSec 依赖漏洞审计（`scripts/audit-dependencies.sh`）并更新 `zbus`/`zvariant` 锁文件；为 Release 产物签发 SLSA 构建来源证明（`actions/attest-build-provenance`）并在 `SECURITY.md` 提供 `gh attestation verify` 校验命令；新增可选本地隐私检查钩子 `scripts/check-privacy.py`。
+
+---
+
 ## [v0.1.15] - 2026-12-31
 
 ### Improvements & Fixes / 体验优化与问题修复
