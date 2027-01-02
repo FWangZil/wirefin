@@ -7,12 +7,14 @@ on:
       - "**.md"
       - "docs/**"
       - "assets/screenshots/**"
+      - ".gitea/**"
   pull_request:
     branches: [main]
     paths-ignore:
       - "**.md"
       - "docs/**"
       - "assets/screenshots/**"
+      - ".gitea/**"
 
 permissions:
   contents: read
@@ -27,6 +29,7 @@ env:
 jobs:
   audit:
     name: RustSec dependency audit
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
@@ -36,6 +39,7 @@ jobs:
 
   fmt:
     name: Format
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout@v4
@@ -46,6 +50,7 @@ jobs:
 
   build-and-test:
     name: Build & Test (${{ matrix.os }})
+    if: github.server_url == 'https://github.com'
     strategy:
       fail-fast: false
       matrix:

@@ -19,6 +19,7 @@ env:
 jobs:
   build-ebpf-probes:
     name: Build eBPF Probe (${{ matrix.probe_arch }})
+    if: github.server_url == 'https://github.com'
     strategy:
       fail-fast: false
       matrix:
@@ -93,6 +94,7 @@ jobs:
 
   build-macos:
     name: Build (macOS arm64 + x86_64)
+    if: github.server_url == 'https://github.com'
     needs: [build-ebpf-probes]
     runs-on: macos-latest
     steps:
@@ -161,6 +163,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
+    if: github.server_url == 'https://github.com'
     needs: [build-ebpf-probes]
     strategy:
       fail-fast: false
@@ -310,7 +313,7 @@ jobs:
       id-token: write
       attestations: write
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.server_url == 'https://github.com' && startsWith(github.ref, 'refs/tags/v')
     needs: [build-ebpf-probes, build-macos, build]
     runs-on: ubuntu-latest
     steps:

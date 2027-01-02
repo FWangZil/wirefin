@@ -1,0 +1,43 @@
+name: Sync GitHub Issues & PRs
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+  issues:
+    types: [closed, reopened]
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [closed, reopened]
+
+concurrency:
+  group: sync-github-gitea
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Bi-directional GitHub <-> Gitea Sync
+    if: >-
+      github.server_url != 'https://github.com' &&
+      !(github.event_name == 'issue_comment' &&
+        (contains(github.event.comment.body, '<!-- gh-sync:gh-comment:') ||
+         contains(github.event.comment.body, '<!-- gh-sync:gh-review:') ||
+         contains(github.event.comment.body, '<!-- gh-sync:gh-review-comment:') ||
+         contains(github.event.comment.body, '<!-- gh-sync:system -->')))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run GitHub <-> Gitea sync
+        env:
+          GITHUB_REPO: ${{ vars.GITHUB_SYNC_REPO || 'yaheeai/wirefin' }}
+          GITHUB_TOKEN: ${{ secrets.GH_SYNC_TOKEN }}
+          GITEA_URL: ${{ github.server_url }}
+          GITEA_REPO: ${{ github.repository }}
+          GITEA_TOKEN: ${{ secrets.GITEA_SYNC_TOKEN || github.token }}
+        run: |
+          python3 scripts/sync-github-gitea.py

@@ -17,6 +17,7 @@ jobs:
   auto-rerun:
     name: Inspect & Rerun Transient Failures
     if: >-
+      github.server_url == 'https://github.com' &&
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.run_attempt < 3
     runs-on: ubuntu-latest
