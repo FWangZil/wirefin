@@ -167,6 +167,71 @@ class SyncLogicTests(unittest.TestCase):
         self.assertEqual(stats["comments_gt_to_gh"], 1)  # Only 902; 901 already synced, 903 internal, 904 from GH
         self.assertEqual(bridge.pushed, [(5, "deadbeef1234", None)])
 
+    def test_skips_bot_prs_and_deletes_closed_gitea_pr_branch(self) -> None:
+        gh = FakeHttp()
+        gt = FakeHttp()
+        bridge = FakeGitBridge()
+
+        gh.responses["/repos/yaheeai/wirefin/issues?state=all&per_page=100&sort=updated&direction=desc"] = []
+        gt.responses["/api/v1/repos/yaheeai/wirefin/issues?type=issues&state=all&limit=50"] = []
+        gh.responses["/repos/yaheeai/wirefin/pulls?state=all&per_page=100&sort=updated&direction=desc"] = [
+            # Brand-new dependabot PR -> must be skipped by default
+            {
+                "number": 12,
+                "title": "chore(deps): bump actions/checkout",
+                "body": "bot bump",
+                "state": "open",
+                "user": {"login": "dependabot[bot]"},
+                "html_url": "https://github.com/yaheeai/wirefin/pull/12",
+                "head": {"label": "yaheeai:dependabot/x", "sha": "111111111111"},
+                "base": {"ref": "main"},
+            },
+            # Previously synced PR #7 now closed on GitHub -> close on Gitea and delete gh-pr-7 branch
+            {
+                "number": 7,
+                "title": "chore(deps): bump action-gh-release",
+                "body": "bot bump",
+                "state": "closed",
+                "user": {"login": "dependabot[bot]"},
+                "html_url": "https://github.com/yaheeai/wirefin/pull/7",
+                "head": {"label": "yaheeai:dependabot/y", "sha": "222222222222"},
+                "base": {"ref": "main"},
+            },
+        ]
+        gt_body_7 = sync_mod.build_synced_pr_body(
+            {
+                "number": 7,
+                "title": "chore(deps): bump action-gh-release",
+                "body": "bot bump",
+                "user": {"login": "dependabot[bot]"},
+                "html_url": "https://github.com/yaheeai/wirefin/pull/7",
+                "head": {"label": "yaheeai:dependabot/y", "sha": "222222222222"},
+                "base": {"ref": "main"},
+            },
+            "open",
+        )
+        gt.responses["/api/v1/repos/yaheeai/wirefin/pulls?state=all&limit=50"] = [
+            {"number": 5, "title": "[GH PR #7] chore(deps): bump action-gh-release", "body": gt_body_7, "state": "open", "merged": False}
+        ]
+        gt.responses["/api/v1/repos/yaheeai/wirefin/branches/gh-pr-7"] = {"name": "gh-pr-7", "commit": {"id": "222222222222"}}
+
+        cfg = sync_mod.SyncConfig(
+            gh_repo="yaheeai/wirefin",
+            gitea_url="https://git.yaheeai.com",
+            gitea_repo="yaheeai/wirefin",
+            gh_token="gh-secret",
+            gitea_token="gt-secret",
+        )
+        stats = sync_mod.GitHubGiteaSyncer(cfg, gh, gt, bridge).run()
+
+        self.assertEqual(stats["prs_created"], 0)
+        self.assertEqual(stats["branches_updated"], 0)
+        self.assertEqual(stats["states_synced"], 1)
+        self.assertEqual(stats["branches_deleted"], 1)
+        self.assertTrue(
+            any(m == "DELETE" and p == "/api/v1/repos/yaheeai/wirefin/branches/gh-pr-7" for m, p, _ in gt.calls)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

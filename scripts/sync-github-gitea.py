@@ -38,6 +38,14 @@ GH_REVIEW_COMMENT_MARKER_RE = re.compile(r"<!--\s*gh-sync:gh-review-comment:(\d+
 GT_COMMENT_MARKER_RE = re.compile(r"<!--\s*gh-sync:gt-comment:(\d+)\s*-->")
 SYSTEM_MARKER_RE = re.compile(r"<!--\s*gh-sync:system\s*-->")
 LOCAL_ONLY_RE = re.compile(r"(?i)(?:^\s*\[internal\]|<!--\s*local-only\s*-->)")
+DEFAULT_IGNORED_BOTS = {"dependabot[bot]", "renovate[bot]"}
+
+
+def is_ignored_bot_author(item: Dict[str, Any], include_bots: bool = False) -> bool:
+    if include_bots:
+        return False
+    login = ((item.get("user") or {}).get("login") or "").strip().lower()
+    return login in DEFAULT_IGNORED_BOTS
 
 
 def sha12(text: str) -> str:
@@ -365,6 +373,7 @@ class SyncConfig:
     gitea_token: str
     dry_run: bool = False
     include_closed: bool = False
+    include_bots: bool = False
 
 
 class GitHubGiteaSyncer:
@@ -380,6 +389,7 @@ class GitHubGiteaSyncer:
             "issues_created": 0,
             "prs_created": 0,
             "branches_updated": 0,
+            "branches_deleted": 0,
             "comments_gh_to_gt": 0,
             "comments_gt_to_gh": 0,
             "states_synced": 0,
@@ -505,8 +515,11 @@ class GitHubGiteaSyncer:
         for ghp in gh_prs:
             gh_num = ghp["number"]
             gtp = gt_by_gh_num.get(gh_num)
-            if gtp is None and ghp["state"] != "open" and not self.cfg.include_closed:
-                continue
+            if gtp is None:
+                if ghp["state"] != "open" and not self.cfg.include_closed:
+                    continue
+                if is_ignored_bot_author(ghp, self.cfg.include_bots):
+                    continue
 
             head_sha = (ghp.get("head") or {}).get("sha") or ""
             base_ref = (ghp.get("base") or {}).get("ref") or "main"
@@ -544,6 +557,27 @@ class GitHubGiteaSyncer:
 
             self._sync_issue_comments(gh_num, gtp["number"], stats, is_pr=True)
             self._sync_pr_body_and_state(ghp, gtp, stats)
+
+    def _cleanup_gitea_pr_branch(self, gh_num: int, stats: Dict[str, int]) -> None:
+        branch = f"gh-pr-{gh_num}"
+        existing = self.gt.request(
+            "GET",
+            f"/api/v1/repos/{self.cfg.gitea_repo}/branches/{branch}",
+            allow_404=True,
+        )
+        if not existing:
+            return
+        if self.cfg.dry_run:
+            print(f"[dry-run] Would delete closed Gitea sync branch {branch}")
+            stats["branches_deleted"] += 1
+            return
+        self.gt.request(
+            "DELETE",
+            f"/api/v1/repos/{self.cfg.gitea_repo}/branches/{branch}",
+            allow_404=True,
+        )
+        stats["branches_deleted"] += 1
+        print(f"[sync] Deleted closed Gitea sync branch {branch}")
 
     def _sync_pr_body_and_state(
         self,
@@ -624,8 +658,12 @@ class GitHubGiteaSyncer:
                     {"state": "closed", "body": build_synced_pr_body(ghp, "closed")},
                 )
                 print(f"[sync] Closed Gitea PR #{gt_num} ({reason})")
+            self._cleanup_gitea_pr_branch(gh_num, stats)
             stats["states_synced"] += 1
             return
+
+        if ghp["state"] == "closed" and gtp.get("state") == "closed":
+            self._cleanup_gitea_pr_branch(gh_num, stats)
 
         desired_title = f"[GH PR #{gh_num}] {ghp['title']}"
         if (
@@ -759,6 +797,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Also import historical closed GitHub issues/PRs not yet present in Gitea.",
     )
+    p.add_argument(
+        "--include-bots",
+        action="store_true",
+        help="Also import PRs authored by automated bots such as dependabot[bot].",
+    )
     return p.parse_args(argv)
 
 
@@ -792,6 +835,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         gitea_token=gitea_token,
         dry_run=args.dry_run,
         include_closed=args.include_closed,
+        include_bots=args.include_bots,
     )
     gh = HttpClient("https://api.github.com", gh_headers)
     gt = HttpClient(args.gitea_url, gt_headers)
