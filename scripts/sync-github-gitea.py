@@ -21,11 +21,18 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+GITHUB_ED25519_HOST_KEY = (
+    "github.com ssh-ed25519 "
+    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+)
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 ISSUE_MARKER_RE = re.compile(r"<!--\s*gh-sync:issue:(\d+)\s*-->")
 PR_MARKER_RE = re.compile(r"<!--\s*gh-sync:pr:(\d+)\s*-->")
@@ -233,6 +240,7 @@ class HttpClient:
         path: str,
         payload: Optional[Dict[str, Any]] = None,
         allow_404: bool = False,
+        max_attempts: int = 3,
     ) -> Any:
         url = path if path.startswith("http") else f"{self.base_url}{path}"
         data = None
@@ -240,22 +248,36 @@ class HttpClient:
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             req_headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-        try:
-            with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=self.timeout) as resp:
-                raw = resp.read()
-                if not raw:
-                    return None
-                return json.loads(raw.decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            if allow_404 and e.code == 404:
-                return None
-            detail = ""
+
+        last_err: Optional[Exception] = None
+        for attempt in range(1, max_attempts + 1):
+            req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
             try:
-                detail = e.read().decode("utf-8", errors="replace")[:400]
-            except Exception:
-                pass
-            raise RuntimeError(f"{method} {url} -> HTTP {e.code}: {detail}") from None
+                with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=self.timeout) as resp:
+                    raw = resp.read()
+                    if not raw:
+                        return None
+                    return json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                if allow_404 and e.code == 404:
+                    return None
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                last_err = RuntimeError(f"{method} {url} -> HTTP {e.code}: {detail}")
+                if e.code in TRANSIENT_HTTP_CODES and attempt < max_attempts:
+                    time.sleep(attempt * 2)
+                    continue
+                raise last_err from None
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err = RuntimeError(f"{method} {url} -> network error: {e}")
+                if attempt < max_attempts:
+                    time.sleep(attempt * 2)
+                    continue
+                raise last_err from None
+        raise last_err or RuntimeError(f"{method} {url} failed")
 
     def get_paginated(self, path: str, max_pages: int = 10) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
@@ -280,14 +302,28 @@ class HttpClient:
 
 
 class GitBridge:
-    """Fetches GitHub PR refs and pushes `gh-pr/<N>` branches into Gitea without leaking tokens."""
+    """Fetches GitHub PR refs (preferring SSH deploy key) and pushes `gh-pr-<N>` branches into Gitea."""
 
-    def __init__(self, gh_repo: str, gitea_url: str, gitea_repo: str, gitea_token: str, dry_run: bool = False):
-        self.gh_url = f"https://github.com/{gh_repo}.git"
+    def __init__(
+        self,
+        gh_repo: str,
+        gitea_url: str,
+        gitea_repo: str,
+        gitea_token: str,
+        dry_run: bool = False,
+        gh_ssh_key_content: str = "",
+        gh_ssh_key_file: str = "",
+    ):
+        self.gh_https_url = f"https://github.com/{gh_repo}.git"
+        self.gh_ssh_url = f"git@github.com:{gh_repo}.git"
         self.gitea_url = f"{gitea_url.rstrip('/')}/{gitea_repo}.git"
         self.gitea_token = gitea_token
         self.dry_run = dry_run
+        self._gh_ssh_key_content = gh_ssh_key_content.strip()
+        self._gh_ssh_key_file = gh_ssh_key_file.strip()
         self._tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
+        self._ssh_key_path: Optional[str] = None
+        self._known_hosts_path: Optional[str] = None
 
     def _auth_header_args(self) -> List[str]:
         if not self.gitea_token:
@@ -304,12 +340,49 @@ class GitBridge:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            if self._gh_ssh_key_content:
+                key_path = os.path.join(self._tmpdir.name, "gh_deploy_key")
+                with open(key_path, "w", encoding="utf-8") as f:
+                    f.write(self._gh_ssh_key_content + "\n")
+                os.chmod(key_path, 0o600)
+                self._ssh_key_path = key_path
+            elif self._gh_ssh_key_file and os.access(self._gh_ssh_key_file, os.R_OK):
+                self._ssh_key_path = self._gh_ssh_key_file
+            if self._ssh_key_path:
+                kh = os.path.join(self._tmpdir.name, "known_hosts")
+                with open(kh, "w", encoding="utf-8") as f:
+                    f.write(GITHUB_ED25519_HOST_KEY + "\n")
+                self._known_hosts_path = kh
         return self._tmpdir.name
+
+    def _github_fetch_url_and_env(self) -> Tuple[str, Optional[Dict[str, str]]]:
+        if self._ssh_key_path and self._known_hosts_path:
+            env = dict(os.environ)
+            env["GIT_SSH_COMMAND"] = (
+                f"ssh -i {self._ssh_key_path} -o IdentitiesOnly=yes "
+                f"-o UserKnownHostsFile={self._known_hosts_path} "
+                f"-o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+            )
+            return self.gh_ssh_url, env
+        return self.gh_https_url, None
 
     def cleanup(self) -> None:
         if self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
+            self._ssh_key_path = None
+            self._known_hosts_path = None
+
+    def _run_git_retry(self, cmd: List[str], env: Optional[Dict[str, str]] = None, attempts: int = 3) -> subprocess.CompletedProcess[str]:
+        res: Optional[subprocess.CompletedProcess[str]] = None
+        for i in range(1, attempts + 1):
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env, timeout=45)
+            if res.returncode == 0:
+                return res
+            if i < attempts:
+                time.sleep(i * 2)
+        assert res is not None
+        return res
 
     def push_pr_branch(self, pr_number: int, expected_sha: str, existing_branch_sha: Optional[str]) -> bool:
         if existing_branch_sha == expected_sha:
@@ -319,8 +392,13 @@ class GitBridge:
             print(f"[dry-run] Would fetch GitHub pull/{pr_number}/head ({expected_sha[:8]}) -> Gitea {branch}")
             return True
         wd = self._workdir()
-        fetch_cmd = ["git", "--git-dir", wd, "fetch", "--force", self.gh_url, f"refs/pull/{pr_number}/head:refs/heads/{branch}"]
-        res = subprocess.run(fetch_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        gh_url, gh_env = self._github_fetch_url_and_env()
+        fetch_cmd = ["git", "--git-dir", wd, "fetch", "--force", gh_url, f"refs/pull/{pr_number}/head:refs/heads/{branch}"]
+        res = self._run_git_retry(fetch_cmd, env=gh_env)
+        if res.returncode != 0 and gh_url == self.gh_ssh_url:
+            # Fallback to HTTPS if SSH deploy key lacks access.
+            fetch_https = ["git", "--git-dir", wd, "fetch", "--force", self.gh_https_url, f"refs/pull/{pr_number}/head:refs/heads/{branch}"]
+            res = self._run_git_retry(fetch_https)
         if res.returncode != 0:
             raise RuntimeError(f"git fetch pull/{pr_number}/head failed: {res.stderr.strip()}")
         push_cmd = [
@@ -333,7 +411,7 @@ class GitBridge:
             self.gitea_url,
             f"refs/heads/{branch}:refs/heads/{branch}",
         ]
-        res2 = subprocess.run(push_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        res2 = self._run_git_retry(push_cmd)
         if res2.returncode != 0:
             raise RuntimeError(f"git push {branch} to Gitea failed (exit {res2.returncode})")
         print(f"[sync] Pushed GitHub PR #{pr_number} ({expected_sha[:8]}) -> Gitea branch {branch}")
@@ -837,9 +915,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         include_closed=args.include_closed,
         include_bots=args.include_bots,
     )
+    gh_ssh_key_content = (os.environ.get("GH_SSH_DEPLOY_KEY") or "").strip()
+    gh_ssh_key_file = (os.environ.get("GH_SSH_KEY_FILE") or "/root/.ssh/wirefin_github_deploy").strip()
     gh = HttpClient("https://api.github.com", gh_headers)
     gt = HttpClient(args.gitea_url, gt_headers)
-    bridge = GitBridge(args.github_repo, args.gitea_url, args.gitea_repo, gitea_token, dry_run=args.dry_run)
+    bridge = GitBridge(
+        args.github_repo,
+        args.gitea_url,
+        args.gitea_repo,
+        gitea_token,
+        dry_run=args.dry_run,
+        gh_ssh_key_content=gh_ssh_key_content,
+        gh_ssh_key_file=gh_ssh_key_file,
+    )
     try:
         stats = GitHubGiteaSyncer(cfg, gh, gt, bridge).run()
         print(f"[sync] Summary: {json.dumps(stats)}")

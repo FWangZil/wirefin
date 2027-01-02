@@ -232,6 +232,40 @@ class SyncLogicTests(unittest.TestCase):
             any(m == "DELETE" and p == "/api/v1/repos/yaheeai/wirefin/branches/gh-pr-7" for m, p, _ in gt.calls)
         )
 
+    def test_git_bridge_prefers_ssh_when_key_configured(self) -> None:
+        bridge = sync_mod.GitBridge(
+            "yaheeai/wirefin",
+            "https://git.yaheeai.com",
+            "yaheeai/wirefin",
+            "gt-tok",
+            gh_ssh_key_content="-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----",
+        )
+        try:
+            bridge._workdir()
+            url, env = bridge._github_fetch_url_and_env()
+            self.assertEqual(url, "git@github.com:yaheeai/wirefin.git")
+            self.assertIsNotNone(env)
+            assert env is not None
+            self.assertIn("IdentitiesOnly=yes", env["GIT_SSH_COMMAND"])
+            self.assertIn("StrictHostKeyChecking=yes", env["GIT_SSH_COMMAND"])
+        finally:
+            bridge.cleanup()
+
+        bridge_https = sync_mod.GitBridge(
+            "yaheeai/wirefin",
+            "https://git.yaheeai.com",
+            "yaheeai/wirefin",
+            "gt-tok",
+            gh_ssh_key_file="/nonexistent/key/path",
+        )
+        try:
+            bridge_https._workdir()
+            url, env = bridge_https._github_fetch_url_and_env()
+            self.assertEqual(url, "https://github.com/yaheeai/wirefin.git")
+            self.assertIsNone(env)
+        finally:
+            bridge_https.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

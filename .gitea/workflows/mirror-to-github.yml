@@ -27,38 +27,74 @@ jobs:
         env:
           GITHUB_REPO: ${{ vars.GITHUB_SYNC_REPO || 'yaheeai/wirefin' }}
           GH_SSH_DEPLOY_KEY: ${{ secrets.GH_SSH_DEPLOY_KEY }}
+          GH_SSH_KEY_FILE: /root/.ssh/wirefin_github_deploy
           GH_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN || secrets.GH_SYNC_TOKEN }}
         run: |
           set -euo pipefail
           git fetch origin +refs/heads/main:refs/remotes/origin/main --tags
 
+          retry() {
+            local n=1
+            until "$@"; do
+              if [[ "$n" -ge 3 ]]; then
+                return 1
+              fi
+              echo "[mirror] Attempt ${n} failed; retrying in $((n * 3))s..." >&2
+              sleep $((n * 3))
+              n=$((n + 1))
+            done
+          }
+
+          KEY_FILE=""
+          TEMP_KEY=""
+          KNOWN_HOSTS=""
+          cleanup() {
+            rm -f "${TEMP_KEY}" "${KNOWN_HOSTS}"
+          }
+          trap cleanup EXIT
+
           if [[ -n "${GH_SSH_DEPLOY_KEY}" ]]; then
-            echo "[mirror] Pushing main and v* tags to github.com/${GITHUB_REPO} via SSH deploy key..."
-            KEY_FILE="$(mktemp)"
-            KNOWN_HOSTS="$(mktemp)"
-            trap 'rm -f "${KEY_FILE}" "${KNOWN_HOSTS}"' EXIT
-            chmod 600 "${KEY_FILE}"
-            printf '%s\n' "${GH_SSH_DEPLOY_KEY}" > "${KEY_FILE}"
-            # Official GitHub ED25519 host key (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
-            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "${KNOWN_HOSTS}"
-            export GIT_SSH_COMMAND="ssh -i ${KEY_FILE} -o IdentitiesOnly=yes -o UserKnownHostsFile=${KNOWN_HOSTS} -o StrictHostKeyChecking=yes"
-            REMOTE_URL="git@github.com:${GITHUB_REPO}.git"
-            git push "${REMOTE_URL}" refs/remotes/origin/main:refs/heads/main
-            if git tag -l 'v*' | grep -q .; then
-              git push "${REMOTE_URL}" 'refs/tags/v*:refs/tags/v*'
-            fi
-          elif [[ -n "${GH_MIRROR_TOKEN}" ]]; then
+            TEMP_KEY="$(mktemp)"
+            chmod 600 "${TEMP_KEY}"
+            printf '%s\n' "${GH_SSH_DEPLOY_KEY}" > "${TEMP_KEY}"
+            KEY_FILE="${TEMP_KEY}"
+          elif [[ -r "${GH_SSH_KEY_FILE}" ]]; then
+            KEY_FILE="${GH_SSH_KEY_FILE}"
+          fi
+
+          push_https() {
             echo "[mirror] Pushing main and v* tags to github.com/${GITHUB_REPO} via HTTPS token..."
             AUTH_B64="$(printf 'x-access-token:%s' "${GH_MIRROR_TOKEN}" | base64 | tr -d '\n')"
             REMOTE_URL="https://github.com/${GITHUB_REPO}.git"
-            git -c "http.extraheader=Authorization: Basic ${AUTH_B64}" \
+            retry git -c "http.extraheader=Authorization: Basic ${AUTH_B64}" \
               push "${REMOTE_URL}" refs/remotes/origin/main:refs/heads/main
             if git tag -l 'v*' | grep -q .; then
-              git -c "http.extraheader=Authorization: Basic ${AUTH_B64}" \
+              retry git -c "http.extraheader=Authorization: Basic ${AUTH_B64}" \
                 push "${REMOTE_URL}" 'refs/tags/v*:refs/tags/v*'
             fi
+          }
+
+          if [[ -n "${KEY_FILE}" ]]; then
+            echo "[mirror] Pushing main and v* tags to github.com/${GITHUB_REPO} via SSH deploy key..."
+            KNOWN_HOSTS="$(mktemp)"
+            # Official GitHub ED25519 host key
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "${KNOWN_HOSTS}"
+            export GIT_SSH_COMMAND="ssh -i ${KEY_FILE} -o IdentitiesOnly=yes -o UserKnownHostsFile=${KNOWN_HOSTS} -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+            REMOTE_URL="git@github.com:${GITHUB_REPO}.git"
+            if retry git push "${REMOTE_URL}" refs/remotes/origin/main:refs/heads/main; then
+              if git tag -l 'v*' | grep -q .; then
+                retry git push "${REMOTE_URL}" 'refs/tags/v*:refs/tags/v*'
+              fi
+            elif [[ -n "${GH_MIRROR_TOKEN}" ]]; then
+              echo "[mirror] SSH push failed (check GitHub Deploy Key); falling back to HTTPS token..." >&2
+              push_https
+            else
+              exit 1
+            fi
+          elif [[ -n "${GH_MIRROR_TOKEN}" ]]; then
+            push_https
           else
-            echo "error: configure GH_SSH_DEPLOY_KEY or GH_MIRROR_TOKEN (or GH_SYNC_TOKEN with Contents/Workflows R&W) in Gitea Actions Secrets" >&2
+            echo "error: configure GH_SSH_DEPLOY_KEY, host key ${GH_SSH_KEY_FILE}, or GH_MIRROR_TOKEN" >&2
             exit 1
           fi
           echo "[mirror] Done."

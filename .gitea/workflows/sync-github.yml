@@ -36,6 +36,8 @@ jobs:
         env:
           GITHUB_REPO: ${{ vars.GITHUB_SYNC_REPO || 'yaheeai/wirefin' }}
           GITHUB_TOKEN: ${{ secrets.GH_SYNC_TOKEN }}
+          GH_SSH_DEPLOY_KEY: ${{ secrets.GH_SSH_DEPLOY_KEY }}
+          GH_SSH_KEY_FILE: /root/.ssh/wirefin_github_deploy
           GITEA_URL: ${{ github.server_url }}
           GITEA_REPO: ${{ github.repository }}
           GITEA_TOKEN: ${{ secrets.SYNC_REPO_TOKEN || github.token }}
