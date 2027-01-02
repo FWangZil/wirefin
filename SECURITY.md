@@ -20,3 +20,10 @@ We aim to acknowledge reports within **3 business days** and coordinate a fix be
 - **Memory Safety**: `#![forbid(unsafe_code)]` is enforced workspace-wide (only `wirefin-capture` uses targeted FFI for `libpcap`).
 - **Loopback-Only HTTP MCP**: The HTTP MCP transport rejects non-loopback bind addresses (`0.0.0.0`), validates `Host`/`Origin` headers against DNS rebinding, and supports Bearer Token authentication.
 - **Secret Redaction**: Built-in AI prompts and MCP outputs redact common tokens, `Authorization` headers, cookies, JWTs, and database credentials by default.
+
+## Release and dependency checks
+
+Run `bash scripts/audit-dependencies.sh` to check Cargo.lock against RustSec.
+CI fails on reported vulnerabilities and audit errors. Maintenance warnings
+remain visible. For releases built with provenance attestations, verify the
+downloaded artifact with `gh attestation verify <file> --repo yaheeai/wirefin`.

@@ -73,7 +73,7 @@ if [[ ! -s "${BPF_OBJ}" ]]; then
   exit 1
 fi
 
-CARGO_ARGS=(build --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p wirefin-ebpf)
+CARGO_ARGS=(build --locked --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p wirefin-ebpf)
 if [[ -n "${RUST_TARGET}" ]]; then
   CARGO_ARGS+=(--target "${RUST_TARGET}")
   BUILT_BIN="${ROOT_DIR}/target/${RUST_TARGET}/release/wirefin-ebpf"

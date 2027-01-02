@@ -46,7 +46,7 @@ case "${ARCH}" in
     ;;
 esac
 
-CARGO_ARGS=(build --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p wirefin-probe)
+CARGO_ARGS=(build --locked --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p wirefin-probe)
 if [[ -n "${RUST_TARGET}" ]]; then
   CARGO_ARGS+=(--target "${RUST_TARGET}")
   BUILT_BIN="${ROOT_DIR}/target/${RUST_TARGET}/release/wirefin-probe"
